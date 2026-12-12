@@ -312,7 +312,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s release/Notatnik.apk
-          (cd release && sha256sum *.apk *.ipa > SHA256SUMS.txt)
+          (cd release && sha256sum ./*.apk ./*.ipa > SHA256SUMS.txt)
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
           Android Release APK with the bundled JavaScript and native Rust engine.
           Install Notatnik.apk on Android. Future builds use the same release signing key.

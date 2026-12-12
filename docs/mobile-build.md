@@ -29,7 +29,7 @@ Download the artifact from a successful Actions run and extract it.
   `adb install -r app-release.apk`. It includes the JS bundle, so no Metro is
   needed. The generated Expo project signs this **test build** with the public
   debug key, not a production key. Don't use it for sensitive data or publish it.
-- `Notatnik-android-debug`: install `app-debug.apk` for development. From
+- `Notatnik-android-debug` from pull request builds: install `app-debug.apk` for development. From
   `mobile/` run `npm ci`, `adb reverse tcp:8081 tcp:8081`, then
   `npx expo start --dev-client` and open the app on the attached device.
 - `Notatnik-ios-simulator`: on an Apple Silicon Mac with Xcode, extract

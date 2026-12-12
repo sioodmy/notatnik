@@ -73,6 +73,13 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - name: Free disk space for native Android builds
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/lib/ghc \
+            /usr/local/share/powershell /opt/ghc /opt/hostedtoolcache/CodeQL
+          rm -rf "$ANDROID_HOME/ndk" "$ANDROID_HOME/cmake"
+          df -h "$GITHUB_WORKSPACE"
       - run: npm ci
       - run: npx expo prebuild --platform android --no-install
       - name: Install the React Native SDK and Rust Android toolchain
@@ -85,18 +92,26 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           bash scripts/build-rust.sh android
-      - name: Build debug and standalone test APKs
+      - name: Build standalone Release APK
         working-directory: mobile/android
         env:
           NODE_ENV: production
-        run: ./gradlew --no-daemon --max-workers=2 :app:assembleDebug :app:assembleRelease
+        run: ./gradlew --no-daemon --max-workers=2 :app:assembleRelease
+      - name: Build development APK for pull requests
+        if: github.event_name == 'pull_request'
+        working-directory: mobile/android
+        run: ./gradlew --no-daemon --max-workers=2 :app:assembleDebug
       - name: Check packaged architectures, JNI symbols and standalone JS bundle
         run: |
           apks=android/app/build/outputs/apk
-          python3 scripts/check-apk.py "$apks/debug/app-debug.apk" "$apks/release/app-release.apk"
+          python3 scripts/check-apk.py "$apks/release/app-release.apk"
+          if [[ -s "$apks/debug/app-debug.apk" ]]; then
+            python3 scripts/check-apk.py "$apks/debug/app-debug.apk"
+          fi
           unzip -t "$apks/release/app-release.apk" assets/index.android.bundle
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apks/release/app-release.apk"
       - uses: actions/upload-artifact@v6
+        if: github.event_name == 'pull_request'
         with:
           name: Notatnik-android-debug
           path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
@@ -297,7 +312,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s release/Notatnik.apk
-          sha256sum release/*.apk release/*.ipa > release/SHA256SUMS.txt
+          (cd release && sha256sum *.apk *.ipa > SHA256SUMS.txt)
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
           Android Release APK with the bundled JavaScript and native Rust engine.
           Install Notatnik.apk on Android. Future builds use the same release signing key.

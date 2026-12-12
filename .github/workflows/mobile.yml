@@ -78,7 +78,7 @@ jobs:
           df -h "$GITHUB_WORKSPACE"
           sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/lib/ghc \
             /usr/local/share/powershell /opt/ghc /opt/hostedtoolcache/CodeQL
-          rm -rf "$ANDROID_HOME/ndk" "$ANDROID_HOME/cmake"
+          sudo rm -rf "$ANDROID_HOME/ndk" "$ANDROID_HOME/cmake"
           df -h "$GITHUB_WORKSPACE"
       - run: npm ci
       - run: npx expo prebuild --platform android --no-install

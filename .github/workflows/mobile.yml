@@ -160,23 +160,7 @@ jobs:
           name: Notatnik-android-standalone-test
           path: mobile
       - name: Boot emulator and verify note persistence
-        run: |
-          sudo chmod 666 /dev/kvm
-          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
-          "$sdk/sdkmanager" "platform-tools" "emulator" "system-images;android-36;google_apis;x86_64"
-          export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          echo no | "$sdk/avdmanager" create avd --name notatnik --package "system-images;android-36;google_apis;x86_64"
-          "$ANDROID_HOME/emulator/emulator" -avd notatnik -no-window -no-snapshot -no-boot-anim -no-audio -gpu software > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          emulator_pid=$!
-          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          timeout 300 bash -e <<'BOOT'
-          adb wait-for-device
-          until [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]; do sleep 2; done
-          BOOT
-          adb shell input keyevent KEYCODE_WAKEUP
-          adb shell wm dismiss-keyguard
-          adb install app-release.apk
-          python3 scripts/smoke-android.py
+        run: bash scripts/test-android.sh app-release.apk
 
   ios:
     needs: check
@@ -295,6 +279,7 @@ jobs:
       run:
         working-directory: .
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v6
         with:
           name: Notatnik-android-signed
@@ -309,32 +294,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: mobile-build-${{ github.run_number }}
           BUILD_NUMBER: ${{ github.run_number }}
-        run: |
-          set -euo pipefail
-          test -s release/Notatnik.apk
-          (cd release && sha256sum ./*.apk ./*.ipa > SHA256SUMS.txt)
-          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          Android Release APK with the bundled JavaScript and native Rust engine.
-          Install Notatnik.apk on Android. Future builds use the same release signing key.
-
-          Commit $GITHUB_SHA
-          EOF
-          if [[ -s release/Notatnik-unsigned.ipa ]]; then
-            cat >> "$RUNNER_TEMP/release-notes.md" <<'EOF'
-
-          Notatnik-unsigned.ipa contains the iPhone app and requires signing with an Apple account before installation. Use an iOS signing tool or configure the iOS distribution certificate and provisioning profile and run Mobile with sign_ios enabled.
-          EOF
-          else
-            cat >> "$RUNNER_TEMP/release-notes.md" <<'EOF'
-
-          Notatnik.ipa is signed for the devices included in the repository's provisioning profile.
-          EOF
-          fi
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" release/*.apk release/*.ipa release/SHA256SUMS.txt --clobber
-          else
-            gh release create "$TAG" release/*.apk release/*.ipa release/SHA256SUMS.txt \
-              --target "$GITHUB_SHA" --title "Notatnik mobile build $BUILD_NUMBER" \
-              --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease
-          fi
-          gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
+        run: bash mobile/scripts/publish-release.sh release

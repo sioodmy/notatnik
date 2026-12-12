@@ -21,6 +21,11 @@ with an Apple account using an iOS signing tool before installing it. A manual
 run with **sign_ios** uses the distribution certificate and provisioning profile
 described below and publishes Notatnik.ipa instead.
 
+If the Android and iOS build jobs succeeded but emulator setup or publication
+failed, run **Publish existing mobile build** with that Mobile run's numeric ID.
+It verifies the source build, reruns the Android test using the signed APK and
+publishes the original binaries under the original build tag.
+
 ## Using the artifacts
 
 Download the artifact from a successful Actions run and extract it.

@@ -1,0 +1,75 @@
+name: Publish existing mobile build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Mobile workflow run with successful Android and iOS build jobs
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-mobile-${{ inputs.build_run_id }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: mobile
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate source build
+        id: source
+        env:
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+        run: |
+          [[ "$BUILD_RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID" > "$RUNNER_TEMP/source-run.json"
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID/jobs?per_page=100" > "$RUNNER_TEMP/source-jobs.json"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          run = json.loads((root / 'source-run.json').read_text())
+          jobs = json.loads((root / 'source-jobs.json').read_text())['jobs']
+          assert run['path'] == '.github/workflows/mobile.yml'
+          assert run['head_branch'] == 'main' and run['event'] == 'push'
+          assert run['head_repository']['full_name'] == os.environ['GH_REPO']
+          assert re.fullmatch('[a-f0-9]{40}', run['head_sha'])
+          passed = {job['name'] for job in jobs if job['conclusion'] == 'success'}
+          assert {'check', 'android', 'ios (device)', 'ios (simulator)'} <= passed
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f"sha={run['head_sha']}\nnumber={run['run_number']}\n")
+          PY
+      - uses: actions/download-artifact@v6
+        with:
+          name: Notatnik-android-signed
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+          path: mobile/release
+      - uses: actions/download-artifact@v6
+        with:
+          name: Notatnik-ios-ipa
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+          path: mobile/release
+      - name: Verify the signed release APK on Android
+        run: bash scripts/test-android.sh release/Notatnik.apk
+      - name: Publish APK and IPA
+        env:
+          RELEASE_SHA: ${{ steps.source.outputs.sha }}
+          TAG: mobile-build-${{ steps.source.outputs.number }}
+          BUILD_NUMBER: ${{ steps.source.outputs.number }}
+        run: bash scripts/publish-release.sh release

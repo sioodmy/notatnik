@@ -97,6 +97,11 @@ struct Notebook {
     list_scroll: ScrollHandle,
     search_scroll: ScrollHandle,
     expanded: HashSet<String>,
+    comparing: Option<String>,
+    live_sent: Option<Note>,
+    live_sync_pending: bool,
+    live_sync_failed: bool,
+    finish_after_live: bool,
     media: Option<Media>,
     pending_files: Option<panels::PendingFiles>,
     photo: usize,
@@ -147,7 +152,7 @@ impl Notebook {
         .detach();
         cx.spawn_in(w, async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
+                cx.background_executor().timer(Duration::from_secs(2)).await;
                 if this.update_in(cx, |s, w, cx| s.tick(w, cx)).is_err() {
                     break;
                 }
@@ -216,6 +221,11 @@ impl Notebook {
             list_scroll: ScrollHandle::new(),
             search_scroll: ScrollHandle::new(),
             expanded: HashSet::new(),
+            comparing: None,
+            live_sent: None,
+            live_sync_pending: false,
+            live_sync_failed: false,
+            finish_after_live: false,
             media: None,
             pending_files: None,
             photo: 0,
@@ -301,6 +311,14 @@ impl Notebook {
         {
             return;
         }
+        if effect == Effect::BackgroundSync {
+            self.live_sync_failed = result.is_err();
+            self.live_sync_pending = false;
+        }
+        if effect == Effect::LiveSave && result.is_err() {
+            self.live_sent = None;
+            self.finish_after_live = false;
+        }
         if effect.blocking() {
             self.busy = None;
         }
@@ -351,6 +369,7 @@ impl Notebook {
                 if first {
                     self.selected = db.books.first().map(|b| b.id.clone());
                 }
+                let variant = db.created_id.clone();
                 if let Some(id) = db.created_id.take() {
                     if db.books.iter().any(|b| b.id == id) {
                         self.select(Some(id));
@@ -365,6 +384,15 @@ impl Notebook {
                     }
                 }
                 self.db = db;
+                if matches!(
+                    effect,
+                    Effect::Poll | Effect::BackgroundSync | Effect::LiveSave
+                ) {
+                    self.refresh_editor(effect, variant, w, cx);
+                    if effect == Effect::LiveSave && std::mem::take(&mut self.finish_after_live) {
+                        self.finish(w, cx);
+                    }
+                }
                 if effect == Effect::Lock && pending {
                     self.message = Some(self.t("Nie zapisano zmian prywatnych. Odblokuj sejf przed zamknięciem aplikacji, aby odzyskać szkic.",
                         "Private changes could not be saved. Unlock the vault before quitting to recover the draft.").into());
@@ -395,7 +423,7 @@ impl Notebook {
                     }
                 }
                 if let Some(note) = recovered {
-                    self.edit(note, None, w, cx);
+                    self.edit(*note, None, w, cx);
                     if let Some(d) = &mut self.draft {
                         d.media_changed = true;
                     }
@@ -419,10 +447,134 @@ impl Notebook {
         cx.notify();
     }
 
+    fn refresh_editor(
+        &mut self,
+        effect: Effect,
+        variant: Option<String>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let submitted = if effect == Effect::LiveSave {
+            self.live_sent.take()
+        } else {
+            None
+        };
+        let Some(d) = self.draft.as_ref() else { return };
+        let id = &d.original.id;
+        let submitted = submitted.filter(|n| &n.id == id);
+        let fork = self
+            .db
+            .notes
+            .iter()
+            .find(|n| n.conflict_of.as_ref() == Some(id) && n.revision == d.original.revision);
+        let target = submitted
+            .as_ref()
+            .and(variant.as_ref())
+            .or_else(|| fork.map(|n| &n.id))
+            .unwrap_or(id);
+        let Some(remote) = self.note(target).cloned() else {
+            return;
+        };
+        if remote.revision == d.original.revision && remote.id == *id {
+            return;
+        }
+        let dirty = self.changed(cx);
+        if dirty.is_some() && submitted.is_none() {
+            if fork.is_some() {
+                self.draft.as_mut().unwrap().original = remote;
+            }
+            return;
+        }
+        let d = self.draft.as_mut().unwrap();
+        // Keep typing that arrived while the worker was saving. The next save
+        // rebases those keystrokes against the submitted text.
+        let local = dirty.as_ref().unwrap_or(&d.original);
+        if let Some(mut sent) = submitted
+            && (local.body != sent.body
+                || local.emoji != sent.emoji
+                || local.title != sent.title
+                || local.media != sent.media)
+        {
+            sent.id = remote.id.clone();
+            d.original = sent;
+            return;
+        }
+        if d.title.read(cx).value().as_str() != remote.title {
+            d.title
+                .update(cx, |v, cx| v.set_value(remote.title.clone(), w, cx));
+        }
+        if d.emoji.read(cx).value().as_str() != remote.emoji {
+            d.emoji
+                .update(cx, |v, cx| v.set_value(remote.emoji.clone(), w, cx));
+        }
+        if d.body.read(cx).value().as_str() != remote.body {
+            d.body.update(cx, |v, cx| {
+                let old = v.value();
+                let selected = v.selected_range();
+                let prefix: usize = old
+                    .chars()
+                    .zip(remote.body.chars())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(c, _)| c.len_utf8())
+                    .sum();
+                let suffix: usize = old[prefix..]
+                    .chars()
+                    .rev()
+                    .zip(remote.body[prefix..].chars().rev())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(c, _)| c.len_utf8())
+                    .sum();
+                let position = |pos: usize| {
+                    if pos <= prefix {
+                        pos
+                    } else if pos >= old.len() - suffix {
+                        remote.body.len() - old.len().saturating_sub(pos)
+                    } else {
+                        remote.body.len() - suffix
+                    }
+                };
+                let selected = position(selected.start)..position(selected.end);
+                v.set_value(remote.body.clone(), w, cx);
+                v.set_selected_range(selected, cx);
+            });
+        }
+        d.media = remote.media.clone();
+        d.media_changed = false;
+        d.original = remote;
+    }
+
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.last_input.elapsed().as_secs() >= 300 {
             self.lock(w, cx);
             self.last_input = Instant::now();
+        }
+        if w.is_window_active()
+            && self.busy.is_none()
+            && self.panel == Panel::None
+            && let Some(d) = self.draft.as_ref()
+            && !d.original.id.is_empty()
+            && self.book(&d.original.book_id).is_some_and(|b| b.connected)
+        {
+            let book_id = d.original.book_id.clone();
+            if self.live_sent.is_none()
+                && let Some(note) = self.changed(cx)
+            {
+                let base = d.original.clone();
+                self.live_sent = Some(note.clone());
+                self.send(Effect::LiveSave, Job::SaveDraft(note, Box::new(base)), cx);
+            }
+            if !self.live_sync_pending
+                && self.last_sync.elapsed().as_secs() >= if self.live_sync_failed { 15 } else { 2 }
+            {
+                self.live_sync_pending = true;
+                self.command(
+                    Effect::BackgroundSync,
+                    json!({"op":"sync","bookId":book_id,"changesOnly":true}),
+                    cx,
+                );
+                self.last_sync = Instant::now();
+            }
+            return;
         }
         if self.busy.is_none()
             && self.last_poll.elapsed().as_secs() >= 15
@@ -464,6 +616,9 @@ impl Notebook {
         } else {
             None
         };
+        self.live_sent = None;
+        self.finish_after_live = false;
+        self.live_sync_pending = false;
         self.epoch += 1;
         self.busy = None;
         self.db.notes.retain(|n| !n.hidden);

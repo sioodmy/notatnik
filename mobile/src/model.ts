@@ -27,7 +27,7 @@ export type Draft = {
   body: string;
   media: Media[];
 };
-export type Note = Draft & { id: string; revision: string; modified: number; lastMediaUse?: number; hidden: boolean };
+export type Note = Draft & { id: string; revision: string; modified: number; lastMediaUse?: number; conflictOf?: string | null; hidden: boolean };
 export type Hit = { id: string; line: number; text: string };
 export type Occurrence = Hit & { date: string; column: number; length: number };
 export type Snapshot = { books: Book[]; notes: Note[]; settings: Settings; createdId?: string };
@@ -36,7 +36,8 @@ export type Command =
   | { op: 'import'; json: string }
   | { op: 'createBook'; name: string; color: string }
   | { op: 'renameBook'; name: string; color: string; bookId: string }
-  | { op: 'saveNote'; bookId: string; title: string; body: string; emoji: string; media: Media[]; id?: string; revision?: string }
+  | { op: 'saveNote'; base?: Pick<Draft,'title'|'emoji'|'body'|'media'>; wasHidden?: boolean; bookId: string; title: string; body: string; emoji: string; media: Media[]; id?: string; revision?: string }
+  | { op: 'resolveConflict'; id: string; revision: string; originalRevision: string; keepVariant: boolean }
   | { op: 'deleteNote'; id: string; revision: string }
   | { op: 'move'; id: string; direction: 1 | -1 }
   | { op: 'protect'; id: string; revision: string; hidden: boolean }
@@ -44,7 +45,7 @@ export type Command =
   | { op: 'unlock'; bookId: string; password: string }
   | ({ op: 'settings' } & Settings)
   | { op: 'connect'; bookId: string; address: string }
-  | { op: 'sync' | 'disconnect'; bookId: string }
+  | { op: 'sync' | 'disconnect'; bookId: string; changesOnly?: boolean }
   | { op: 'join'; invite: string };
 export type Mutate = (command: Command) => Promise<Snapshot | undefined>;
 
@@ -77,10 +78,11 @@ export function redact(snapshot: Snapshot): Snapshot {
   };
 }
 
-export function saveCommand({ id, revision, title, emoji, body, media, bookId }: Draft): Command {
+export function saveCommand({ id, revision, title, emoji, body, media, bookId }: Draft, original?: Note): Command {
   return {
     op: 'saveNote', bookId, title, emoji, body, media,
     ...(id ? { id, revision } : {}),
+    ...(id && original ? {base:{title:original.title,emoji:original.emoji,body:original.body,media:original.media},wasHidden:original.hidden} : {}),
   };
 }
 

@@ -69,6 +69,7 @@ pub struct Note {
     #[serde(default)]
     pub last_media_use: i64,
     pub hidden: bool,
+    pub conflict_of: Option<String>,
     pub media: Vec<Media>,
 }
 
@@ -84,7 +85,7 @@ impl Note {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Media {
     pub id: String,
     pub title: String,
@@ -102,6 +103,12 @@ pub struct Attachment {
     pub image: Option<Arc<Image>>,
     #[serde(skip)]
     pub sleeping_preview: Option<Arc<Image>>,
+}
+
+impl PartialEq for Attachment {
+    fn eq(&self, other: &Self) -> bool {
+        self.mime == other.mime && self.data == other.data
+    }
 }
 
 impl Attachment {
@@ -172,6 +179,7 @@ pub enum Effect {
     Poll,
     TouchMedia,
     BackgroundSync,
+    LiveSave,
     Addresses,
     Finish,
     Save,
@@ -195,6 +203,7 @@ impl Effect {
                 | Self::Calendar(_)
                 | Self::Poll
                 | Self::TouchMedia
+                | Self::LiveSave
                 | Self::BackgroundSync
         )
     }
@@ -203,6 +212,7 @@ impl Effect {
 pub enum Job {
     Command(Value),
     Save(Note),
+    SaveDraft(Note, Box<Note>),
     Lock { draft: Option<Note>, saving: bool },
     Import(PathBuf),
     Export(PathBuf),
@@ -210,7 +220,7 @@ pub enum Job {
 }
 
 pub enum Reply {
-    Snapshot(Snapshot, Option<Note>, bool),
+    Snapshot(Snapshot, Option<Box<Note>>, bool),
     Addresses(Vec<String>),
     Hits(Vec<Hit>),
     Invite(String),
@@ -281,6 +291,12 @@ impl Store {
         let command = match job {
             Job::Command(value) => value,
             Job::Save(note) => note.save(),
+            Job::SaveDraft(note, base) => {
+                let mut cmd = note.save();
+                cmd["base"] = json!({"title":base.title,"emoji":base.emoji,"body":base.body,"media":base.media});
+                cmd["wasHidden"] = json!(base.hidden);
+                cmd
+            }
             Job::Lock { draft, saving } => {
                 // Focus can be lost while Save/Delete is already in flight. Never replay
                 // a committed edit with its old revision or recover a deleted note.
@@ -316,6 +332,7 @@ impl Store {
             self.editor_saved = true;
         }
         match effect {
+            Effect::BackgroundSync if result.is_null() => Ok(Reply::Touched),
             Effect::TouchMedia => Ok(Reply::Touched),
             Effect::Addresses => Ok(Reply::Addresses(serde_json::from_value(result)?)),
             Effect::Invite => Ok(Reply::Invite(
@@ -367,7 +384,7 @@ impl Store {
                 };
                 Ok(Reply::Snapshot(
                     snapshot,
-                    recovered,
+                    recovered.map(Box::new),
                     !self.recovery.is_empty(),
                 ))
             }

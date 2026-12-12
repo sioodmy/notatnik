@@ -1,5 +1,5 @@
 import { StatusBar } from 'expo-status-bar';
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, Keyboard, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Playback } from './src/Audio';
@@ -37,7 +37,7 @@ export default function App() {
       if (session.draft !== session.original) privateDraft.current = session;
       setSession(undefined);
     }
-  }, !!session);
+  }, session?.draft.bookId);
   const { data, failed, covered, touch, lock } = core;
   const settings = data?.settings ?? defaults;
   const en = settings.language === 'en';
@@ -48,6 +48,13 @@ export default function App() {
     navigate(undefined);
     setSession(target);
   };
+  const acknowledge = useCallback((sent: Session, remote: Note) => setSession(current => {
+    if (!current || !sent.original || current.original !== sent.original) return current;
+    if (current.draft === sent.draft) return { ...current, original: remote, draft: remote };
+    // A newer keystroke is still local. Rebase it from the submitted text on the next save.
+    const base = { ...sent.original, ...sent.draft, id: remote.id };
+    return { ...current, original: base, draft: { ...current.draft, id: remote.id } };
+  }), []);
   const close = () => navigate(undefined);
   return <SafeAreaProvider>
     <Preferences.Provider value={settings}>
@@ -64,7 +71,7 @@ export default function App() {
                 select(undefined);
                 navigate(next);
               }} searching={searching} search={value => { select(undefined); search(value); }}
-                session={session} change={updated => { touch(); setSession(updated); }} edit={open} resume={note => {
+                session={session} acknowledge={acknowledge} change={updated => { touch(); setSession(updated); }} edit={open} resume={note => {
                   const pending = privateDraft.current;
                   if (note.hidden && pending?.draft.id === note.id && pending.draft.bookId === note.bookId) {
                     privateDraft.current = undefined;
@@ -93,13 +100,14 @@ type WorkspaceProps = {
   searching: boolean;
   search: (value: boolean) => void;
   session?: Session;
+  acknowledge: (sent: Session, remote: Note) => void;
   change: (session: Session) => void;
   edit: (session?: Session) => void;
   resume: (note: Note) => Session | undefined;
   showStory: (album: Media, index: number) => void;
 };
 
-function Workspace({ data, core, panel, close, navigate, searching, search, session, change, edit, resume, showStory }: WorkspaceProps) {
+function Workspace({ data, core, panel, close, navigate, searching, search, session, acknowledge, change, edit, resume, showStory }: WorkspaceProps) {
   const { t, c } = useUI();
   const [selected, setSelected] = useState<string | null>(null);
   const [calendar, setCalendar] = useState(false);
@@ -190,7 +198,7 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
       </View>
     </SafeAreaView>
     {searching && <Search data={data} book={calendar ? undefined : book} open={open} close={() => search(false)} />}
-    {session && editingBook && (!session.original?.hidden || editingBook.unlocked) && <Editor session={session} book={editingBook} otherBytes={before} change={draft => change({ ...session, draft })}
+    {session && editingBook && (!session.original?.hidden || editingBook.unlocked) && <Editor remote={notes.find(n=>n.conflictOf===session.draft.id && n.revision===session.original?.revision) ?? notes.find(n=>n.id===session.draft.id)} acknowledge={acknowledge} session={session} book={editingBook} otherBytes={before} change={draft => change({ ...session, draft })}
       mutate={mutate} showStory={showStory} close={createdId => {
         edit(undefined);
         if (createdId && !calendar && book?.id === editingBook.id) requestAnimationFrame(() => list.current?.scrollToEnd({ animated: true }));
@@ -204,7 +212,7 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
     {panel?.kind === 'destination' && <Sheet title={t('Wybierz notatnik', 'Choose notebook')} close={close}>
       {writable.map(b => <Row key={b.id} icon="book" color={b.color} label={b.name} onPress={() => create(b.id)} />)}
     </Sheet>}
-    {menuNote && noteBook && <NoteMenu note={menuNote} book={noteBook} mutate={mutate} navigate={navigate} open={() => open(menuNote)}
+    {menuNote && noteBook && <NoteMenu original={data.notes.find(n => n.id === menuNote.conflictOf)} note={menuNote} book={noteBook} mutate={mutate} navigate={navigate} open={() => open(menuNote)}
       close={close} movable={!!book} first={shown[0]?.id === menuNote.id} last={shown[shown.length - 1]?.id === menuNote.id} />}
   </>;
 }

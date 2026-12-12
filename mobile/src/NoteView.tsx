@@ -66,6 +66,9 @@ export const Preview = memo(function Preview({ note, book, showBook, open, menu,
       </Pressable>
       <Action icon="ellipsis-horizontal" label={t('Opcje notatki', 'Note options')} onPress={menu} color={c.dim} />
     </View>
+    {note.conflictOf && <Pressable onPress={menu} accessibilityRole="button">
+      <Txt style={{color:c.accent}}>{t('Porównaj wersje', 'Compare versions')}</Txt>
+    </Pressable>}
     {!!note.body && <View style={{ maxHeight: cap, overflow: 'hidden', marginTop: 6 }}>
       <View onLayout={e => setOverflow(e.nativeEvent.layout.height > cap)} style={{ gap: 4, flexShrink: 0 }}>
         {lines.map((line, i) => {

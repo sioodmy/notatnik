@@ -68,8 +68,8 @@ export function BookSheet({ book, mutate, close, select }: { book?: Book; mutate
   </Sheet>;
 }
 
-export function NoteMenu({ book, note, mutate, close, navigate, open, movable, first, last }: {
-  book: Book; note: Note; mutate: Mutate; close: () => void; navigate: (panel: Panel) => void; open: () => void;
+export function NoteMenu({ original, book, note, mutate, close, navigate, open, movable, first, last }: {
+  original?: Note; book: Book; note: Note; mutate: Mutate; close: () => void; navigate: (panel: Panel) => void; open: () => void;
   movable: boolean; first: boolean; last: boolean;
 }) {
   const { c, t } = useUI();
@@ -88,6 +88,13 @@ export function NoteMenu({ book, note, mutate, close, navigate, open, movable, f
     else void run({ op: 'protect', id, revision, hidden: hide });
   }
   return <Sheet title={note.title || t('Bez tytułu', 'Untitled')} close={close}>
+    {original && [original,note].map((version, index) => <Group key={version.id} title={index ? t('Równoległa edycja','Concurrent edit') : t('Oryginał','Original')}>
+      <Txt>{version.emoji} {version.title}</Txt>
+      <Txt>{version.body}</Txt>
+      {version.media.map(m => <Txt key={m.id} muted>{m.title}</Txt>)}
+      {!book.readOnly && <Button label={index ? t('Zachowaj tę wersję','Keep this version') : t('Zachowaj oryginał','Keep original')}
+        disabled={busy} onPress={() => run({op:'resolveConflict',id,revision,originalRevision:original.revision,keepVariant:!!index})} />}
+    </Group>)}
     <Row icon="document-text-outline" label={t('Otwórz notatkę', 'Open note')} onPress={open} />
     {!book.readOnly && <>
       {movable && <View style={styles.row}>

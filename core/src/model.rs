@@ -139,6 +139,14 @@ pub struct Document {
     pub notes: Vec<Entry>,
 }
 impl Document {
+    pub fn detach_ids(&mut self) {
+        let ids: HashMap<_, _> = self.notes.iter().map(|n| (n.id, Id::new_v4())).collect();
+        for n in &mut self.notes {
+            n.id = ids[&n.id];
+            n.conflict_of = n.conflict_of.and_then(|id| ids.get(&id).copied());
+        }
+    }
+
     pub fn new(name: String, color: String) -> Self {
         Self {
             name,
@@ -205,7 +213,7 @@ impl std::io::Write for Counter {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Content {
     pub title: String,
@@ -213,7 +221,7 @@ pub struct Content {
     pub body: String,
     pub media: Vec<Media>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Media {
     pub id: String,
@@ -223,7 +231,7 @@ pub struct Media {
     peaks: Vec<u8>,
     files: Vec<Attachment>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Attachment {
     mime: String,
@@ -303,6 +311,12 @@ pub struct Entry {
     pub id: Id,
     pub revision: Id,
     pub modified: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_of: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<(Id, crate::reconcile::EditSpan)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_revision: Option<Id>,
     value: Payload,
 }
 
@@ -352,6 +366,9 @@ impl Entry {
         Ok(Self {
             id,
             revision,
+            conflict_of: None,
+            edit: None,
+            merged_revision: None,
             modified: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
             value,
         })

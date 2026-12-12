@@ -4,6 +4,7 @@ mod archive;
 mod crypto;
 mod model;
 mod queries;
+mod reconcile;
 mod storage;
 mod sync;
 #[cfg(test)]
@@ -43,6 +44,9 @@ enum Command {
         book_id: Id,
         id: Option<Id>,
         revision: Option<Id>,
+        base: Option<Content>,
+        #[serde(default)]
+        was_hidden: bool,
         title: String,
         emoji: String,
         body: String,
@@ -51,6 +55,12 @@ enum Command {
     Move {
         id: Id,
         direction: i8,
+    },
+    ResolveConflict {
+        id: Id,
+        revision: Id,
+        original_revision: Id,
+        keep_variant: bool,
     },
     DeleteNote {
         id: Id,
@@ -102,6 +112,8 @@ enum Command {
     },
     Sync {
         book_id: Id,
+        #[serde(default)]
+        changes_only: bool,
     },
     Disconnect {
         book_id: Id,
@@ -137,6 +149,7 @@ pub struct Engine {
     keys: HashMap<Id, Secret>,
     index: HashMap<Id, Indexed>,
     indexed_library: Weak<Library>,
+    displayed_library: Weak<Library>,
 }
 
 impl Engine {
@@ -158,6 +171,7 @@ impl Engine {
             keys: HashMap::new(),
             index: HashMap::new(),
             indexed_library: Weak::new(),
+            displayed_library: Weak::new(),
         };
         // A missing Wi-Fi interface must not prevent offline startup. `sync`
         // retries the bind and returns the actual error to the UI.
@@ -218,7 +232,7 @@ impl Engine {
                     let c = &i.content;
                     notes.push(json!({"id":n.id,"bookId":b.id,"revision":n.revision,"modified":n.modified,
                         "lastMediaUse":library.last_played.get(&n.id).copied().unwrap_or(0),
-                        "hidden":n.hidden(),"title":c.title,"emoji":c.emoji,"body":c.body,"media":c.media}));
+                        "conflictOf":n.conflict_of.filter(|id| self.index.contains_key(id)),"hidden":n.hidden(),"title":c.title,"emoji":c.emoji,"body":c.body,"media":c.media}));
                 }
             }
         }
@@ -228,6 +242,7 @@ impl Engine {
         if let Some(id) = created {
             value["createdId"] = json!(id)
         }
+        self.displayed_library = Arc::downgrade(library);
         Ok(value)
     }
 
@@ -312,6 +327,8 @@ impl Engine {
                 book_id,
                 id,
                 revision,
+                base,
+                was_hidden,
                 title,
                 emoji,
                 body,
@@ -333,8 +350,43 @@ impl Engine {
                         .find(|n| n.id == id)
                         .context("Note not found in this notebook")?;
                     let key = self.keys.get(&book_id);
-                    entry.check(revision.context("Missing revision")?, key)?;
-                    *entry = Entry::write(id, content, key.filter(|_| entry.hidden()))?;
+                    let revision = revision.context("Missing revision")?;
+                    let private = entry.hidden() || was_hidden;
+                    ensure!(!private || key.is_some(), "Unlock the notebook first");
+                    let mut merged = Some(content.clone());
+                    if revision != entry.revision {
+                        let base =
+                            base.context("Note changed on another device. Reopen before saving.")?;
+                        let current = entry.read(key)?.context("Unlock the notebook first")?;
+                        merged = reconcile::Ancestor::capture(&base)
+                            .merge(
+                                &content,
+                                &current,
+                                Some((
+                                    &reconcile::EditSpan::between(&base.body, &content.body),
+                                    &reconcile::EditSpan::between(&base.body, &current.body),
+                                )),
+                            )
+                            .map(Arc::new);
+                    }
+                    if let Some(value) = merged {
+                        let edit = entry.read(None)?.filter(|_| !private).map(|prior| {
+                            (
+                                entry.revision,
+                                reconcile::EditSpan::between(&prior.body, &value.body),
+                            )
+                        });
+                        let mut updated = Entry::write(id, value, key.filter(|_| private))?;
+                        updated.edit = edit;
+                        updated.conflict_of = entry.conflict_of;
+                        *entry = updated;
+                    } else {
+                        let mut variant =
+                            Entry::write(Id::new_v4(), content, key.filter(|_| private))?;
+                        variant.conflict_of = Some(entry.conflict_of.unwrap_or(id));
+                        created = Some(variant.id);
+                        b.data.notes.push(variant);
+                    }
                 } else {
                     ensure!(revision.is_none(), "Unexpected revision");
                     let id = Id::new_v4();
@@ -357,6 +409,34 @@ impl Engine {
                     b.data.notes.swap(pos, other)
                 }
             }
+            ResolveConflict {
+                id,
+                revision,
+                original_revision,
+                keep_variant,
+            } => {
+                let (book, i) = Arc::make_mut(&mut next).locate(id)?;
+                book.writable()?;
+                let variant = &book.data.notes[i];
+                let key = self.keys.get(&book.id);
+                variant.check(revision, key)?;
+                let original = variant.conflict_of.context("No competing version")?;
+                let pos = book
+                    .data
+                    .notes
+                    .iter()
+                    .position(|n| n.id == original && n.id != id)
+                    .context("Original note missing")?;
+                let current = &book.data.notes[pos];
+                current.check(original_revision, key)?;
+                if keep_variant {
+                    let content = variant.read(key)?.context("Unlock the notebook first")?;
+                    let private = current.hidden() || variant.hidden();
+                    book.data.notes[pos] =
+                        Entry::write(original, content, key.filter(|_| private))?;
+                }
+                book.data.notes.remove(i);
+            }
             DeleteNote { id, revision } => {
                 let (b, i) = Arc::make_mut(&mut next).locate(id)?;
                 b.writable()?;
@@ -376,7 +456,18 @@ impl Engine {
                     return self.snapshot(&next, None);
                 }
                 b.writable()?;
-                let (vault, key) = Vault::create(&password)?;
+                let shared = b
+                    .connection
+                    .as_ref()
+                    .map(Connection::shared_vault)
+                    .transpose()?
+                    .flatten();
+                let (vault, key) = if let Some(vault) = shared {
+                    let key = vault.unlock(&password)?;
+                    (vault, key)
+                } else {
+                    Vault::create(&password)?
+                };
                 b.data.vault = Some(vault);
                 key_update = Some((book_id, key));
             }
@@ -401,7 +492,12 @@ impl Engine {
                 let n = &mut b.data.notes[i];
                 n.check(revision, Some(key))?;
                 let content = n.read(Some(key))?.context("Note locked")?;
-                *n = Entry::write(id, content, hidden.then_some(key))?;
+                ensure!(
+                    n.conflict_of.is_none()
+                        && !b.data.notes.iter().any(|v| v.conflict_of == Some(id)),
+                    "Resolve competing versions first"
+                );
+                b.data.notes[i] = Entry::write(id, content, hidden.then_some(key))?;
                 if hidden {
                     close_vault = Some(b.id);
                 }
@@ -436,9 +532,7 @@ impl Engine {
                 Arc::make_mut(&mut next).settings = backup.settings;
                 for mut document in backup.books {
                     document.validate()?;
-                    for n in &mut document.notes {
-                        n.id = Id::new_v4();
-                    }
+                    document.detach_ids();
                     Arc::make_mut(&mut next).books.push(Book::local(document));
                 }
             }
@@ -474,16 +568,36 @@ impl Engine {
                 created = Some(b.id);
                 Arc::make_mut(&mut next).books.push(b);
             }
-            Sync { book_id } => {
-                let b = Arc::make_mut(&mut next).book_mut(book_id)?;
+            Sync {
+                book_id,
+                changes_only,
+            } => {
+                let b = next
+                    .books
+                    .iter()
+                    .find(|b| b.id == book_id)
+                    .context("Notebook not found")?;
                 let pairing = b.connection.as_ref().context("Notebook not paired")?;
+                let unchanged = |engine: &mut Self| {
+                    let current = engine.db()?.library.clone();
+                    if changes_only && engine.displayed_library.ptr_eq(&Arc::downgrade(&current)) {
+                        Ok(Value::Null)
+                    } else {
+                        engine.snapshot(&current, None)
+                    }
+                };
                 if let Some(address) = pairing.address() {
+                    let listening = self.listeners.contains_key(&address);
                     self.listen(address)?;
-                    return self.snapshot(&next, None);
+                    if !listening {
+                        self.displayed_library = Weak::new();
+                    }
+                    return unchanged(self);
                 }
+                let b = Arc::make_mut(&mut next).book_mut(book_id)?;
                 let vault = b.data.vault.clone();
-                if !sync::exchange(b)? {
-                    return self.snapshot(&next, None);
+                if !sync::exchange(b, self.keys.get(&book_id))? {
+                    return unchanged(self);
                 }
                 if b.data.vault != vault {
                     close_vault = Some(b.id);
@@ -493,9 +607,7 @@ impl Engine {
                 let b = Arc::make_mut(&mut next).book_mut(book_id)?;
                 // Detached copies must not collide if the original is paired again.
                 if matches!(b.connection.take(), Some(Connection::Paired { .. })) {
-                    for n in &mut b.data.notes {
-                        n.id = Id::new_v4();
-                    }
+                    b.data.detach_ids();
                 }
                 close_vault = Some(book_id);
             }

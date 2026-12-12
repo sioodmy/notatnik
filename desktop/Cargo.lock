@@ -4326,6 +4326,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "base64 0.22.1",
+ "blake2 0.10.6",
  "chacha20poly1305 0.10.1",
  "chrono",
  "grep-matcher",

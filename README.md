@@ -21,6 +21,12 @@ budowanie, instalację i podpisywanie.
 
 ## Synchronizacja
 
+W otwartej, wcześniej zapisanej notatce we współdzielonym notatniku działa
+autozapis. Gdy oba urządzenia mają otwarty edytor i połączenie z gospodarzem,
+zmiany pojawiają się po kilku sekundach. Rozłączne zmiany tekstu i pól scalają
+się automatycznie. Przy nakładających się zmianach wybierz **Porównaj wersje**
+na karcie notatki. Możesz zachować oryginał albo równoległą edycję.
+
 1. Na pierwszym urządzeniu otwórz notatnik i wybierz udostępnianie. Wybierz
    adres interfejsu LAN lub Tailscale i włącz nasłuch.
 2. Utwórz zaproszenie z prawem odczytu albo edycji. Na drugim urządzeniu

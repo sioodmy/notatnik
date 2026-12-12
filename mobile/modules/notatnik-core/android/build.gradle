@@ -8,6 +8,10 @@ version = '0.1.0'
 
 android {
   namespace 'pl.notatnik.core'
+  defaultConfig {
+    versionCode 1
+    versionName project.version.toString()
+  }
 }
 
 // AGP packages src/main/jniLibs automatically, but will happily build an

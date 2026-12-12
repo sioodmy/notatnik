@@ -187,8 +187,19 @@ impl Notebook {
     }
 
     pub fn finish(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.live_sent.is_some() {
+            self.finish_after_live = true;
+            return;
+        }
         if let Some(note) = self.changed(cx) {
-            self.send(Effect::Save, Job::Save(note), cx);
+            self.send(
+                Effect::Save,
+                Job::SaveDraft(
+                    note,
+                    Box::new(self.draft.as_ref().unwrap().original.clone()),
+                ),
+                cx,
+            );
         } else {
             self.draft = None;
             self.dismiss(w, cx);
@@ -448,6 +459,30 @@ impl Notebook {
             .cursor_pointer()
             .child(head)
             .child(preview)
+            .when_some(note.conflict_of.as_deref().and_then(|id| self.note(id)), |card, original| {
+                let comparing = self.comparing.as_ref() == Some(&note.id);
+                let key = note.id.clone();
+                let card = card.child(btn(cx,"compare",self.t("Porównaj wersje","Compare versions"),move |s,_,_| {
+                    s.comparing = (!comparing).then(||key.clone());
+                }));
+                if !comparing { return card; }
+                let mut actions = row().gap_2();
+                if self.writable(&note.book_id) {
+                    for (keep, label) in [(true,self.t("Zachowaj tę wersję","Keep this version")), (false,self.t("Zachowaj oryginał","Keep original"))] {
+                        let command = json!({"op":"resolveConflict","id":note.id,"revision":note.revision,
+                            "originalRevision":original.revision,"keepVariant":keep});
+                        actions = actions.child(btn(cx,label,label,move |s,_,cx| s.command(Effect::Refresh,command.clone(),cx)));
+                    }
+                }
+                let mut versions = col().gap_2();
+                for (label,version) in [(self.t("Oryginał","Original"),original),(self.t("Równoległa edycja","Concurrent edit"),note)] {
+                    versions = versions.child(self.caption(label))
+                        .child(format!("{} {}",version.emoji,version.title)).child(version.body.clone());
+                    for item in &version.media { versions = versions.child(self.caption(item.title.clone())); }
+                }
+                card.child(versions)
+                    .child(actions)
+            })
             .when(overflow, |p| {
                 p.child(
                     self.caption(self.t("Pokaż więcej  ↓", "Show more  ↓"))
@@ -519,6 +554,10 @@ impl Notebook {
                 |s, w, cx| s.finish(w, cx),
             ))
             .child(self.caption(name).truncate().max_w(relative(0.24)))
+            .when(
+                !note.id.is_empty() && self.book(&note.book_id).is_some_and(|b| b.connected),
+                |r| r.child(self.caption(self.t("Autozapis", "Autosave"))),
+            )
             .when(note.hidden, |r| r.child(icon(I::Lock).text_color(c.red)))
             .child(space())
             .child(

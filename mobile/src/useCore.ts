@@ -20,7 +20,7 @@ function explain(op: Command['op'], english: boolean) {
 
 const idleTimeout = 5 * 60_000;
 
-export function useCore(onLock: () => void, editing: boolean) {
+export function useCore(onLock: () => void, editing?: string) {
   const [data, setData] = useState<Snapshot>();
   const [failed, setFailed] = useState(false);
   const [covered, setCovered] = useState(AppState.currentState !== 'active');
@@ -46,6 +46,7 @@ export function useCore(onLock: () => void, editing: boolean) {
       if (command.op === 'sync' || command.op === 'disconnect') {
         setSyncErrors(ids => ids.filter(id => id !== command.bookId));
       }
+      if (!snapshot) return latest.current;
       latest.current = snapshot;
       setData(snapshot);
       setFailed(false);
@@ -79,6 +80,7 @@ export function useCore(onLock: () => void, editing: boolean) {
     let lastRefresh = 0;
     let lastSync = 0;
     let syncing = false;
+    let offline = false;
     async function tick() {
       const current = latest.current;
       if (!current || AppState.currentState !== 'active' || locking.current) return;
@@ -87,16 +89,16 @@ export function useCore(onLock: () => void, editing: boolean) {
         lock();
         return;
       }
-      const connected = current.books.filter(b => b.connected);
-      if (isEditing.current || syncing || !connected.length) return;
+      const connected = current.books.filter(b => b.connected && (!isEditing.current || b.id === isEditing.current));
+      if (syncing || !connected.length) return;
       const epoch = generation.current;
       syncing = true;
       try {
-        if (now - lastSync > 60_000) {
+        if (now - lastSync >= (isEditing.current ? (offline ? 15_000 : 1800) : 60_000)) {
           lastSync = now;
           for (const book of connected) {
-            if (generation.current !== epoch || isEditing.current || AppState.currentState !== 'active') break;
-            await mutate({ op: 'sync', bookId: book.id }, true);
+            if (generation.current !== epoch || AppState.currentState !== 'active') break;
+            offline = !(await mutate({ op: 'sync', bookId: book.id, changesOnly: true }, true));
           }
         } else if (now - lastRefresh > 15_000) {
           // Incoming peer changes do not require a local command.
@@ -107,7 +109,7 @@ export function useCore(onLock: () => void, editing: boolean) {
         syncing = false;
       }
     }
-    const timer = setInterval(tick, 3000);
+    const timer = setInterval(tick, 2000);
     const sub = AppState.addEventListener('change', state => {
       setCovered(state !== 'active');
       if (state === 'background') lock();

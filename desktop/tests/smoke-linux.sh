@@ -39,6 +39,11 @@ xdotool type "smoke"
 sleep 0.6
 xdotool key Return
 sleep 0.3
-xdotool key ctrl+a ctrl+c
-copied=$(timeout 5 xclip -selection clipboard -o)
-[[ "$copied" == "$title" ]]
+for attempt in {1..15}; do
+  xdotool key ctrl+a ctrl+c
+  sleep 0.2
+  copied=$(timeout 1 xclip -selection clipboard -t UTF8_STRING -o 2>/dev/null || true)
+  [[ "$copied" != "$title" ]] || exit 0
+done
+echo "Saved title missing from the reopened editor" >&2
+exit 1

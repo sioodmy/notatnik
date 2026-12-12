@@ -1,7 +1,8 @@
 use crate::{
     Repository,
-    crypto::{Vault, random},
+    crypto::{Secret, Vault, random},
     model::{Book, Document, Entry, Id},
+    reconcile::{self, Ancestors},
     transport::{self, Channel},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -34,6 +35,8 @@ pub enum Connection {
         invite: Invite,
         version: Id,
         base: Box<Manifest>,
+        #[serde(default)]
+        ancestors: Arc<Ancestors>,
     },
 }
 
@@ -81,6 +84,7 @@ impl Invite {
         book.connection = Some(Connection::Paired {
             invite: self,
             version,
+            ancestors: Arc::new(reconcile::capture(&book.data.notes)),
             base,
         });
         Ok(book)
@@ -100,6 +104,17 @@ impl Connection {
             editor: random()?,
             version: Id::new_v4(),
         })
+    }
+    pub fn shared_vault(&self) -> Result<Option<Vault>> {
+        if let Self::Paired { invite, .. } = self {
+            let Reply::Data { document, .. } = invite.send(Request::Pull(None))? else {
+                bail!("Peer did not provide a notebook")
+            };
+            document.validate()?;
+            Ok(document.vault)
+        } else {
+            Ok(None)
+        }
     }
     pub fn address(&self) -> Option<SocketAddr> {
         match self {
@@ -181,7 +196,13 @@ fn merge_field<T: PartialEq + Clone>(base: &T, local: &T, remote: &mut T) -> Res
 // Three-way merge, independent of device clocks. A delete only removes an
 // unchanged item. Concurrent edits survive as separate notes. A later retry
 // uses the same conflict ID, so loss of an acknowledgement is idempotent.
-fn merge(base: &Manifest, local: &Document, mut remote: Document) -> Result<Document> {
+fn merge(
+    key: Option<&Secret>,
+    ancestors: &Ancestors,
+    base: &Manifest,
+    local: &Document,
+    mut remote: Document,
+) -> Result<Document> {
     merge_field(&base.name, &local.name, &mut remote.name)?;
     merge_field(&base.color, &local.color, &mut remote.color)?;
     merge_field(&base.vault, &local.vault, &mut remote.vault)?;
@@ -203,17 +224,40 @@ fn merge(base: &Manifest, local: &Document, mut remote: Document) -> Result<Docu
         }
         if let Some(&i) = positions.get(&note.id) {
             let other = &remote.notes[i];
-            if other.revision == note.revision {
+            if other.revision == note.revision || other.merged_revision == Some(note.revision) {
                 continue;
             }
             if old == Some(&other.revision) {
                 remote.notes[i] = note.clone();
             } else {
+                let private = note.hidden() || other.hidden();
                 ensure!(
-                    other.hidden() == note.hidden(),
-                    "Conflicting privacy changes. Keep a local backup and resolve before syncing."
+                    note.hidden() == other.hidden() || key.is_some(),
+                    "Unlock the shared notebook to merge a privacy change"
                 );
+                if let (Some(base), Some(a), Some(b)) =
+                    (ancestors.get(&note.id), note.read(key)?, other.read(key)?)
+                    && let Some(content) = base.merge(
+                        &a,
+                        &b,
+                        note.edit
+                            .as_ref()
+                            .zip(other.edit.as_ref())
+                            .filter(|((x, _), (y, _))| x == y && Some(x) == old)
+                            .map(|((_, x), (_, y))| (x, y)),
+                    )
+                {
+                    if content != *b || private != other.hidden() {
+                        let mut merged =
+                            Entry::write(note.id, Arc::new(content), key.filter(|_| private))?;
+                        merged.conflict_of = other.conflict_of;
+                        merged.merged_revision = Some(note.revision);
+                        remote.notes[i] = merged;
+                    }
+                    continue;
+                }
                 let mut conflict = note.clone();
+                conflict.conflict_of = Some(other.conflict_of.unwrap_or(other.id));
                 conflict.id = note.revision;
                 if !positions.contains_key(&conflict.id) {
                     remote.notes.push(conflict)
@@ -221,6 +265,22 @@ fn merge(base: &Manifest, local: &Document, mut remote: Document) -> Result<Docu
             }
         } else {
             remote.notes.push(note.clone())
+        }
+    }
+    // A privacy change on one device also covers any concurrent variants.
+    let private_groups: HashSet<_> = remote
+        .notes
+        .iter()
+        .filter(|n| n.hidden())
+        .map(|n| n.conflict_of.unwrap_or(n.id))
+        .collect();
+    for n in &mut remote.notes {
+        if !n.hidden() && private_groups.contains(&n.conflict_of.unwrap_or(n.id)) {
+            let key = key.context("Unlock the shared notebook to merge a privacy change")?;
+            let mut hidden =
+                Entry::write(n.id, n.read(None)?.context("Missing content")?, Some(key))?;
+            hidden.conflict_of = n.conflict_of;
+            *n = hidden;
         }
     }
     let prior = base
@@ -261,11 +321,12 @@ enum Reply {
     Data { version: Id, document: Document },
 }
 
-pub fn exchange(book: &mut Book) -> Result<bool> {
+pub fn exchange(book: &mut Book, key: Option<&Secret>) -> Result<bool> {
     let Some(Connection::Paired {
         invite,
         version,
         base,
+        ancestors,
     }) = &mut book.connection
     else {
         bail!("Not a paired notebook")
@@ -285,7 +346,7 @@ pub fn exchange(book: &mut Book) -> Result<bool> {
             } => {
                 document.validate()?;
                 if dirty {
-                    (v, merge(base, &book.data, document)?, true)
+                    (v, merge(key, ancestors, base, &book.data, document)?, true)
                 } else {
                     (v, document, false)
                 }
@@ -304,6 +365,7 @@ pub fn exchange(book: &mut Book) -> Result<bool> {
         } else {
             new_version
         };
+        *ancestors = Arc::new(reconcile::capture(&data.notes));
         **base = Manifest::of(&data);
         std::mem::swap(&mut book.data, &mut data);
         return Ok(true);

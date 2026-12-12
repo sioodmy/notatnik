@@ -46,6 +46,7 @@ are listed below. Errors throw; retain unsaved edits and show an actionable erro
 | createBook | name, color | color is #rrggbb |
 | renameBook | bookId, name, color | |
 | saveNote | bookId, title, emoji, body, media; **id, revision** for update only | preserve media, hidden status. New notes append. |
+| resolveConflict | id, revision, originalRevision, keepVariant | Compare the variant identified by id with its conflictOf note. Both revisions must still match. |
 | deleteNote | id, revision | |
 | move | id, direction: -1 or 1 | one step in its notebook |
 | unlock | bookId, password | first call sets the password if no vault exists; minimum 8 characters or 6-digit PIN |
@@ -75,3 +76,10 @@ Sharing grants access to the notebook, not the vault password. Use a separate
 strong password for hidden notes. A previously shared plaintext note cannot be
 recalled from a recipient's backups. The desktop and mobile clients must not
 send passwords, plaintext, or media to any network endpoint themselves.
+
+
+Open editors in shared notebooks periodically save and exchange edits. Supplying
+the editor's original content as `base` and its privacy as `wasHidden` on
+`saveNote` permits a stale draft to merge against the current revision.
+Overlapping changes produce a variant with `conflictOf` pointing to the
+original. Private variants remain encrypted and require unlocking to compare.

@@ -63,6 +63,7 @@ pub struct Channel {
 }
 
 fn configure(stream: &TcpStream) -> Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     stream.set_nodelay(true)?;

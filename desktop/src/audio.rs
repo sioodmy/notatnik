@@ -247,10 +247,9 @@ impl Audio {
     }
 }
 
-pub fn start() -> (
-    mpsc::Sender<(u64, Action)>,
-    async_channel::Receiver<(u64, Event)>,
-) {
+type Events = async_channel::Receiver<(u64, Event)>;
+
+pub fn start() -> (mpsc::Sender<(u64, Action)>, Events) {
     let (tx, commands) = mpsc::channel();
     let (events, rx) = async_channel::unbounded();
     thread::spawn(move || {

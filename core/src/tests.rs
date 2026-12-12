@@ -340,3 +340,125 @@ fn calendar_points_to_the_chosen_inline_tag_after_an_emoji() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn three_writers_merge_offline_then_resolve_overlapping_edits() -> Result<()> {
+    let (a, b, c) = (tempdir()?, tempdir()?, tempdir()?);
+    let mut host = Engine::open(a.path())?;
+    let mut phone = Engine::open(b.path())?;
+    let mut tablet = Engine::open(c.path())?;
+    let book = first(&mut host);
+    let note = add(&mut host, &book, "a\nb\nc");
+    listen(&mut host, &book);
+    let invite = invite(&mut host, &book, false);
+    let p = run(&mut phone, json!({"op":"join","invite":invite}));
+    let t = run(&mut tablet, json!({"op":"join","invite":invite}));
+    let ps = json!({"op":"sync","bookId":p["createdId"]});
+    let ts = json!({"op":"sync","bookId":t["createdId"]});
+    run(&mut host, update(&note, "A\nb\nc"));
+    run(&mut phone, update(&p["notes"][0], "a\nb\nC"));
+    let mut rename = update(&t["notes"][0], "a\nb\nc");
+    rename["title"] = json!("Tytuł");
+    run(&mut tablet, rename);
+    run(&mut phone, ps.clone());
+    run(&mut tablet, ts.clone());
+    let state = run(&mut phone, ps.clone());
+    assert_eq!(state["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(state["notes"][0]["body"], "A\nb\nC");
+    assert_eq!(state["notes"][0]["title"], "Tytuł");
+    run(&mut phone, update(&state["notes"][0], "telefon"));
+    let current = snapshot(&mut host)["notes"][0].clone();
+    run(&mut host, update(&current, "desktop"));
+    let versions = run(&mut phone, ps.clone());
+    let variant = &versions["notes"][1];
+    assert_eq!(variant["conflictOf"], note["id"]);
+    let mut choose = json!({"op":"resolveConflict","id":variant["id"],"revision":variant["revision"],
+        "originalRevision":current["revision"],"keepVariant":true});
+    assert!(phone.execute(choose.clone()).is_err());
+    choose["originalRevision"] = versions["notes"][0]["revision"].clone();
+    run(&mut phone, choose);
+    run(&mut phone, ps);
+    for state in [snapshot(&mut host), run(&mut tablet, ts)] {
+        assert_eq!(state["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(state["notes"][0]["body"], "telefon");
+        assert_eq!(state["notes"][0]["id"], note["id"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn live_edits_merge_within_a_unicode_line_and_preserve_collisions() -> Result<()> {
+    let dir = tempdir()?;
+    let mut host = Engine::open(dir.path())?;
+    let book = first(&mut host);
+    let note = add(&mut host, &book, "☕ rano i wieczorem");
+    run(&mut host, update(&note, "☕ rano i nocą"));
+    let mut live = update(&note, "🍵 rano i wieczorem");
+    live["base"] =
+        json!({"title":note["title"],"body":note["body"],"emoji":note["emoji"],"media":[]});
+    let merged = run(&mut host, live.clone());
+    assert_eq!(merged["notes"][0]["body"], "🍵 rano i nocą");
+    live["body"] = json!("🥐 rano i wieczorem");
+    let conflict = run(&mut host, live);
+    assert_eq!(conflict["notes"][1]["conflictOf"], note["id"]);
+    Ok(())
+}
+
+#[test]
+fn hiding_while_a_peer_is_editing_preserves_private_edits() -> Result<()> {
+    let (a, b) = (tempdir()?, tempdir()?);
+    let mut host = Engine::open(a.path())?;
+    let mut phone = Engine::open(b.path())?;
+    let book = first(&mut host);
+    let note = add(&mut host, &book, "przed");
+    listen(&mut host, &book);
+    let code = invite(&mut host, &book, false);
+    let joined = run(&mut phone, json!({"op":"join","invite":code}));
+    run(
+        &mut host,
+        json!({"op":"unlock","bookId":book,"password":"wspolne haslo"}),
+    );
+    run(
+        &mut host,
+        json!({"op":"protect","id":note["id"],"revision":note["revision"],"hidden":true}),
+    );
+    run(&mut phone, update(&joined["notes"][0], "prywatna zmiana"));
+    let sync = json!({"op":"sync","bookId":joined["createdId"]});
+    assert!(phone.execute(sync.clone()).is_err());
+    run(
+        &mut phone,
+        json!({"op":"unlock","bookId":joined["createdId"],"password":"wspolne haslo"}),
+    );
+    let state = run(&mut phone, sync);
+    assert_eq!(state["notes"][0]["body"], "prywatna zmiana");
+    assert_eq!(state["notes"][0]["hidden"], true);
+    assert_eq!(snapshot(&mut host)["notes"], json!([]));
+    let backup = run(&mut host, json!({"op":"export"}));
+    assert!(!backup["json"].as_str().unwrap().contains("prywatna zmiana"));
+    Ok(())
+}
+
+#[test]
+fn live_poll_merges_two_edits_in_a_sentence() -> Result<()> {
+    let (a, b) = (tempdir()?, tempdir()?);
+    let mut host = Engine::open(a.path())?;
+    let mut phone = Engine::open(b.path())?;
+    let book = first(&mut host);
+    let n = add(&mut host, &book, "Dziś ☕ o ósmej");
+    listen(&mut host, &book);
+    let code = invite(&mut host, &book, false);
+    let p = run(&mut phone, json!({"op":"join","invite":code}));
+    let poll = json!({"op":"sync","bookId":p["createdId"],"changesOnly":true});
+    assert!(run(&mut phone, poll.clone()).is_null());
+    run(&mut host, update(&n, "Jutro ☕ o ósmej"));
+    run(&mut phone, update(&p["notes"][0], "Dziś ☕ o dziewiątej"));
+    let merged = run(&mut phone, poll.clone());
+    assert_eq!(merged["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(merged["notes"][0]["body"], "Jutro ☕ o dziewiątej");
+    assert_eq!(
+        snapshot(&mut host)["notes"][0]["body"],
+        merged["notes"][0]["body"]
+    );
+    assert!(run(&mut phone, poll).is_null());
+    Ok(())
+}

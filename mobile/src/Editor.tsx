@@ -1,4 +1,4 @@
-import { useContext, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { Alert, Keyboard, Pressable, ScrollView, TextInput, View } from 'react-native';
 import { Playback, Recorder } from './Audio';
 import { DateSheet } from './Calendar';
@@ -23,7 +23,8 @@ type Tool = { type: 'date'; target: Target; tag?: Tag } | { type: 'album'; album
 
 const emojis = ['🌿', '✍️', '💡', '🧑‍💻', '🎧', '✨', '☕', '🍊', '🥐', '📚', '🗺️', '✈️', '🎨', '🌙', '☀️', '💛', '🏠', '🐾'];
 
-export function Editor({ session, book, otherBytes, change, mutate, close, showStory }: {
+export function Editor({ remote, acknowledge, session, book, otherBytes, change, mutate, close, showStory }: {
+  remote?: Note; acknowledge: (sent: Session, remote: Note) => void;
   session: Session; book: Book; otherBytes: number; change: (draft: Draft) => void; mutate: Mutate; close: (saved?: string) => void; showStory: ShowStory;
 }) {
   const { t, c } = useUI();
@@ -31,6 +32,7 @@ export function Editor({ session, book, otherBytes, change, mutate, close, showS
   const { draft, original } = session;
   const [editing, setEditing] = useState<Block>();
   const [tool, setTool] = useState<Tool>();
+  const [finishPending, setFinishPending] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(false);
   const [highlight, setHighlight] = useState(session.line);
@@ -46,8 +48,37 @@ export function Editor({ session, book, otherBytes, change, mutate, close, showS
     : !!(draft.title.trim() || draft.body.trim() || draft.media.length);
   const available = maxBytes - otherBytes - mediaBytes(draft.media);
 
+  const writing = useRef<Promise<void> | undefined>(undefined);
+  const latest = useRef(session);
+  latest.current = session;
+  const live = !!original && book.connected;
+  useEffect(() => {
+    if (live && !dirty && !writing.current && remote && (remote.revision !== original?.revision || remote.id !== original?.id)) {
+      if (remote.body !== draft.body && editing && remote.body.split('\n')[editing.index] !== lines[editing.index]) setEditing(undefined);
+      acknowledge(session, remote);
+    }
+  }, [live, dirty, remote, original, draft, session, acknowledge]);
+  useEffect(() => {
+    if (!live || !dirty || saving || book.readOnly || saveError) return;
+    const timer = setInterval(() => {
+      if (writing.current) return;
+      const sent = latest.current;
+      writing.current = (async () => {
+        const result = await mutate(saveCommand(sent.draft, sent.original));
+        const updated = result?.notes.find(n => n.id === (result.createdId ?? sent.draft.id));
+        if (updated) {
+          if (updated.body !== sent.draft.body && latest.current.draft === sent.draft) {
+            setEditing(block => block && updated.body.split('\n')[block.index] === sent.draft.body.split('\n')[block.index] ? block : undefined);
+          }
+          acknowledge(sent, updated);
+        } else setSaveError(true);
+      })().finally(() => { writing.current = undefined; });
+    }, 700);
+    return () => clearInterval(timer);
+  }, [live, dirty, saving, book.readOnly, saveError, mutate, acknowledge]);
+
   function patch(fields: Partial<Draft>) {
-    if (!readOnly) change({ ...draft, ...fields });
+    if (!readOnly) { setSaveError(false); change({ ...draft, ...fields }); }
   }
   function replace(block: Block, text: string, media = draft.media) {
     const next = [...lines];
@@ -141,19 +172,23 @@ export function Editor({ session, book, otherBytes, change, mutate, close, showS
 
   async function done(asCopy = false) {
     if (saving) return;
+    if (writing.current) { await writing.current; setFinishPending(true); return; }
     endEdit();
     if (!dirty || book.readOnly) return close();
     setSaving(true);
     const value = asCopy && original && !original.hidden
       ? { ...draft, id: undefined, revision: undefined, title: `${draft.title} · ${t('kopia', 'copy')}` }
       : draft;
-    const result = await mutate(saveCommand(value));
+    const result = await mutate(saveCommand(value,asCopy ? undefined : original));
     if (result) close(result.createdId);
     else {
       setSaving(false);
       setSaveError(true);
     }
   }
+  useEffect(() => {
+    if (finishPending) { setFinishPending(false); void done(); }
+  }, [finishPending]);
   useBack(() => { if (tool) closeTool(); else void done(); });
   function discard() {
     Alert.alert(t('Odrzucić zmiany?', 'Discard changes?'), undefined, [
@@ -166,7 +201,7 @@ export function Editor({ session, book, otherBytes, change, mutate, close, showS
     <View style={[styles.row, { paddingHorizontal: 10, minHeight: 52, gap: 4 }]}>
       <Action icon="chevron-back" label={t('Wróć', 'Back')} onPress={() => done()} disabled={saving} />
       <Icon name={original?.hidden ? 'lock-closed' : 'book'} size={16} color={book.color} />
-      <Txt muted numberOfLines={1} style={[styles.grow, styles.small]}>{book.name}</Txt>
+      <Txt muted numberOfLines={1} style={[styles.grow, styles.small]}>{book.name}{live && !book.readOnly ? t(" · Autozapis"," · Autosave") : ""}</Txt>
       {dirty && !book.readOnly && <Action label={t('Odrzuć zmiany', 'Discard changes')} icon="arrow-undo-outline" disabled={saving} onPress={discard} />}
       <Button label={saving ? t('Zapisuję…', 'Saving…') : t('Gotowe', 'Done')} onPress={() => done()} disabled={saving} />
     </View>

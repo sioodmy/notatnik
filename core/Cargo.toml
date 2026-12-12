@@ -1,0 +1,24 @@
+[package]
+name = "notatnik-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+
+[dependencies]
+anyhow = "1"
+argon2 = { version = "0.5", features = ["zeroize"] }
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+grep-matcher = "0.1.10"
+grep-regex = "0.1.15"
+if-addrs = "0.16"
+miniz_oxide = "0.9"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive","rc"] }
+serde_json = "1"
+snow = { version = "0.10", default-features = false, features = ["std","default-resolver","use-chacha20poly1305","use-blake2","use-curve25519","use-getrandom"] }
+tempfile = "3"
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"

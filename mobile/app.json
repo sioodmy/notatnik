@@ -1,0 +1,34 @@
+{
+  "expo": {
+    "name": "Notatnik",
+    "slug": "notatnik",
+    "version": "1.0.0",
+    "icon": "./assets/icon.png",
+    "ios": {
+      "bundleIdentifier": "pl.notatnik.app",
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Notatnik wymienia zaszyfrowane notatki bezpośrednio z Twoimi urządzeniami w sieci lokalnej lub Tailscale."
+      }
+    },
+    "android": {
+      "package": "pl.notatnik.app",
+      "allowBackup": false,
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.ACCESS_LOCAL_NETWORK"
+      ],
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/mark.png",
+        "backgroundColor": "#ed513c"
+      }
+    },
+    "plugins": [
+      ["expo-splash-screen", { "image": "./assets/mark.png", "imageWidth": 156, "backgroundColor": "#ed513c" }],
+      ["expo-secure-store", { "faceIDPermission": "Odblokuj prywatne notatki za pomocą Face ID." }],
+      ["expo-image-picker", { "photosPermission": "Wybierz zdjęcia do albumu w notatce.", "cameraPermission": false, "microphonePermission": "Nagraj wiadomość głosową w notatce." }],
+      ["expo-audio", { "microphonePermission": "Nagraj wiadomość głosową w notatce.", "enableBackgroundRecording": false, "enableBackgroundPlayback": false }]
+    ]
+  }
+}

@@ -1,0 +1,539 @@
+//! One offline engine per app installation. UI commands are serialized by the
+//! caller. Incoming peer changes commit under the same lock as local writes.
+mod archive;
+mod crypto;
+mod model;
+mod queries;
+mod storage;
+mod sync;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+use anyhow::{Context, Result, anyhow, ensure};
+use crypto::{Secret, Vault};
+use model::{Backup, Book, Content, Document, Entry, Id, Library, Media};
+use queries::Indexed;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, Weak},
+};
+use storage::Storage;
+use sync::{Connection, Listener};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum Command {
+    Snapshot,
+    CreateBook {
+        name: String,
+        color: String,
+    },
+    RenameBook {
+        book_id: Id,
+        name: String,
+        color: String,
+    },
+    SaveNote {
+        book_id: Id,
+        id: Option<Id>,
+        revision: Option<Id>,
+        title: String,
+        emoji: String,
+        body: String,
+        media: Vec<Media>,
+    },
+    Move {
+        id: Id,
+        direction: i8,
+    },
+    DeleteNote {
+        id: Id,
+        revision: Id,
+    },
+    Unlock {
+        book_id: Id,
+        password: String,
+    },
+    Lock {
+        book_id: Option<Id>,
+    },
+    Protect {
+        id: Id,
+        revision: Id,
+        hidden: bool,
+    },
+    Settings {
+        language: String,
+        theme: String,
+        sleep_days: u8,
+    },
+    Search {
+        query: String,
+        book_id: Option<Id>,
+    },
+    Calendar {
+        month: String,
+    },
+    TouchMedia {
+        media_id: String,
+        note_id: Option<Id>,
+    },
+    Export,
+    Import {
+        json: String,
+    },
+    Addresses,
+    Connect {
+        book_id: Id,
+        address: SocketAddr,
+    },
+    Invite {
+        book_id: Id,
+        read_only: bool,
+    },
+    Join {
+        invite: String,
+    },
+    Sync {
+        book_id: Id,
+    },
+    Disconnect {
+        book_id: Id,
+    },
+}
+
+struct Repository {
+    storage: Storage,
+    library: Arc<Library>,
+    generation: u64,
+}
+impl Repository {
+    fn commit(&mut self, mut next: Library) -> Result<()> {
+        let remaining: HashSet<_> = next
+            .books
+            .iter()
+            .flat_map(|b| &b.data.notes)
+            .filter(|n| n.has_media())
+            .map(|n| n.id)
+            .collect();
+        next.last_played.retain(|id, _| remaining.contains(id));
+        next.validate()?;
+        self.storage.save(&next)?;
+        self.library = Arc::new(next);
+        self.generation += 1;
+        Ok(())
+    }
+}
+
+pub struct Engine {
+    listeners: HashMap<SocketAddr, Listener>,
+    repo: Arc<Mutex<Repository>>,
+    keys: HashMap<Id, Secret>,
+    index: HashMap<Id, Indexed>,
+    indexed_library: Weak<Library>,
+}
+
+impl Engine {
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let (storage, library) = Storage::open(dir.as_ref())?;
+        let addresses = library
+            .books
+            .iter()
+            .filter_map(|b| b.connection.as_ref()?.address())
+            .collect::<HashSet<_>>();
+        let repo = Arc::new(Mutex::new(Repository {
+            storage,
+            library: Arc::new(library),
+            generation: 0,
+        }));
+        let mut engine = Self {
+            repo,
+            listeners: HashMap::new(),
+            keys: HashMap::new(),
+            index: HashMap::new(),
+            indexed_library: Weak::new(),
+        };
+        // A missing Wi-Fi interface must not prevent offline startup. `sync`
+        // retries the bind and returns the actual error to the UI.
+        for addr in addresses {
+            let _ = engine.listen(addr);
+        }
+        Ok(engine)
+    }
+    fn listen(&mut self, addr: SocketAddr) -> Result<()> {
+        if let std::collections::hash_map::Entry::Vacant(v) = self.listeners.entry(addr) {
+            v.insert(Listener::start(addr, &self.repo)?);
+        }
+        Ok(())
+    }
+    fn db(&self) -> Result<MutexGuard<'_, Repository>> {
+        self.repo.lock().map_err(|_| anyhow!("Storage unavailable"))
+    }
+    fn refresh(&mut self, library: &Arc<Library>) -> Result<()> {
+        if self.indexed_library.as_ptr() == Arc::as_ptr(library) {
+            return Ok(());
+        }
+        let mut visible = HashSet::new();
+        for b in &library.books {
+            let key = self.keys.get(&b.id);
+            for n in &b.data.notes {
+                if n.hidden() && key.is_none() {
+                    continue;
+                }
+                visible.insert(n.id);
+                if self
+                    .index
+                    .get(&n.id)
+                    .is_some_and(|i| i.revision == n.revision)
+                {
+                    continue;
+                }
+                if let Some(c) = n.read(key)? {
+                    self.index.insert(n.id, Indexed::new(n.revision, c));
+                }
+            }
+        }
+        self.index.retain(|id, _| visible.contains(id));
+        self.indexed_library = Arc::downgrade(library);
+        Ok(())
+    }
+    fn snapshot(&mut self, library: &Arc<Library>, created: Option<Id>) -> Result<Value> {
+        self.refresh(library)?;
+        let mut books = Vec::new();
+        let mut notes = Vec::new();
+        for b in &library.books {
+            let address = b.connection.as_ref().and_then(Connection::address);
+            books.push(json!({"id":b.id,"name":b.data.name,"color":b.data.color,
+                "unlocked":self.keys.contains_key(&b.id),"protected":b.data.vault.is_some(),
+                "connected":b.connection.is_some(),"readOnly":b.read_only(),"address":address,
+                "listening":address.is_some_and(|a|self.listeners.contains_key(&a))}));
+            for n in &b.data.notes {
+                if let Some(i) = self.index.get(&n.id) {
+                    let c = &i.content;
+                    notes.push(json!({"id":n.id,"bookId":b.id,"revision":n.revision,"modified":n.modified,
+                        "lastMediaUse":library.last_played.get(&n.id).copied().unwrap_or(0),
+                        "hidden":n.hidden(),"title":c.title,"emoji":c.emoji,"body":c.body,"media":c.media}));
+                }
+            }
+        }
+        let mut value = json!({"settings":library.settings});
+        value["books"] = Value::Array(books);
+        value["notes"] = Value::Array(notes);
+        if let Some(id) = created {
+            value["createdId"] = json!(id)
+        }
+        Ok(value)
+    }
+
+    pub fn execute(&mut self, command: Value) -> Result<Value> {
+        let cmd: Command =
+            serde_json::from_value(command).map_err(|_| anyhow!("Invalid command or fields"))?;
+        // Do not hold a lock across a network operation or Argon2. If another
+        // peer commits in the meantime, never write our outdated snapshot.
+        let (mut next, generation) = {
+            let db = self.db()?;
+            (db.library.clone(), db.generation)
+        };
+        let mut created = None;
+        let mut key_update = None;
+        let mut close_vault = None;
+        let mut new_listener = None;
+        use Command::*;
+        match cmd {
+            Snapshot => return self.snapshot(&next, None),
+            Addresses => return Ok(json!(transport::addresses()?)),
+            TouchMedia { media_id, note_id } => {
+                if next.settings.sleep_days == 0 {
+                    return Ok(Value::Null);
+                }
+                self.refresh(&next)?;
+                let time = archive::now();
+                let mut changed = false;
+                for (id, n) in &self.index {
+                    if note_id.is_none_or(|target| *id == target)
+                        && n.content.media.iter().any(|media| media.id == media_id)
+                        && time
+                            .saturating_sub(next.last_played.get(id).copied().unwrap_or_default())
+                            >= 3_600_000
+                    {
+                        Arc::make_mut(&mut next).last_played.insert(*id, time);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let mut db = self.db()?;
+                    ensure!(generation == db.generation, "Retry media activity update");
+                    db.commit(Arc::unwrap_or_clone(next))?;
+                }
+                return Ok(Value::Null);
+            }
+            Search { query, book_id } => {
+                ensure!(query.len() <= 2048, "Query too long");
+                self.refresh(&next)?;
+                let notes = next
+                    .books
+                    .iter()
+                    .filter(|b| book_id.is_none_or(|id| id == b.id))
+                    .flat_map(|b| &b.data.notes)
+                    .filter_map(|n| Some((n.id, self.index.get(&n.id)?)));
+                return queries::search(notes, &query);
+            }
+            Calendar { month } => {
+                self.refresh(&next)?;
+                let notes = next
+                    .books
+                    .iter()
+                    .flat_map(|b| &b.data.notes)
+                    .filter_map(|n| Some((n.id, self.index.get(&n.id)?)));
+                return queries::calendar(notes, &month);
+            }
+            CreateBook { name, color } => {
+                let book = Book::local(Document::new(name.trim().to_owned(), color));
+                created = Some(book.id);
+                Arc::make_mut(&mut next).books.push(book);
+            }
+            RenameBook {
+                book_id,
+                name,
+                color,
+            } => {
+                let b = Arc::make_mut(&mut next).book_mut(book_id)?;
+                b.writable()?;
+                b.data.name = name.trim().into();
+                b.data.color = color;
+            }
+            SaveNote {
+                book_id,
+                id,
+                revision,
+                title,
+                emoji,
+                body,
+                media,
+            } => {
+                let b = Arc::make_mut(&mut next).book_mut(book_id)?;
+                b.writable()?;
+                let content = Arc::new(Content {
+                    title,
+                    emoji,
+                    body,
+                    media,
+                });
+                if let Some(id) = id {
+                    let entry = b
+                        .data
+                        .notes
+                        .iter_mut()
+                        .find(|n| n.id == id)
+                        .context("Note not found in this notebook")?;
+                    let key = self.keys.get(&book_id);
+                    entry.check(revision.context("Missing revision")?, key)?;
+                    *entry = Entry::write(id, content, key.filter(|_| entry.hidden()))?;
+                } else {
+                    ensure!(revision.is_none(), "Unexpected revision");
+                    let id = Id::new_v4();
+                    b.data.notes.push(Entry::write(id, content, None)?);
+                    created = Some(id);
+                }
+            }
+            Move { id, direction } => {
+                ensure!(matches!(direction, -1 | 1), "Invalid direction");
+                let (b, pos) = Arc::make_mut(&mut next).locate(id)?;
+                b.writable()?;
+                let visible = |i: usize| !b.data.notes[i].hidden() || self.keys.contains_key(&b.id);
+                ensure!(visible(pos), "Unlock the notebook first");
+                let other = if direction < 0 {
+                    (0..pos).rev().find(|&i| visible(i))
+                } else {
+                    ((pos + 1)..b.data.notes.len()).find(|&i| visible(i))
+                };
+                if let Some(other) = other {
+                    b.data.notes.swap(pos, other)
+                }
+            }
+            DeleteNote { id, revision } => {
+                let (b, i) = Arc::make_mut(&mut next).locate(id)?;
+                b.writable()?;
+                b.data.notes[i].check(revision, self.keys.get(&b.id))?;
+                b.data.notes.remove(i);
+            }
+            Unlock { book_id, password } => {
+                let password = Zeroizing::new(password);
+                let b = Arc::make_mut(&mut next).book_mut(book_id)?;
+                if let Some(v) = &b.data.vault {
+                    let key = v.unlock(&password)?;
+                    for entry in b.data.notes.iter().filter(|n| n.hidden()) {
+                        entry.read(Some(&key))?;
+                    }
+                    self.keys.insert(book_id, key);
+                    self.indexed_library = Weak::new();
+                    return self.snapshot(&next, None);
+                }
+                b.writable()?;
+                let (vault, key) = Vault::create(&password)?;
+                b.data.vault = Some(vault);
+                key_update = Some((book_id, key));
+            }
+            Lock { book_id } => {
+                if let Some(id) = book_id {
+                    self.keys.remove(&id);
+                } else {
+                    self.keys.clear()
+                }
+                self.index.clear();
+                self.indexed_library = Weak::new();
+                return self.snapshot(&next, None);
+            }
+            Protect {
+                id,
+                revision,
+                hidden,
+            } => {
+                let (b, i) = Arc::make_mut(&mut next).locate(id)?;
+                b.writable()?;
+                let key = self.keys.get(&b.id).context("Unlock the notebook first")?;
+                let n = &mut b.data.notes[i];
+                n.check(revision, Some(key))?;
+                let content = n.read(Some(key))?.context("Note locked")?;
+                *n = Entry::write(id, content, hidden.then_some(key))?;
+                if hidden {
+                    close_vault = Some(b.id);
+                }
+            }
+            Settings {
+                language,
+                theme,
+                sleep_days,
+            } => {
+                Arc::make_mut(&mut next).settings = model::Settings {
+                    language,
+                    theme,
+                    sleep_days,
+                }
+            }
+            Export => {
+                let next = Arc::unwrap_or_clone(next);
+                let backup = Backup {
+                    version: 1,
+                    settings: next.settings,
+                    books: next.books.into_iter().map(|b| b.data).collect(),
+                };
+                return Ok(json!({"json":serde_json::to_string(&backup)?}));
+            }
+            Import { json } => {
+                let backup: Backup =
+                    serde_json::from_str(&json).map_err(|_| anyhow!("Invalid Notatnik backup"))?;
+                ensure!(
+                    backup.version == 1 && !backup.books.is_empty(),
+                    "Unsupported backup"
+                );
+                Arc::make_mut(&mut next).settings = backup.settings;
+                for mut document in backup.books {
+                    document.validate()?;
+                    for n in &mut document.notes {
+                        n.id = Id::new_v4();
+                    }
+                    Arc::make_mut(&mut next).books.push(Book::local(document));
+                }
+            }
+            Connect { book_id, address } => {
+                let book = Arc::make_mut(&mut next).book_mut(book_id)?;
+                ensure!(book.connection.is_none(), "Disconnect before pairing again");
+                book.connection = Some(Connection::listen(address)?);
+                if !self.listeners.contains_key(&address) {
+                    new_listener = Some((address, Listener::start(address, &self.repo)?));
+                }
+            }
+            Invite { book_id, read_only } => {
+                let pairing = Arc::make_mut(&mut next)
+                    .book_mut(book_id)?
+                    .connection
+                    .as_ref()
+                    .context("Enable pairing first")?;
+                if let Some(address) = pairing.address() {
+                    self.listen(address)?;
+                }
+                return Ok(json!({"invite":pairing.invite(read_only)?}));
+            }
+            Join { invite } => {
+                let invite = sync::Invite::parse(&invite)?;
+                ensure!(
+                    !next.books.iter().any(|b| b
+                        .connection
+                        .as_ref()
+                        .is_some_and(|c| c.space() == invite.space())),
+                    "This notebook is already paired"
+                );
+                let b = invite.join()?;
+                created = Some(b.id);
+                Arc::make_mut(&mut next).books.push(b);
+            }
+            Sync { book_id } => {
+                let b = Arc::make_mut(&mut next).book_mut(book_id)?;
+                let pairing = b.connection.as_ref().context("Notebook not paired")?;
+                if let Some(address) = pairing.address() {
+                    self.listen(address)?;
+                    return self.snapshot(&next, None);
+                }
+                let vault = b.data.vault.clone();
+                if !sync::exchange(b)? {
+                    return self.snapshot(&next, None);
+                }
+                if b.data.vault != vault {
+                    close_vault = Some(b.id);
+                }
+            }
+            Disconnect { book_id } => {
+                let b = Arc::make_mut(&mut next).book_mut(book_id)?;
+                // Detached copies must not collide if the original is paired again.
+                if matches!(b.connection.take(), Some(Connection::Paired { .. })) {
+                    for n in &mut b.data.notes {
+                        n.id = Id::new_v4();
+                    }
+                }
+                close_vault = Some(book_id);
+            }
+        }
+        let next = {
+            let mut next = Arc::unwrap_or_clone(next);
+            let mut db = self.db()?;
+            ensure!(
+                generation == db.generation,
+                "A peer updated the library. Please retry."
+            );
+            for b in &mut next.books {
+                if let Some(c @ Connection::Listen { .. }) = &mut b.connection
+                    && let Some(old) = db.library.books.iter().find(|x| x.id == b.id)
+                    && sync::Manifest::of(&b.data) != sync::Manifest::of(&old.data)
+                {
+                    c.changed()
+                }
+            }
+            db.commit(next)?;
+            Arc::clone(&db.library)
+        };
+        if let Some((address, listener)) = new_listener {
+            self.listeners.insert(address, listener);
+        }
+        if let Some((id, key)) = key_update {
+            self.keys.insert(id, key);
+        }
+        if let Some(id) = close_vault {
+            self.keys.remove(&id);
+            self.index.clear();
+            self.indexed_library = Weak::new();
+        }
+        self.listeners.retain(|addr, _| {
+            next.books
+                .iter()
+                .any(|b| b.connection.as_ref().and_then(Connection::address) == Some(*addr))
+        });
+        self.snapshot(&next, created)
+    }
+}

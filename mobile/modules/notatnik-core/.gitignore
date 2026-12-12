@@ -1,0 +1,5 @@
+/rust/target/
+/android/build/
+/android/.gradle/
+/android/src/main/jniLibs/
+/ios/libnotatnik_mobile.a

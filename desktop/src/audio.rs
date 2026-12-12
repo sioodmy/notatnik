@@ -104,22 +104,9 @@ impl Recorder {
 
     fn finish(self) -> Result<(Attachment, Vec<u8>)> {
         drop(self.stream);
-        let mut data = Cursor::new(Vec::new());
-        let mut writer = hound::WavWriter::new(
-            &mut data,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: self.rate,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )?;
         let samples = self.samples.lock().unwrap();
         ensure!(!samples.is_empty(), "Puste nagranie. Sprawdź mikrofon.");
-        for &s in samples.iter() {
-            writer.write_sample(s)?;
-        }
-        writer.finalize()?;
+        let data = encode_voice(&samples, self.rate)?;
         let peaks = samples
             .chunks(samples.len().div_ceil(40))
             .map(|chunk| {
@@ -127,11 +114,39 @@ impl Recorder {
                 (u32::from(peak) * 255 / 32768) as u8
             })
             .collect();
-        Ok((
-            Attachment::from_bytes("audio/wav", data.into_inner()),
-            peaks,
-        ))
+        Ok((Attachment::from_bytes("audio/mpeg", data), peaks))
     }
+}
+
+fn encode_voice(samples: &[i16], rate: u32) -> Result<Vec<u8>> {
+    use shine_rs::{Mp3Encoder, Mp3EncoderConfig, StereoMode};
+    ensure!(rate > 0 && !samples.is_empty(), "Empty recording");
+    let output_rate = if shine_rs::SUPPORTED_SAMPLE_RATES.contains(&rate) {
+        rate
+    } else {
+        32000
+    };
+    let config = Mp3EncoderConfig::new()
+        .channels(1)
+        .stereo_mode(StereoMode::Mono)
+        .sample_rate(output_rate)
+        .bitrate(48);
+    let mut encoder = Mp3Encoder::new(config)?;
+    let mut encoded = Vec::new();
+    let mut block = Vec::with_capacity(4096);
+    let count = (samples.len() as u64 * u64::from(output_rate)).div_ceil(u64::from(rate));
+    for i in 0..count {
+        let start = (i * u64::from(rate) / u64::from(output_rate)) as usize;
+        block.push(samples[start]);
+        if block.len() == 4096 || i + 1 == count {
+            for frame in encoder.encode_interleaved(&block)? {
+                encoded.extend(frame);
+            }
+            block.clear();
+        }
+    }
+    encoded.extend(encoder.finish()?);
+    Ok(encoded)
 }
 
 #[derive(Default)]
@@ -279,4 +294,21 @@ pub fn start() -> (mpsc::Sender<(u64, Action)>, Events) {
         }
     });
     (tx, rx)
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    #[test]
+    fn mono_voice_is_compact_and_playable() -> Result<()> {
+        let samples: Vec<_> = (0..48000)
+            .map(|i| ((i as f32 * 0.06).sin() * 14000.0) as i16)
+            .collect();
+        let data = encode_voice(&samples, 48000)?;
+        assert!(data.len() < 7500);
+        let decoded = Decoder::try_from(Cursor::new(data))?;
+        assert_eq!(decoded.channels(), 1);
+        assert!(decoded.filter(|s| s.abs() > 0.01).count() > 24000);
+        Ok(())
+    }
 }

@@ -16,7 +16,7 @@ export type Book = {
   readOnly: boolean;
 };
 
-export type Attachment = { mime: string; data: string };
+export type Attachment = { mime: string; data: string; preview?: string };
 export type Media = { id: string; kind: 'album' | 'audio'; title: string; files: Attachment[]; peaks?: number[] };
 export type Draft = {
   bookId: string;
@@ -30,9 +30,24 @@ export type Draft = {
 export type Note = Draft & { id: string; revision: string; modified: number; lastMediaUse?: number; conflictOf?: string | null; hidden: boolean };
 export type Hit = { id: string; line: number; text: string };
 export type Occurrence = Hit & { date: string; column: number; length: number };
-export type Snapshot = { books: Book[]; notes: Note[]; settings: Settings; createdId?: string };
+export type Snapshot = { snapshotToken?: string; books: Book[]; notes: Note[]; settings: Settings; createdId?: string };
+export type SnapshotUpdate = Omit<Snapshot,'notes'> & {notes:((Omit<Note,"media"> & {media:Media[] | number}) | number)[]};
+
+export function expandSnapshot(update: SnapshotUpdate, base?: Snapshot): Snapshot {
+  return {...update, notes:update.notes.map(row => {
+    if (typeof row !== 'number') {
+      const media = typeof row.media === 'number' ? base?.notes[row.media]?.media : row.media;
+      if (!media) throw new Error('Missing snapshot media');
+      return {...row, media};
+    }
+    const note = base?.notes[row];
+    if (!note) throw new Error('Missing snapshot row');
+    return note;
+  })};
+}
+
 export type Command =
-  | { op: 'snapshot' }
+  | { op: 'snapshot'; changesOnly?: boolean }
   | { op: 'import'; json: string }
   | { op: 'createBook'; name: string; color: string }
   | { op: 'renameBook'; name: string; color: string; bookId: string }
@@ -73,6 +88,7 @@ export function notesIn(notes: Note[], bookId?: string) {
 export function redact(snapshot: Snapshot): Snapshot {
   return {
     ...snapshot,
+    snapshotToken: undefined,
     books: snapshot.books.map(book => ({ ...book, unlocked: false })),
     notes: snapshot.notes.filter(n => !n.hidden),
   };
@@ -88,6 +104,7 @@ export function saveCommand({ id, revision, title, emoji, body, media, bookId }:
 
 export const maxBytes = 24 * 1024 * 1024;
 export function mediaBytes(media: Media[]) {
-  return media.reduce((sum, block) => sum + block.files.reduce((n, { data }) =>
-    n + (data.length / 4) * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0), 0), 0);
+  const bytes = (data: string) => data.length / 4 * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+  return media.reduce((sum, block) => sum + block.files.reduce((n, file) =>
+    n + bytes(file.data) + (file.preview ? bytes(file.preview) : 0), 0), 0);
 }

@@ -144,12 +144,13 @@ jobs:
         run: |
           sudo chmod 666 /dev/kvm
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
-          "$sdk/sdkmanager" "emulator" "system-images;android-36;google_apis;x86_64"
+          "$sdk/sdkmanager" "platform-tools" "emulator" "system-images;android-36;google_apis;x86_64"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
           echo no | "$sdk/avdmanager" create avd --name notatnik --package "system-images;android-36;google_apis;x86_64"
           "$ANDROID_HOME/emulator/emulator" -avd notatnik -no-window -no-snapshot -no-boot-anim -no-audio -gpu software > "$RUNNER_TEMP/emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          timeout 300 bash <<'BOOT'
+          timeout 300 bash -e <<'BOOT'
           adb wait-for-device
           until [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]; do sleep 2; done
           BOOT

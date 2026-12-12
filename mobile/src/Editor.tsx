@@ -1,5 +1,5 @@
-import { useContext, useEffect, useRef, useState } from 'react';
-import { Alert, Keyboard, Pressable, ScrollView, TextInput, View } from 'react-native';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, FlatList, Keyboard, Pressable, ScrollView, TextInput, View } from 'react-native';
 import { Playback, Recorder } from './Audio';
 import { DateSheet } from './Calendar';
 import { tagText, type Tag } from './dates';
@@ -37,10 +37,15 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
   const [saveError, setSaveError] = useState(false);
   const [highlight, setHighlight] = useState(session.line);
   const jumped = useRef(false);
-  const scroll = useRef<ScrollView>(null);
+  const retryScroll = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const targetIndex = useRef<number | undefined>(undefined);
+  const attempts = useRef(0);
+  useEffect(() => () => clearTimeout(retryScroll.current), []);
+  const scroll = useRef<FlatList<string>>(null);
   const input = useRef<TextInput>(null);
   const selection = useRef<Range>(caret(0));
-  const lines = draft.body.split('\n');
+  const lines = useMemo(() => draft.body.split('\n'), [draft.body]);
+  const mediaById = useMemo(() => new Map(draft.media.map(m => [m.id,m])), [draft.media]);
   const content = ({ index, count }: Block) => lines.slice(index, index + count).join('\n');
   const readOnly = book.readOnly || saving;
   const dirty = original
@@ -85,10 +90,19 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
     next.splice(block.index, block.count, text);
     patch({ body: next.join('\n'), media });
   }
-  function reveal(target: number, position: number) {
-    if (target !== highlight || jumped.current) return;
-    jumped.current = true;
-    requestAnimationFrame(() => scroll.current?.scrollTo({ y: Math.max(0, position - 70), animated: false }));
+  const targetLine = Math.max(0, Math.min(lines.length - 1, (highlight ?? 0) - 1));
+  function jumpToHit() {
+    if (!highlight || jumped.current) return;
+    seekLine(targetLine);
+  }
+  function seekLine(index:number) {
+    targetIndex.current = index;
+    scroll.current?.scrollToIndex({index,animated:false,viewPosition:0.25});
+  }
+  function stopSeeking() {
+    targetIndex.current = undefined;
+    clearTimeout(retryScroll.current);
+    attempts.current = 0;
   }
   function endEdit() {
     Keyboard.dismiss();
@@ -207,9 +221,15 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
     </View>
     {saveError && original && !original.hidden && <Button icon="copy-outline" disabled={saving}
       label={t('Zapisz zmiany jako nową notatkę', 'Save changes as a new note')} active onPress={() => done(true)} />}
-    <ScrollView ref={scroll} keyboardShouldPersistTaps="handled" keyboardDismissMode="interactive"
-      contentContainerStyle={{ paddingHorizontal: 22, paddingTop: 14, paddingBottom: 48 }}>
-      <View onLayout={e => reveal(0, e.nativeEvent.layout.y)} style={[styles.row, { marginBottom: 20, alignItems: 'flex-start', backgroundColor: highlight === 0 ? c.tint : undefined }]}>
+    <FlatList ref={scroll} data={lines} initialNumToRender={12} maxToRenderPerBatch={8} windowSize={7}
+      onContentSizeChange={jumpToHit} onScrollBeginDrag={() => { jumped.current=true; stopSeeking(); }} onScrollToIndexFailed={({index,averageItemLength}) => {
+        clearTimeout(retryScroll.current);
+        if (attempts.current++ >= 8) return;
+        scroll.current?.scrollToOffset({offset: Math.max(0,index*averageItemLength), animated:false});
+        retryScroll.current=setTimeout(() => { if(targetIndex.current===index) seekLine(index); },90);
+      }} keyboardShouldPersistTaps="handled" keyboardDismissMode="interactive"
+      contentContainerStyle={{ paddingHorizontal: 22, paddingTop: 14, paddingBottom: 48 }} ListHeaderComponent={
+      <View style={[styles.row, { marginBottom: 20, alignItems: 'flex-start', backgroundColor: highlight === 0 ? c.tint : undefined }]}>
         <Pressable accessibilityRole="button" accessibilityLabel={t('Zmień emoji', 'Change emoji')} disabled={readOnly}
           style={[styles.center, { height: 46, minWidth: 36 }]} onPress={() => openTool({ type: 'emoji' })}>
           {draft.emoji ? <Txt style={{ fontSize: 32 }}>{draft.emoji}</Txt> : <Icon name="happy-outline" color={c.dim} size={30} />}
@@ -218,13 +238,13 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
           selectionColor={c.accent} value={draft.title} placeholder={t('Tytuł', 'Title')} autoFocus={!original} editable={!readOnly}
           multiline submitBehavior="submit" onChangeText={title => patch({ title: title.replace(/\n/g, ' ') })}
           onFocus={() => { setEditing(undefined); setHighlight(undefined); }}
-          onSubmitEditing={() => begin(lines.length - 1)} />
-      </View>
-      {lines.map((line, index) => {
+          onSubmitEditing={() => {stopSeeking(); seekLine(lines.length-1); begin(lines.length-1);}} />
+      </View>}
+      renderItem={({item:line,index}) => {
         if (editing && index > editing.index && index < editing.index + editing.count) return null;
         const mediaId = mediaPattern.exec(line)?.[1];
-        const media = mediaId && draft.media.find(item => item.id === mediaId);
-        return <View key={index} onLayout={e => reveal(index + 1, e.nativeEvent.layout.y)}
+        const media = mediaId && mediaById.get(mediaId);
+        return <View key={index} onLayout={() => { if (highlight && targetLine === index && !jumped.current) { jumpToHit(); jumped.current = true; } }}
           style={{ backgroundColor: highlight === index + 1 ? c.tint : undefined, borderRadius: 6, marginVertical: media ? 10 : 2 }}>
           {editing?.index === index ? <TextInput ref={input} editable={!readOnly} autoFocus multiline scrollEnabled={false}
             value={content(editing)} selectionColor={c.accent} placeholderTextColor={c.dim} placeholder={t('Zapisz myśl…', 'Start writing…')}
@@ -257,16 +277,16 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
                 toggle={readOnly ? undefined : () => patch({ body: toggleTask(draft.body, index) })}
                 onDate={readOnly ? undefined : (tag, range) => openTool({ type: 'date', tag, target: { index, count: 1, selection: range } })} />}
         </View>;
-      })}
-      {!readOnly && <Pressable style={{ minHeight: 140 }} accessibilityLabel={t('Dopisz tekst', 'Append text')} onPress={() => {
+      }}
+      ListFooterComponent={!readOnly ? <Pressable style={{ minHeight: 140 }} accessibilityLabel={t('Dopisz tekst', 'Append text')} onPress={() => {
         const index = lines.length - 1;
         if (!lines[index]) begin(index);
         else {
           patch({ body: `${draft.body}\n` });
           begin(index + 1, 0);
         }
-      }} />}
-    </ScrollView>
+      }} /> : null}
+    />
     {!book.readOnly && <View pointerEvents={saving ? 'none' : 'auto'} style={[styles.row, { borderTopColor: c.line, borderTopWidth: 1, paddingHorizontal: 8, gap: 2, paddingVertical: 4 }]}>
       <ScrollView horizontal keyboardShouldPersistTaps="always" showsHorizontalScrollIndicator={false} contentContainerStyle={styles.row}>
         {!editing && <Button label={t('Nagraj', 'Record')} icon="mic" active onPress={() => openTool({ type: 'audio', target: target() })} />}

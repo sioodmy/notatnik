@@ -127,8 +127,9 @@ impl Notebook {
                 .default_value(note.body.clone())
                 .placeholder(self.t("Zacznij pisać…", "Start writing…"))
         });
-        cx.subscribe_in(&body, w, |_, _, event: &InputEvent, _, cx| {
+        cx.subscribe_in(&body, w, |s, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
+                s.index_tags(cx);
                 cx.notify();
             }
         })
@@ -156,11 +157,56 @@ impl Notebook {
             media_changed: false,
             read_only,
             preview: read_only && line.is_none(),
+            preview_rows: ListState::new(0, ListAlignment::Top, px(240.)),
+            attachment_rows: ListState::new(0, ListAlignment::Top, px(160.)),
+            tags: vec![],
+            tag_task: None,
             original: note,
         });
+        self.index_tags(cx);
         self.message = None;
         self.close_after_save = false;
         cx.notify();
+    }
+
+    fn index_tags(&mut self, cx: &mut Cx) {
+        let Some(d) = self.draft.as_mut() else { return };
+        d.preview_rows
+            .reset(d.body.read(cx).text().len_lines(ropey::LineType::LF));
+        if d.read_only {
+            return;
+        }
+        d.tags.clear();
+        let body = d.body.read(cx).text().clone();
+        d.tag_task = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let tags = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = body.to_string();
+                    dates::TAG
+                        .find_iter(&text)
+                        .map(|m| {
+                            (
+                                m.range(),
+                                m.as_str()
+                                    .trim_start_matches("@{")
+                                    .trim_end_matches('}')
+                                    .replace('|', " ↻ "),
+                            )
+                        })
+                        .collect()
+                })
+                .await;
+            let _ = view.update(cx, |s, cx| {
+                if let Some(d) = &mut s.draft {
+                    d.tags = tags;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub fn changed(&self, cx: &Cx) -> Option<Note> {
@@ -273,7 +319,14 @@ impl Notebook {
         }
     }
 
-    fn rendered(&self, note: &Note, body: &str, media: &[Media], full: bool, cx: &Cx) -> Div {
+    fn rendered(
+        &self,
+        note: &Note,
+        body: &str,
+        media: &[Media],
+        line_number: Option<usize>,
+        cx: &Cx,
+    ) -> Div {
         let c = self.colors();
         let mut lines = col()
             .flex_none()
@@ -281,11 +334,18 @@ impl Notebook {
             .gap_1()
             .text_size(px(16.))
             .line_height(px(24.));
+        let full = line_number.is_some();
+        let body = if full {
+            body
+        } else {
+            &body[..body.floor_char_boundary(4096.min(body.len()))]
+        };
         for (n, line) in body
             .lines()
             .take(if full { usize::MAX } else { 12 })
             .enumerate()
         {
+            let n = line_number.unwrap_or(n);
             if let Some(id) = line
                 .trim()
                 .strip_prefix("!{")
@@ -423,16 +483,17 @@ impl Notebook {
                     w.on_next_frame(move |_, cx| {
                         let _ = view.update(cx, |s, cx| {
                             if clipped {
-                                s.expanded.insert(key);
+                                s.expanded.insert(key.clone());
                             } else {
                                 s.expanded.remove(&key);
                             }
+                            s.invalidate_note(&key);
                             cx.notify();
                         });
                     });
                 }
             })
-            .child(self.rendered(note, &note.body, &note.media, false, cx))
+            .child(self.rendered(note, &note.body, &note.media, None, cx))
             .when(overflow, |p| {
                 p.child(
                     div()
@@ -463,7 +524,10 @@ impl Notebook {
                 let comparing = self.comparing.as_ref() == Some(&note.id);
                 let key = note.id.clone();
                 let card = card.child(btn(cx,"compare",self.t("Porównaj wersje","Compare versions"),move |s,_,_| {
+                    let prior = s.comparing.take();
+                    if let Some(id) = prior {s.invalidate_note(&id);}
                     s.comparing = (!comparing).then(||key.clone());
+                    s.invalidate_note(&key);
                 }));
                 if !comparing { return card; }
                 let mut actions = row().gap_2();
@@ -663,46 +727,32 @@ impl Notebook {
                     ),
                 ),
         );
-        let text = draft.body.read(cx).value();
         if draft.preview {
-            content = content.child(
-                div()
-                    .id("preview-body")
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .child(self.rendered(note, &text, &draft.media, true, cx)),
-            );
+            let count = draft.body.read(cx).text().len_lines(ropey::LineType::LF);
+            if draft.preview_rows.item_count() != count {
+                draft.preview_rows.reset(count);
+            }
+            let preview = gpui::list(
+                draft.preview_rows.clone(),
+                cx.processor(move |s, i: usize, _, cx| {
+                    let Some(d) = &s.draft else {
+                        return div().into_any_element();
+                    };
+                    let Some(line) = d.body.read(cx).text().get_line(i, ropey::LineType::LF) else {
+                        return div().into_any_element();
+                    };
+                    let text = line.to_string();
+                    div()
+                        .min_h(px(24.))
+                        .child(s.rendered(&d.original, &text, &d.media, Some(i), cx))
+                        .into_any_element()
+                }),
+            )
+            .flex_1();
+            content = content.child(preview);
         } else {
             if !draft.read_only {
                 content = content.child(self.toolbar(cx));
-            }
-            let mut blocks = col().gap_2();
-            let mut any = false;
-            let mut dates = row().gap_2().flex_wrap();
-            if !draft.read_only {
-                for (i, m) in dates::TAG.find_iter(&text).enumerate() {
-                    any = true;
-                    let range = m.range();
-                    let name = m
-                        .as_str()
-                        .trim_start_matches("@{")
-                        .trim_end_matches('}')
-                        .replace('|', " ↻ ");
-                    dates = dates.child(
-                        btn(cx, ("date-tag", i), name, move |s, w, cx| {
-                            s.open_date(Some(range.clone()), w, cx)
-                        })
-                        .bg(c.peach)
-                        .text_color(c.red)
-                        .h(px(26.))
-                        .text_size(px(12.)),
-                    );
-                }
-            }
-            blocks = blocks.child(dates);
-            for block in &draft.media {
-                any = true;
-                blocks = blocks.child(self.media_card(block, note, true, cx));
             }
             content = content.child(
                 div().flex_1().min_h_0().child(
@@ -714,14 +764,44 @@ impl Notebook {
                         .line_height(px(27.)),
                 ),
             );
-            if any {
-                content = content.child(
-                    div()
-                        .id("attachments")
-                        .max_h(w.viewport_size().height * 0.25)
-                        .overflow_y_scroll()
-                        .child(blocks),
-                );
+            let tag_rows = draft.tags.len().div_ceil(4);
+            let count = tag_rows + draft.media.len();
+            if draft.attachment_rows.item_count() != count {
+                draft.attachment_rows.reset(count);
+            }
+            if count > 0 {
+                let blocks = gpui::list(
+                    draft.attachment_rows.clone(),
+                    cx.processor(move |s, i: usize, _, cx| {
+                        let Some(d) = &s.draft else {
+                            return div().into_any_element();
+                        };
+                        let tag_rows = d.tags.len().div_ceil(4);
+                        if i >= tag_rows {
+                            return d.media.get(i - tag_rows).map_or_else(
+                                || div().into_any_element(),
+                                |m| s.media_card(m, &d.original, true, cx).into_any_element(),
+                            );
+                        }
+                        let mut tags = row().gap_2().flex_wrap();
+                        for (n, (range, name)) in d.tags.iter().enumerate().skip(i * 4).take(4) {
+                            let range = range.clone();
+                            tags = tags.child(
+                                btn(cx, ("date-tag", n), name.clone(), move |s, w, cx| {
+                                    s.open_date(Some(range.clone()), w, cx)
+                                })
+                                .bg(c.peach)
+                                .text_color(c.red)
+                                .h(px(26.))
+                                .text_size(px(12.)),
+                            );
+                        }
+                        tags.into_any_element()
+                    }),
+                )
+                .h((w.viewport_size().height * 0.25)
+                    .min(px((tag_rows * 32 + draft.media.len() * 112) as f32)));
+                content = content.child(blocks);
             }
         }
         col().size_full().items_center().child(head).child(content)

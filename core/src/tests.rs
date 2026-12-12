@@ -462,3 +462,53 @@ fn live_poll_merges_two_edits_in_a_sentence() -> Result<()> {
     assert!(run(&mut phone, poll).is_null());
     Ok(())
 }
+
+#[test]
+fn incremental_snapshots_reuse_rows_in_the_requested_client_order() -> Result<()> {
+    let dir = tempdir()?;
+    let mut e = Engine::open(dir.path())?;
+    let book = first(&mut e);
+    let a = add(&mut e, &book, "a");
+    let b = add(&mut e, &book, "b");
+    let base = run(&mut e, json!({"op":"snapshot","snapshotBase":null}));
+    let reordered = run(
+        &mut e,
+        json!({"op":"move","id":b["id"],"direction":-1,"snapshotBase":base["snapshotToken"]}),
+    );
+    assert_eq!(reordered["notes"], json!([1, 0]));
+    let mut edit = update(&a, "edit");
+    edit["snapshotBase"] = reordered["snapshotToken"].clone();
+    let changed = run(&mut e, edit);
+    assert_eq!(changed["notes"][0], 0);
+    assert_eq!(changed["notes"][1]["body"], "edit");
+    let stale = run(
+        &mut e,
+        json!({"op":"snapshot","snapshotBase":base["snapshotToken"]}),
+    );
+    assert_eq!(stale["notes"][0]["id"], b["id"]);
+    Ok(())
+}
+
+#[test]
+fn text_autosave_omits_unchanged_attachments_and_requests_full_data_for_stale_edits() -> Result<()>
+{
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let media = json!([{"id":"photo","kind":"album","title":"Album","files":[{"mime":"image/jpeg","data":"SGVsbG8=","preview":"SGk="}]}]);
+    let first = run(
+        &mut engine,
+        json!({"op":"saveNote","bookId":book,"title":"Foto","body":"","emoji":"","media":media,"snapshotBase":null}),
+    );
+    let mut edit = update(&first["notes"][0], "podpis");
+    edit["media"] = json!([]);
+    edit["inheritMedia"] = json!(true);
+    edit["snapshotBase"] = first["snapshotToken"].clone();
+    let changed = run(&mut engine, edit.clone());
+    assert_eq!(changed["notes"][0]["media"], 0);
+    assert_eq!(run(&mut engine, edit), json!({"needsMedia":true}));
+    drop(engine);
+    let mut reopened = Engine::open(dir.path())?;
+    assert_eq!(snapshot(&mut reopened)["notes"][0]["media"], media);
+    Ok(())
+}

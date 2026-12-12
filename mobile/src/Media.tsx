@@ -1,8 +1,9 @@
 import { randomUUID } from 'expo-crypto';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { File } from 'expo-file-system';
 import { launchImageLibraryAsync } from 'expo-image-picker';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, AppState, Image, PanResponder, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Animated, AppState, Image, PanResponder, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Voice } from './Audio';
 import { removeCached } from './files';
@@ -10,6 +11,7 @@ import { mediaBytes, type Attachment, type Media, type Note } from './model';
 import { execute } from './native';
 import { Action, Button, Field, Icon, Reveal, Sheet, Txt, styles, useBack, useUI } from './ui';
 
+const previewSource = (file: Attachment) => file.preview ? {uri: `data:image/jpeg;base64,${file.preview}`} : source(file);
 const source = (file: Attachment) => ({ uri: `data:${file.mime};base64,${file.data}` });
 export type ShowStory = (album: Media, index: number) => void;
 
@@ -34,7 +36,7 @@ export function MediaBlock({ block, compact, showStory, note }: {
   </View>;
   const open = (index: number) => { wake(); showStory(block, index); };
   if (compact) return <Pressable onPress={() => open(0)} accessibilityRole="button" style={[styles.row, { backgroundColor: c.wash, padding: 8, borderRadius: 16 }]}>
-    <Image source={source(cover)} blurRadius={sleeping ? 7 : 0} style={{ width: 58, height: 58, borderRadius: 11 }} />
+    <Image resizeMethod="resize" source={previewSource(cover)} blurRadius={sleeping ? 7 : 0} style={{ width: 58, height: 58, borderRadius: 11 }} />
     <View style={styles.grow}>
       <Txt numberOfLines={1} style={{ fontWeight: '600' }}>{title}</Txt>
       <Txt muted style={styles.small}>{t('Zdjęcia', 'Photos')} · {photos}</Txt>
@@ -46,7 +48,7 @@ export function MediaBlock({ block, compact, showStory, note }: {
     <View style={[styles.row, { gap: 5 }]}>
       {block.files.slice(0, 3).map((file, i) => <Pressable key={i} style={{ flex: 1 }} onPress={() => open(i)}
         accessibilityRole="button" accessibilityLabel={`${title} ${i + 1}`}>
-        <Image source={source(file)} blurRadius={sleeping ? 7 : 0} style={{ width: '100%', height: 128, borderRadius: 12 }} />
+        <Image resizeMethod="resize" source={previewSource(file)} blurRadius={sleeping ? 7 : 0} style={{ width: '100%', height: 128, borderRadius: 12 }} />
         {i === 2 && photos > 3 && <View style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: '#0005', borderRadius: 12 }]}>
           <Txt style={[styles.heading, { color: '#fff' }]}>+{photos - 3}</Txt>
         </View>}
@@ -64,13 +66,15 @@ export function Story({ album, start, close }: { album: Media; start: number; cl
   const [paused, pause] = useState(reduced);
   const [held, hold] = useState(false);
   const [active, setActive] = useState(AppState.currentState === 'active');
-  const [progress, setProgress] = useState(0);
+  const progress = useRef(new Animated.Value(0)).current;
+  const segment = useRef(0);
   const elapsed = useRef(0);
   const length = album.files.length;
   useBack(close);
   const move = (delta: number) => {
     elapsed.current = 0;
-    setProgress(0);
+    segment.current++;
+    progress.setValue(0);
     setIndex(i => Math.max(0, Math.min(length - 1, i + delta)));
   };
   useEffect(() => {
@@ -79,19 +83,24 @@ export function Story({ album, start, close }: { album: Media; start: number; cl
   }, []);
   useEffect(() => {
     if (!active || paused || held || loaded !== index) return;
-    let last = Date.now();
-    const timer = setInterval(() => {
-      const now = Date.now();
-      elapsed.current += now - last;
-      last = now;
-      setProgress(Math.min(1, elapsed.current / 5000));
-      if (elapsed.current >= 5000) {
-        if (index < length - 1) move(1);
-        else pause(true);
-      }
-    }, 50);
-    return () => clearInterval(timer);
-  }, [active, paused, held, index, length, loaded]);
+    const start = Date.now();
+    const previous = elapsed.current;
+    const generation = segment.current;
+    const animation = Animated.timing(progress, {
+      toValue: 1, duration: Math.max(0, 5000-previous), useNativeDriver: true,
+      isInteraction: false, easing: value => value,
+    });
+    animation.start(({finished}) => {
+      if (!finished || segment.current !== generation) return;
+      elapsed.current = 5000;
+      if (index < length-1) move(1);
+      else pause(true);
+    });
+    return () => {
+      animation.stop();
+      if (segment.current === generation) elapsed.current = Math.min(5000,previous+Date.now()-start);
+    };
+  }, [active, paused, held, index, length, loaded, progress]);
   const width = useRef(1);
   const down = useRef(0);
   const pan = useRef(PanResponder.create({
@@ -107,16 +116,17 @@ export function Story({ album, start, close }: { album: Media; start: number; cl
   })).current;
   const photo = useMemo(() => source(album.files[index]), [album.files, index]);
   return <Reveal style={{ ...StyleSheet.absoluteFillObject, backgroundColor: '#101013', paddingTop: top + 12, paddingBottom: bottom + 10 }}>
-    <Image blurRadius={36} style={[StyleSheet.absoluteFill, { opacity: 0.36 }]} source={photo} />
+    {album.files[index].preview && <Image blurRadius={12} style={[StyleSheet.absoluteFill, { opacity: 0.36 }]} source={previewSource(album.files[index])} />}
     <View style={[styles.row, { paddingHorizontal: 16, gap: 3 }]}>
       {album.files.map((_, i) => <View key={i} style={{ flex: 1, height: 3, borderRadius: 2, backgroundColor: '#fff5' }}>
-        <View style={{ height: 3, borderRadius: 2, backgroundColor: '#fff', width: `${i < index ? 100 : i === index ? 100 * progress : 0}%` }} />
+        <Animated.View style={{ height: 3, borderRadius: 2, backgroundColor: '#fff', transformOrigin:'left',
+          transform:[{scaleX:i < index ? 1 : i === index ? progress : 0}] }} />
       </View>)}
     </View>
     <View style={[styles.row, { paddingHorizontal: 14, marginTop: 10 }]}>
       <Txt numberOfLines={1} style={{ color: '#fff', fontWeight: '600', flex: 1 }}>{album.title}</Txt>
       <Action icon={paused ? 'play' : 'pause'} label={paused ? t('Wznów', 'Resume') : t('Pauza', 'Pause')} color="#fff" onPress={() => {
-        if (paused && progress >= 1) move(-index);
+        if (paused && elapsed.current >= 5000) move(-index);
         pause(!paused);
       }} />
       <Action icon="close" label={t('Zamknij', 'Close')} color="#fff" onPress={close} />
@@ -139,6 +149,19 @@ export function Story({ album, start, close }: { album: Media; start: number; cl
   </Reveal>;
 }
 
+async function previewPhoto(uri: string, width: number, height: number) {
+  const context = ImageManipulator.manipulate(uri);
+  try {
+    context.resize(width >= height ? {width:160} : {height:160});
+    const image = await context.renderAsync();
+    try {
+      const result = await image.saveAsync({format:SaveFormat.JPEG, compress:0.68, base64:true});
+      removeCached(result.uri);
+      if (result.base64 && result.base64.length <= 32768) return result.base64;
+    } finally { image.release(); }
+  } finally { context.release(); }
+}
+
 export function AlbumSheet({ album, apply, close, limit }: { album?: Media; apply: (block: Media) => void; close: () => void; limit: number }) {
   const { t, c } = useUI();
   const [title, setTitle] = useState(album?.title ?? '');
@@ -152,7 +175,7 @@ export function AlbumSheet({ album, apply, close, limit }: { album?: Media; appl
     const cached: string[] = [];
     try {
       const result = await launchImageLibraryAsync({
-        mediaTypes: ['images'], allowsMultipleSelection: true, orderedSelection: true, selectionLimit: Math.min(20, 100 - files.length), quality: 0.85,
+        mediaTypes: ['images'], allowsMultipleSelection: true, orderedSelection: true, selectionLimit: Math.min(20, 100 - files.length), quality: 1,
       });
       if (result.canceled) return;
       cached.push(...result.assets.map(asset => asset.uri));
@@ -160,13 +183,43 @@ export function AlbumSheet({ album, apply, close, limit }: { album?: Media; appl
       let bytes = mediaBytes([block]);
       const additions: Attachment[] = [];
       for (const asset of result.assets) {
-        const file = new File(asset.uri);
+        let file = new File(asset.uri);
+        let mime = asset.mimeType?.toLowerCase();
+        if (!mime) {
+          const ext = (asset.fileName ?? asset.uri).split('.').pop()?.toLowerCase();
+          if (ext && ['png','gif','webp','jpeg','jpg'].includes(ext)) mime = `image/${ext}`;
+        }
+        if (!file.size || file.size > 64*1024*1024) throw new Error('size');
+        if (mime !== 'image/gif' && mime !== 'image/webp' && (Math.max(asset.width,asset.height)>2048 || mime !== 'image/png')) {
+          if (asset.width*asset.height > 40_000_000) throw new Error('size');
+          const context = ImageManipulator.manipulate(asset.uri);
+          try {
+            if (Math.max(asset.width,asset.height)>2048) context.resize(asset.width>=asset.height ? {width:2048} : {height:2048});
+            const rendered = await context.renderAsync();
+            try {
+              const png = mime === 'image/png';
+              const photo = await rendered.saveAsync({format:png ? SaveFormat.PNG : SaveFormat.JPEG, compress:0.82});
+              cached.push(photo.uri);
+              const optimized = new File(photo.uri);
+              if (Math.max(asset.width,asset.height)>2048 || optimized.size<file.size || !['image/png','image/jpeg'].includes(mime ?? '')) {
+                file = optimized;
+                mime = png ? 'image/png' : 'image/jpeg';
+              }
+            } finally { rendered.release(); }
+          } finally { context.release(); }
+        }
         bytes += file.size;
-        if (bytes > limit || !file.size) throw new Error('size');
+        if (bytes > limit) throw new Error('size');
         const data = await file.base64();
-        const mime = data.startsWith('/9j/') ? 'image/jpeg' : data.startsWith('iVBOR') ? 'image/png' : asset.mimeType;
+        mime = data.startsWith('/9j/') ? 'image/jpeg' : data.startsWith('iVBOR') ? 'image/png' : mime;
         if (!mime || !/^image\/(jpeg|jpg|png|webp|heic|heif|gif)$/.test(mime)) throw new Error('format');
-        additions.push({ data, mime });
+        let preview: string | undefined;
+        if (files.length + additions.length < 3 && file.size > 32768 && asset.width*asset.height <= 40_000_000) {
+          preview = await previewPhoto(file.uri,asset.width,asset.height).catch(() => undefined);
+          if (preview && bytes + preview.length*0.75 <= limit) bytes += preview.length*0.75;
+          else preview = undefined;
+        }
+        additions.push({ data, mime, preview });
       }
       setFiles([...files, ...additions]);
     } catch {
@@ -180,7 +233,7 @@ export function AlbumSheet({ album, apply, close, limit }: { album?: Media; appl
     <Field value={title} onChangeText={setTitle} placeholder={t('Nazwa albumu', 'Album title')} />
     <ScrollView horizontal contentContainerStyle={{ gap: 8 }}>
       {files.map((file, i) => <View key={i}>
-        <Image source={source(file)} style={{ width: 108, height: 145, borderRadius: 12 }} />
+        <Image resizeMethod="resize" source={previewSource(file)} style={{ width: 108, height: 145, borderRadius: 12 }} />
         <Action icon="close-circle" color="white" label={t('Usuń zdjęcie', 'Remove photo')} disabled={busy}
           style={{ position: 'absolute', right: 1, top: 1, backgroundColor: '#1116' }}
           onPress={() => setFiles(files.filter((_, n) => n !== i))} />

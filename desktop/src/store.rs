@@ -99,15 +99,17 @@ pub struct Media {
 pub struct Attachment {
     pub mime: String,
     pub data: Arc<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<Arc<str>>,
     #[serde(skip)]
     pub image: Option<Arc<Image>>,
     #[serde(skip)]
-    pub sleeping_preview: Option<Arc<Image>>,
+    pub preview_image: Option<Arc<Image>>,
 }
 
 impl PartialEq for Attachment {
     fn eq(&self, other: &Self) -> bool {
-        self.mime == other.mime && self.data == other.data
+        self.mime == other.mime && self.data == other.data && self.preview == other.preview
     }
 }
 
@@ -116,8 +118,9 @@ impl Attachment {
         let mut file = Self {
             mime: mime.into(),
             data: STANDARD.encode(&bytes).into(),
+            preview: None,
             image: None,
-            sleeping_preview: None,
+            preview_image: None,
         };
         file.prepare_image(Some(bytes));
         file
@@ -137,7 +140,7 @@ impl Attachment {
     }
 }
 
-fn sleeping_thumbnail(original: &Image) -> Option<Arc<Image>> {
+pub fn thumbnail(original: &Image, cold: bool) -> Option<Arc<Image>> {
     use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
     let mut reader = ImageReader::new(Cursor::new(&original.bytes))
         .with_guessed_format()
@@ -151,8 +154,10 @@ fn sleeping_thumbnail(original: &Image) -> Option<Arc<Image>> {
     let orientation = decoder.orientation().ok()?;
     let mut small = DynamicImage::from_decoder(decoder)
         .ok()?
-        .thumbnail(48, 48)
-        .blur(0.9);
+        .thumbnail(if cold { 48 } else { 200 }, if cold { 48 } else { 200 });
+    if cold {
+        small = small.blur(0.9);
+    }
     small.apply_orientation(orientation);
     let mut bytes = Cursor::new(Vec::new());
     small.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
@@ -232,6 +237,56 @@ pub enum Reply {
 pub type Request = (u64, Effect, Job);
 pub type Response = (u64, Effect, Result<Reply>);
 
+fn prepare_photo(mime: &str, bytes: Vec<u8>, cover: bool) -> Result<Attachment> {
+    use image::{DynamicImage, ImageDecoder, ImageReader, Limits, codecs::jpeg::JpegEncoder};
+    if !matches!(mime, "image/jpeg" | "image/png") {
+        return Ok(Attachment::from_bytes(mime, bytes));
+    }
+    let mut reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    ensure!(
+        u64::from(w) * u64::from(h) <= 40_000_000,
+        "Zdjęcie przekracza 40 megapikseli."
+    );
+    let orientation = decoder.orientation()?;
+    if w.max(h) <= 2048 && (mime == "image/png" || bytes.len() < 160 * 1024) {
+        drop(decoder);
+        return Ok(Attachment::from_bytes(mime, bytes));
+    }
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    if w.max(h) > 2048 {
+        image = image.thumbnail(2048, 2048);
+    }
+    let mut encoded = Vec::new();
+    let format = if image.color().has_alpha() {
+        image.write_to(&mut Cursor::new(&mut encoded), image::ImageFormat::Png)?;
+        "image/png"
+    } else {
+        JpegEncoder::new_with_quality(&mut encoded, 82).encode_image(&image)?;
+        "image/jpeg"
+    };
+    if w.max(h) <= 2048 && encoded.len() >= bytes.len() {
+        return Ok(Attachment::from_bytes(mime, bytes));
+    }
+    let mut file = Attachment::from_bytes(format, encoded);
+    if cover {
+        let mut preview = Vec::new();
+        JpegEncoder::new_with_quality(&mut preview, 68)
+            .encode_image(&image.thumbnail(160, 160).to_rgb8())?;
+        if preview.len() <= 24576 {
+            file.preview = Some(STANDARD.encode(preview).into());
+        }
+    }
+    Ok(file)
+}
+
 fn attachments(paths: Vec<PathBuf>, album: bool) -> Result<Vec<Attachment>> {
     let mut remaining = 24 * 1024 * 1024;
     let mut files = Vec::new();
@@ -256,18 +311,31 @@ fn attachments(paths: Vec<PathBuf>, album: bool) -> Result<Vec<Attachment>> {
         };
         let meta = path.metadata()?;
         ensure!(
-            meta.is_file() && meta.len() <= remaining,
+            meta.is_file() && meta.len() <= if album { 64 * 1024 * 1024 } else { remaining },
             "Limit plików: 24 MiB na notatnik."
         );
-        remaining -= meta.len();
-        files.push(Attachment::from_bytes(mime, std::fs::read(path)?));
+        let data = std::fs::read(path)?;
+        let file = if album {
+            prepare_photo(mime, data, files.len() < 3)?
+        } else {
+            Attachment::from_bytes(mime, data)
+        };
+        let padding = file.data.bytes().rev().take_while(|c| *c == b'=').count();
+        let preview_size = file.preview.as_ref().map_or(0, |p| {
+            p.len() / 4 * 3 - p.bytes().rev().take_while(|c| *c == b'=').count()
+        });
+        let size = file.data.len() / 4 * 3 - padding + preview_size;
+        remaining = remaining
+            .checked_sub(size as u64)
+            .context("Limit plików: 24 MiB na notatnik.")?;
+        files.push(file);
     }
     Ok(files)
 }
 
 struct Store {
     engine: Engine,
-    thumbnails: HashMap<u64, Option<Arc<Image>>>,
+    images: HashMap<(String, String, usize), Attachment>,
     // A failed background save must not put the text back on a locked screen.
     recovery: Vec<Note>,
     editor_saved: bool,
@@ -278,7 +346,7 @@ impl Store {
         let dirs = ProjectDirs::from("", "", "Notatnik").context("Brak katalogu danych")?;
         Ok(Self {
             engine: Engine::open(dirs.data_local_dir())?,
-            thumbnails: HashMap::new(),
+            images: HashMap::new(),
             recovery: Vec::new(),
             editor_saved: false,
         })
@@ -332,7 +400,7 @@ impl Store {
             self.editor_saved = true;
         }
         match effect {
-            Effect::BackgroundSync if result.is_null() => Ok(Reply::Touched),
+            Effect::Poll | Effect::BackgroundSync if result.is_null() => Ok(Reply::Touched),
             Effect::TouchMedia => Ok(Reply::Touched),
             Effect::Addresses => Ok(Reply::Addresses(serde_json::from_value(result)?)),
             Effect::Invite => Ok(Reply::Invite(
@@ -346,29 +414,28 @@ impl Store {
             }
             _ => {
                 let mut snapshot: Snapshot = serde_json::from_value(result)?;
-                let mut visible_thumbnails = HashMap::new();
-                let now = chrono::Local::now().timestamp_millis();
-                let days = snapshot.settings.sleep_days;
+                let mut visible = HashMap::new();
                 for note in &mut snapshot.notes {
-                    let cold = days > 0
-                        && now.saturating_sub(note.modified.max(note.last_media_use))
-                            >= days * 86_400_000;
-                    for block in &mut note.media {
-                        for file in &mut block.files {
-                            file.prepare_image(None);
-                            if cold && let Some(image) = &file.image {
-                                let cached =
-                                    visible_thumbnails.entry(image.id).or_insert_with(|| {
-                                        self.thumbnails
-                                            .remove(&image.id)
-                                            .unwrap_or_else(|| sleeping_thumbnail(image))
+                    for block in note.media.iter_mut().filter(|m| m.kind == "album") {
+                        for (i, file) in block.files.iter_mut().enumerate() {
+                            let key = (note.id.clone(), block.id.clone(), i);
+                            if let Some(old) = self.images.remove(&key).filter(|old| old == file) {
+                                *file = old;
+                            } else {
+                                file.prepare_image(None);
+                                file.preview_image = file
+                                    .preview
+                                    .as_ref()
+                                    .and_then(|p| STANDARD.decode(p.as_bytes()).ok())
+                                    .map(|bytes| {
+                                        Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes))
                                     });
-                                file.sleeping_preview = cached.clone();
                             }
+                            visible.insert(key, file.clone());
                         }
                     }
                 }
-                self.thumbnails = visible_thumbnails;
+                self.images = visible;
                 let recovered = if effect == Effect::Unlock {
                     self.recovery
                         .iter()
@@ -428,7 +495,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut store = Store {
             engine: Engine::open(dir.path())?,
-            thumbnails: HashMap::new(),
+            images: HashMap::new(),
             recovery: vec![],
             editor_saved: false,
         };
@@ -470,6 +537,29 @@ mod tests {
         assert!(
             hits.iter()
                 .any(|hit| hit.line == 1 && hit.date == "2028-03-06")
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+    #[test]
+    fn large_opaque_photo_is_resized_before_storage() -> Result<()> {
+        let mut source = Cursor::new(Vec::new());
+        image::RgbImage::from_fn(3072, 1024, |x, y| {
+            image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+        })
+        .write_to(&mut source, image::ImageFormat::Png)?;
+        let file = prepare_photo("image/png", source.into_inner(), true)?;
+        let encoded = STANDARD.decode(file.data.as_bytes())?;
+        assert_eq!(file.mime, "image/jpeg");
+        assert_eq!(
+            image::ImageReader::new(Cursor::new(&encoded))
+                .with_guessed_format()?
+                .into_dimensions()?,
+            (2048, 683)
         );
         Ok(())
     }

@@ -21,6 +21,12 @@ budowanie, instalację i podpisywanie.
 
 ## Synchronizacja
 
+Przy dodawaniu zdjęć aplikacja zmniejsza duże fotografie JPEG do 2048 px
+na dłuższym boku. Albumy mogą zawierać małe miniatury do przewijania.
+Nowe głosówki są nagrywane w mono przy 48 kb/s (AAC w M4A na telefonie,
+MP3 na desktopie). Minuta głosu zajmuje około 360 kB przed zapisem
+w zaszyfrowanej bibliotece.
+
 W otwartej, wcześniej zapisanej notatce we współdzielonym notatniku działa
 autozapis. Gdy oba urządzenia mają otwarty edytor i połączenie z gospodarzem,
 zmiany pojawiają się po kilku sekundach. Rozłączne zmiany tekstu i pól scalają
@@ -32,8 +38,8 @@ na karcie notatki. Możesz zachować oryginał albo równoległą edycję.
 2. Utwórz zaproszenie z prawem odczytu albo edycji. Na drugim urządzeniu
    wybierz **Dołącz z kodem** i wklej zaproszenie.
 3. Otwórz obie aplikacje, aby wymieniły zmiany. Możesz również wybrać
-   **Synchronizuj**. Po równoczesnej edycji jednej notatki zachowają się obie
-   wersje. Odłączenie u wystawcy unieważnia kody tego notatnika.
+   **Synchronizuj**. Przy sprzecznych edycjach zachowają się obie wersje.
+   Odłączenie u wystawcy unieważnia kody tego notatnika.
 
 Zaproszenie zawiera klucz dostępu do jednego notatnika. Hasło do prywatnych
 notatek podajesz osobno. Połączenie TCP między aplikacjami jest szyfrowane

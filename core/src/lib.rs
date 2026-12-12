@@ -30,7 +30,10 @@ use zeroize::Zeroizing;
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum Command {
-    Snapshot,
+    Snapshot {
+        #[serde(default)]
+        changes_only: bool,
+    },
     CreateBook {
         name: String,
         color: String,
@@ -47,6 +50,8 @@ enum Command {
         base: Option<Content>,
         #[serde(default)]
         was_hidden: bool,
+        #[serde(default)]
+        inherit_media: bool,
         title: String,
         emoji: String,
         body: String,
@@ -143,6 +148,20 @@ impl Repository {
     }
 }
 
+#[derive(PartialEq)]
+struct DisplayedNote {
+    book: Id,
+    revision: Id,
+    last_media_use: u64,
+    conflict: Option<Id>,
+}
+
+#[derive(Default)]
+struct SnapshotCache {
+    token: Option<Id>,
+    rows: HashMap<Id, (usize, DisplayedNote)>,
+}
+
 pub struct Engine {
     listeners: HashMap<SocketAddr, Listener>,
     repo: Arc<Mutex<Repository>>,
@@ -150,6 +169,7 @@ pub struct Engine {
     index: HashMap<Id, Indexed>,
     indexed_library: Weak<Library>,
     displayed_library: Weak<Library>,
+    mobile_cache: SnapshotCache,
 }
 
 impl Engine {
@@ -172,6 +192,7 @@ impl Engine {
             index: HashMap::new(),
             indexed_library: Weak::new(),
             displayed_library: Weak::new(),
+            mobile_cache: SnapshotCache::default(),
         };
         // A missing Wi-Fi interface must not prevent offline startup. `sync`
         // retries the bind and returns the actual error to the UI.
@@ -217,10 +238,18 @@ impl Engine {
         self.indexed_library = Arc::downgrade(library);
         Ok(())
     }
-    fn snapshot(&mut self, library: &Arc<Library>, created: Option<Id>) -> Result<Value> {
+    fn snapshot(
+        &mut self,
+        library: &Arc<Library>,
+        created: Option<Id>,
+        base: Option<Option<Id>>,
+        inherited: Option<(Id, Id)>,
+    ) -> Result<Value> {
         self.refresh(library)?;
         let mut books = Vec::new();
         let mut notes = Vec::new();
+        let reuse = base.flatten().is_some() && base.flatten() == self.mobile_cache.token;
+        let mut rows = HashMap::new();
         for b in &library.books {
             let address = b.connection.as_ref().and_then(Connection::address);
             books.push(json!({"id":b.id,"name":b.data.name,"color":b.data.color,
@@ -229,14 +258,50 @@ impl Engine {
                 "listening":address.is_some_and(|a|self.listeners.contains_key(&a))}));
             for n in &b.data.notes {
                 if let Some(i) = self.index.get(&n.id) {
+                    let last_media_use = library.last_played.get(&n.id).copied().unwrap_or(0);
+                    let conflict = n.conflict_of.filter(|id| self.index.contains_key(id));
+                    if base.is_some() {
+                        let stamp = DisplayedNote {
+                            book: b.id,
+                            revision: n.revision,
+                            last_media_use,
+                            conflict,
+                        };
+                        let prior = self
+                            .mobile_cache
+                            .rows
+                            .get(&n.id)
+                            .filter(|(_, old)| reuse && old == &stamp);
+                        rows.insert(n.id, (notes.len(), stamp));
+                        if let Some((pos, _)) = prior {
+                            notes.push(json!(pos));
+                            continue;
+                        }
+                    }
                     let c = &i.content;
-                    notes.push(json!({"id":n.id,"bookId":b.id,"revision":n.revision,"modified":n.modified,
-                        "lastMediaUse":library.last_played.get(&n.id).copied().unwrap_or(0),
-                        "conflictOf":n.conflict_of.filter(|id| self.index.contains_key(id)),"hidden":n.hidden(),"title":c.title,"emoji":c.emoji,"body":c.body,"media":c.media}));
+                    let media = self
+                        .mobile_cache
+                        .rows
+                        .get(&n.id)
+                        .filter(|(_, old)| reuse && inherited == Some((n.id, old.revision)))
+                        .map_or_else(|| json!(&c.media), |(pos, _)| json!(pos));
+                    let mut row = json!({"id":n.id,"bookId":b.id,"revision":n.revision,"modified":n.modified,
+                        "lastMediaUse":last_media_use,
+                        "conflictOf":conflict,"hidden":n.hidden(),"title":c.title,"emoji":c.emoji,"body":c.body});
+                    row["media"] = media;
+                    notes.push(row);
                 }
             }
         }
         let mut value = json!({"settings":library.settings});
+        if base.is_some() {
+            let token = Id::new_v4();
+            self.mobile_cache = SnapshotCache {
+                token: Some(token),
+                rows,
+            };
+            value["snapshotToken"] = json!(token);
+        }
         value["books"] = Value::Array(books);
         value["notes"] = Value::Array(notes);
         if let Some(id) = created {
@@ -247,6 +312,9 @@ impl Engine {
     }
 
     pub fn execute(&mut self, command: Value) -> Result<Value> {
+        let base = command
+            .get("snapshotBase")
+            .map(|v| v.as_str().and_then(|v| Id::parse_str(v).ok()));
         let cmd: Command =
             serde_json::from_value(command).map_err(|_| anyhow!("Invalid command or fields"))?;
         // Do not hold a lock across a network operation or Argon2. If another
@@ -256,12 +324,18 @@ impl Engine {
             (db.library.clone(), db.generation)
         };
         let mut created = None;
+        let mut inherited = None;
         let mut key_update = None;
         let mut close_vault = None;
         let mut new_listener = None;
         use Command::*;
         match cmd {
-            Snapshot => return self.snapshot(&next, None),
+            Snapshot { changes_only } => {
+                if changes_only && self.displayed_library.ptr_eq(&Arc::downgrade(&next)) {
+                    return Ok(Value::Null);
+                }
+                return self.snapshot(&next, None, base, None);
+            }
             Addresses => return Ok(json!(transport::addresses()?)),
             TouchMedia { media_id, note_id } => {
                 if next.settings.sleep_days == 0 {
@@ -329,6 +403,7 @@ impl Engine {
                 revision,
                 base,
                 was_hidden,
+                inherit_media,
                 title,
                 emoji,
                 body,
@@ -336,6 +411,24 @@ impl Engine {
             } => {
                 let b = Arc::make_mut(&mut next).book_mut(book_id)?;
                 b.writable()?;
+                let media = if inherit_media {
+                    let entry = b
+                        .data
+                        .notes
+                        .iter()
+                        .find(|n| Some(n.id) == id)
+                        .context("Note not found")?;
+                    if Some(entry.revision) != revision {
+                        return Ok(json!({"needsMedia":true}));
+                    }
+                    let current = entry
+                        .read(self.keys.get(&book_id))?
+                        .context("Unlock the notebook first")?;
+                    inherited = Some((entry.id, entry.revision));
+                    current.media.clone()
+                } else {
+                    media
+                };
                 let content = Arc::new(Content {
                     title,
                     emoji,
@@ -453,7 +546,7 @@ impl Engine {
                     }
                     self.keys.insert(book_id, key);
                     self.indexed_library = Weak::new();
-                    return self.snapshot(&next, None);
+                    return self.snapshot(&next, None, base, None);
                 }
                 b.writable()?;
                 let shared = b
@@ -479,7 +572,7 @@ impl Engine {
                 }
                 self.index.clear();
                 self.indexed_library = Weak::new();
-                return self.snapshot(&next, None);
+                return self.snapshot(&next, None, base, None);
             }
             Protect {
                 id,
@@ -583,7 +676,7 @@ impl Engine {
                     if changes_only && engine.displayed_library.ptr_eq(&Arc::downgrade(&current)) {
                         Ok(Value::Null)
                     } else {
-                        engine.snapshot(&current, None)
+                        engine.snapshot(&current, None, base, None)
                     }
                 };
                 if let Some(address) = pairing.address() {
@@ -646,6 +739,6 @@ impl Engine {
                 .iter()
                 .any(|b| b.connection.as_ref().and_then(Connection::address) == Some(*addr))
         });
-        self.snapshot(&next, created)
+        self.snapshot(&next, created, base, inherited)
     }
 }

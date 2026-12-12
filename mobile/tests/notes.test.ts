@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isLocalAddress, mediaBytes, notesIn, redact, saveCommand, type Note, type Snapshot } from '../src/model';
+import { expandSnapshot, isLocalAddress, mediaBytes, notesIn, redact, saveCommand, type Note, type Snapshot } from '../src/model';
 import { caret, continueList, format, insert, insertBlock, mediaPattern, snippet, spans, toggleTask } from '../src/text';
 
 const note: Note = {
@@ -94,4 +94,13 @@ test('media are standalone blocks and size estimates count decoded bytes', () =>
   assert.equal(insertBlock('a\nb', caret(2), 'abc').text, 'a\n!{abc}\nb');
   assert.equal(mediaBytes(note.media), 1);
   assert.equal(mediaBytes([{ ...note.media[0], files: ['YWI=', 'YWJj'].map(data => ({ data, mime: 'image/jpeg' })) }]), 5);
+});
+
+test('incremental hydration keeps note and attachment identities and accounts for thumbnail storage', () => {
+  const snapshot: Snapshot = {settings:{language:'pl',theme:'light',sleepDays:7},books:[],notes:[note]};
+  const update = expandSnapshot({...snapshot, notes:[0,{...note,id:'edited',media:0}]},snapshot);
+  assert.equal(update.notes[0], note);
+  assert.equal(update.notes[1].media, note.media);
+  assert.equal(mediaBytes([{...note.media[0],files:[{mime:'image/jpeg',data:'YQ==',preview:'YQ=='}]}]),2);
+  assert.throws(() => expandSnapshot({...snapshot,notes:[4]},snapshot));
 });

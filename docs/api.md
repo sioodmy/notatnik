@@ -83,3 +83,13 @@ the editor's original content as `base` and its privacy as `wasHidden` on
 `saveNote` permits a stale draft to merge against the current revision.
 Overlapping changes produce a variant with `conflictOf` pointing to the
 original. Private variants remain encrypted and require unlocking to compare.
+
+Clients may send `snapshotBase: null` to start an incremental snapshot session,
+then pass the last `snapshotToken` with subsequent commands. Numeric note rows
+reference positions in that exact snapshot. A stale token produces complete
+rows. With `inheritMedia: true`, an existing note reuses the attachment list
+at the specified revision. A stale save returns `{"needsMedia":true}` without
+writing. Retry with the full draft and base to reconcile it. A numeric
+`media` field references the earlier row's attachments. Clear the token when
+redacting a cached snapshot. Album files can include a base64 JPEG `preview`
+of up to 24 KiB, included in the notebook's media quota.

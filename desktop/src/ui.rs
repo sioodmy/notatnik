@@ -179,12 +179,9 @@ impl Notebook {
                     .child(icon(I::Layers))
                     .child(div().flex_1().child(self.t("Wszystkie", "All notes")));
             }
-            let n = self
-                .db
-                .notes
-                .iter()
-                .filter(|n| selected.as_ref().is_none_or(|id| id == &n.book_id))
-                .count();
+            let n = selected.as_ref().map_or(self.db.notes.len(), |id| {
+                self.book_counts.get(id).copied().unwrap_or(0)
+            });
             item = item.child(self.caption(n.to_string()));
             books = books.child(
                 btn(cx, format!("book-{:?}", selected), item, move |s, _, _| {
@@ -354,24 +351,18 @@ impl Notebook {
     }
 
     fn list(&self, cx: &Cx) -> Div {
-        let mut notes: Vec<_> = self
-            .db
-            .notes
-            .iter()
-            .filter(|n| self.selected.as_ref().is_none_or(|id| &n.book_id == id))
-            .collect();
-        if self.selected.is_none() {
-            notes.sort_by_key(|n| std::cmp::Reverse(n.modified));
+        if self.db.books.is_empty() && self.busy.is_some() {
+            let mut loading = col().flex_1().px_8().py_5().gap_4();
+            for w in [0.42, 0.78, 0.62] {
+                loading = loading.child(
+                    gpui_component::skeleton::Skeleton::new()
+                        .w(relative(w))
+                        .h(px(18.)),
+                );
+            }
+            return loading;
         }
-        let mut list = col()
-            .id("pages")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.list_scroll)
-            .px_8()
-            .pb_8()
-            .items_center();
-        if notes.is_empty() {
+        if self.rows.is_empty() {
             let mut blank = col()
                 .size_full()
                 .items_center()
@@ -411,12 +402,20 @@ impl Notebook {
                     )
                     .child(self.caption("Ctrl N"));
             }
-            list = list.child(blank);
+            return col().flex_1().min_h_0().child(blank);
         }
-        for note in notes {
-            list = list.child(self.card(note, cx));
-        }
-        col().flex_1().min_h_0().child(list)
+        let pages = gpui::list(
+            self.list_scroll.clone(),
+            cx.processor(|s, i: usize, _, cx| {
+                col()
+                    .px_8()
+                    .items_center()
+                    .child(s.card(&s.db.notes[s.rows[i]], cx))
+                    .into_any_element()
+            }),
+        )
+        .size_full();
+        col().flex_1().min_h_0().child(pages)
     }
 }
 

@@ -92,7 +92,7 @@ export function Voice({ file, title, peaks, wake }: { file: Attachment; title: s
 
 export function Recorder({ limit, close, add }: { limit: number; close: () => void; add: (media: Media) => void }) {
   const { t, c } = useUI();
-  const recorder = useAudioRecorder({ ...RecordingPresets.HIGH_QUALITY, isMeteringEnabled: true });
+  const recorder = useAudioRecorder({ ...RecordingPresets.HIGH_QUALITY, numberOfChannels: 1, sampleRate: 32000, bitRate: 48000, isMeteringEnabled: true });
   const state = useAudioRecorderState(recorder, 250);
   const [title, setTitle] = useState('');
   const [file, setFile] = useState<Attachment>();

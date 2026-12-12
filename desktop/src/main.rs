@@ -16,7 +16,7 @@ use gpui_component::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::mpsc,
     time::{Duration, Instant},
@@ -70,6 +70,10 @@ struct Draft {
     media_changed: bool,
     read_only: bool,
     preview: bool,
+    preview_rows: ListState,
+    attachment_rows: ListState,
+    tags: Vec<(Range<usize>, String)>,
+    tag_task: Option<Task<()>>,
 }
 
 struct Notebook {
@@ -94,7 +98,9 @@ struct Notebook {
     search_id: u64,
     matches: Vec<Hit>,
     cursor: usize,
-    list_scroll: ScrollHandle,
+    list_scroll: ListState,
+    rows: Vec<usize>,
+    book_counts: HashMap<String, usize>,
     search_scroll: ScrollHandle,
     expanded: HashSet<String>,
     comparing: Option<String>,
@@ -218,7 +224,9 @@ impl Notebook {
             search_id: 0,
             matches: vec![],
             cursor: 0,
-            list_scroll: ScrollHandle::new(),
+            list_scroll: ListState::new(0, ListAlignment::Top, px(360.)),
+            rows: Vec::new(),
+            book_counts: HashMap::new(),
             search_scroll: ScrollHandle::new(),
             expanded: HashSet::new(),
             comparing: None,
@@ -370,20 +378,19 @@ impl Notebook {
                     self.selected = db.books.first().map(|b| b.id.clone());
                 }
                 let variant = db.created_id.clone();
-                if let Some(id) = db.created_id.take() {
-                    if db.books.iter().any(|b| b.id == id) {
-                        self.select(Some(id));
-                    } else if !self.agenda && self.selected.is_some() {
-                        self.list_scroll.scroll_to_item(
-                            db.notes
-                                .iter()
-                                .filter(|n| Some(&n.book_id) == self.selected.as_ref())
-                                .count()
-                                .saturating_sub(1),
-                        );
-                    }
+                if let Some(id) = db.created_id.take()
+                    && db.books.iter().any(|b| b.id == id)
+                {
+                    self.select(Some(id));
                 }
                 self.db = db;
+                self.index_rows();
+                if !self.agenda
+                    && self.selected.is_some()
+                    && variant.as_ref().is_some_and(|id| self.note(id).is_some())
+                {
+                    self.list_scroll.scroll_to_end();
+                }
                 if matches!(
                     effect,
                     Effect::Poll | Effect::BackgroundSync | Effect::LiveSave
@@ -581,7 +588,11 @@ impl Notebook {
             && self.db.books.iter().any(|b| b.connected)
         {
             self.last_poll = Instant::now();
-            self.command(Effect::Poll, json!({"op":"snapshot"}), cx);
+            self.command(
+                Effect::Poll,
+                json!({"op":"snapshot","changesOnly":true}),
+                cx,
+            );
         }
         if w.is_window_active()
             && self.last_sync.elapsed().as_secs() >= 60
@@ -616,12 +627,14 @@ impl Notebook {
         } else {
             None
         };
+        media::clear_image_cache(cx);
         self.live_sent = None;
         self.finish_after_live = false;
         self.live_sync_pending = false;
         self.epoch += 1;
         self.busy = None;
         self.db.notes.retain(|n| !n.hidden);
+        self.index_rows();
         self.db.books.iter_mut().for_each(|b| b.unlocked = false);
         self.events.clear();
         self.matches.clear();
@@ -632,10 +645,41 @@ impl Notebook {
         self.send(Effect::Lock, Job::Lock { draft, saving }, cx);
     }
 
+    fn invalidate_note(&self, id: &str) {
+        if let Some(row) = self.rows.iter().position(|i| self.db.notes[*i].id == id) {
+            self.list_scroll.splice(row..row + 1, 1);
+        }
+    }
+
+    fn index_rows(&mut self) {
+        let anchor = self.list_scroll.logical_scroll_top();
+        self.rows.clear();
+        self.book_counts.clear();
+        for (i, note) in self.db.notes.iter().enumerate() {
+            if let Some(count) = self.book_counts.get_mut(&note.book_id) {
+                *count += 1;
+            } else {
+                self.book_counts.insert(note.book_id.clone(), 1);
+            }
+            if self.selected.as_ref().is_none_or(|id| id == &note.book_id) {
+                self.rows.push(i);
+            }
+        }
+        if self.selected.is_none() {
+            self.rows
+                .sort_by_key(|i| std::cmp::Reverse(self.db.notes[*i].modified));
+        }
+        self.list_scroll.reset(self.rows.len());
+        if anchor.item_ix < self.rows.len() {
+            self.list_scroll.scroll_to(anchor);
+        }
+    }
+
     fn select(&mut self, id: Option<String>) {
         self.selected = id;
         self.agenda = false;
-        self.list_scroll = ScrollHandle::new();
+        self.list_scroll.reset(0);
+        self.index_rows();
     }
 
     fn key(&mut self, e: &KeystrokeEvent, w: &mut Window, cx: &mut Cx) {

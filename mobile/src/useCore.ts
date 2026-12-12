@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, AppState } from 'react-native';
 import { clearStaging } from './files';
-import { redact, type Command, type Snapshot } from './model';
+import { expandSnapshot, redact, type SnapshotUpdate, type Command, type Snapshot } from './model';
 import { execute } from './native';
 
 function explain(op: Command['op'], english: boolean) {
@@ -39,14 +39,24 @@ export function useCore(onLock: () => void, editing?: string) {
     const epoch = generation.current;
     if (locking.current && command.op !== 'lock') return;
     try {
-      const snapshot: Snapshot = await execute(command);
+      const base = latest.current;
+      const snapshotBase = base?.snapshotToken ?? null;
+      let update: SnapshotUpdate | null;
+      if (command.op === 'saveNote' && command.base && command.media === command.base.media && command.media.length) {
+        const response = await execute({...command, base:undefined, media:[], inheritMedia:true, snapshotBase});
+        if (generation.current !== epoch) return;
+        update = response.needsMedia ? await execute({...command, snapshotBase}) : response;
+      } else {
+        update = await execute({...command, snapshotBase});
+      }
       // Results queued before a lock may still contain plaintext private notes.
       if (generation.current !== epoch) return;
       if (command.op === 'lock') locking.current = false;
       if (command.op === 'sync' || command.op === 'disconnect') {
-        setSyncErrors(ids => ids.filter(id => id !== command.bookId));
+        setSyncErrors(ids => ids.includes(command.bookId) ? ids.filter(id => id !== command.bookId) : ids);
       }
-      if (!snapshot) return latest.current;
+      if (!update) return latest.current;
+      const snapshot = expandSnapshot(update, base);
       latest.current = snapshot;
       setData(snapshot);
       setFailed(false);
@@ -103,7 +113,7 @@ export function useCore(onLock: () => void, editing?: string) {
         } else if (now - lastRefresh > 15_000) {
           // Incoming peer changes do not require a local command.
           lastRefresh = now;
-          await mutate({ op: 'snapshot' }, true);
+          await mutate({ op: 'snapshot', changesOnly:true }, true);
         }
       } finally {
         syncing = false;

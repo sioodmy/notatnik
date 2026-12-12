@@ -7,18 +7,79 @@ fn duration(secs: f32) -> String {
     format!("{}:{:02}", n / 60, n % 60)
 }
 
-fn photo(file: &Attachment, fit: ObjectFit) -> AnyElement {
-    photo_preview(file, fit, false)
+type PhotoKey = (std::sync::Arc<Image>, Option<bool>);
+
+#[derive(Default)]
+struct PhotoCache {
+    thumbnails: std::collections::VecDeque<PhotoKey>,
+    full: std::collections::VecDeque<PhotoKey>,
+}
+impl Global for PhotoCache {}
+
+struct AlbumImage;
+impl Asset for AlbumImage {
+    type Source = PhotoKey;
+    type Output = Result<std::sync::Arc<RenderImage>, ImageCacheError>;
+    fn load(
+        (source, thumbnail): Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move {
+            let image = match thumbnail {
+                Some(cold) => store::thumbnail(&source, cold)
+                    .ok_or_else(|| ImageCacheError::Asset("Invalid photo".into()))?,
+                None => source,
+            };
+            Ok(image.to_image_data(renderer)?)
+        }
+    }
 }
 
-fn photo_preview(file: &Attachment, fit: ObjectFit, sleeping: bool) -> AnyElement {
-    let source = if sleeping {
-        file.sleeping_preview.as_ref().or(file.image.as_ref())
-    } else {
-        file.image.as_ref()
-    };
-    if let Some(image) = source {
-        img(image.clone())
+pub fn clear_image_cache(cx: &mut App) {
+    let cache = std::mem::take(cx.default_global::<PhotoCache>());
+    for key in cache.thumbnails.into_iter().chain(cache.full) {
+        cx.remove_asset::<AlbumImage>(&key);
+    }
+}
+
+fn photo(file: &Attachment, fit: ObjectFit) -> AnyElement {
+    photo_preview(file, fit, None)
+}
+
+fn photo_preview(file: &Attachment, fit: ObjectFit, thumbnail: Option<bool>) -> AnyElement {
+    if let Some(full) = file.image.as_ref() {
+        let source = if thumbnail.is_some() {
+            file.preview_image.as_ref().unwrap_or(full)
+        } else {
+            full
+        };
+        let key = (source.clone(), thumbnail);
+        let source = ImageSource::from(move |window: &mut Window, cx: &mut App| {
+            let cache = cx.default_global::<PhotoCache>();
+            let (entries, limit) = if key.1.is_some() {
+                (&mut cache.thumbnails, 128)
+            } else {
+                (&mut cache.full, 3)
+            };
+            if let Some(i) = entries
+                .iter()
+                .position(|(image, mode)| image.id == key.0.id && mode == &key.1)
+            {
+                entries.remove(i);
+            }
+            entries.push_back(key.clone());
+            let expired = if entries.len() > limit {
+                entries.pop_front()
+            } else {
+                None
+            };
+            if let Some(expired) = expired {
+                cx.remove_asset::<AlbumImage>(&expired);
+            }
+            window.use_asset::<AlbumImage>(&key, cx)
+        });
+        img(source)
             .size_full()
             .object_fit(fit)
             .with_loading(|| {
@@ -204,7 +265,7 @@ impl Notebook {
                 btn(
                     cx,
                     ("thumb", i),
-                    photo(file, ObjectFit::Cover),
+                    photo_preview(file, ObjectFit::Cover, Some(false)),
                     move |s, _, _| {
                         s.photo = i;
                         s.zoom = false;
@@ -378,7 +439,7 @@ impl Notebook {
                     btn(
                         cx,
                         ("open-photo", i),
-                        photo_preview(file, ObjectFit::Cover, asleep),
+                        photo_preview(file, ObjectFit::Cover, Some(asleep)),
                         move |s, w, cx| {
                             s.touch_media(&block.id, &note_id, cx);
                             s.media = Some(block.clone());

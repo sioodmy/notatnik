@@ -236,6 +236,8 @@ pub struct Media {
 struct Attachment {
     mime: String,
     data: Arc<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<Arc<str>>,
 }
 impl Content {
     pub fn validate(&self) -> Result<usize> {
@@ -297,6 +299,10 @@ impl Content {
                     valid && !f.data.is_empty() && f.data.len() <= 32 * MIB,
                     "Invalid file type or size"
                 );
+                if let Some(preview) = &f.preview {
+                    ensure!(!audio && preview.len() <= 32768, "Invalid album thumbnail");
+                    bytes += STANDARD.decode(preview.as_bytes())?.len();
+                }
                 bytes += STANDARD.decode(f.data.as_bytes())?.len();
                 ensure!(bytes <= 24 * MIB, "Media limit exceeded");
             }

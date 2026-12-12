@@ -5,6 +5,22 @@ The Expo SDK 55 app needs its own native binary. Expo Go does not contain
 or the workflow, and can also be run manually. It needs no developer signing
 credentials, Expo account or server.
 
+## GitHub Releases
+
+A push to main builds a Release APK, signs it with the repository's Android
+release key, runs the Android persistence smoke test, packages an iPhone IPA,
+and publishes both files with SHA-256 checksums in a GitHub prerelease.
+A manual Mobile run with **publish_release** also publishes these files.
+
+The Android signing secrets are ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS,
+ANDROID_STORE_PASSWORD and ANDROID_KEY_PASSWORD. Keep the key for app updates.
+The repository must have these secrets before a main-branch release can finish.
+
+Without Apple credentials the iPhone download is Notatnik-unsigned.ipa. Sign it
+with an Apple account using an iOS signing tool before installing it. A manual
+run with **sign_ios** uses the distribution certificate and provisioning profile
+described below and publishes Notatnik.ipa instead.
+
 ## Using the artifacts
 
 Download the artifact from a successful Actions run and extract it.

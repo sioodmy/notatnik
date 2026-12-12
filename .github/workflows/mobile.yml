@@ -3,6 +3,10 @@ name: Mobile
 on:
   workflow_dispatch:
     inputs:
+      publish_release:
+        description: Publish APK and IPA to a GitHub Release
+        type: boolean
+        default: false
       sign_android:
         description: Sign the standalone Android APK using the repository release key
         type: boolean
@@ -105,7 +109,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
       - name: Sign release APK
-        if: github.event_name == 'workflow_dispatch' && inputs.sign_android
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && (inputs.sign_android || inputs.publish_release))
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
@@ -123,7 +127,7 @@ jobs:
             android/app/build/outputs/apk/release/app-release.apk
           "$signer" verify --verbose --print-certs Notatnik.apk
       - uses: actions/upload-artifact@v6
-        if: github.event_name == 'workflow_dispatch' && inputs.sign_android
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && (inputs.sign_android || inputs.publish_release))
         with:
           name: Notatnik-android-signed
           path: mobile/Notatnik.apk
@@ -225,6 +229,25 @@ jobs:
           path: mobile/Notatnik.ipa
           if-no-files-found: error
           compression-level: 0
+      - name: Package iPhone IPA
+        if: matrix.target == 'device'
+        run: |
+          if [[ -s Notatnik.ipa ]]; then
+            unzip -t Notatnik.ipa
+          else
+            package=$(mktemp -d "$RUNNER_TEMP/notatnik-ipa.XXXXXX")
+            mkdir "$package/Payload"
+            ditto "$RUNNER_TEMP/Notatnik.xcarchive/Products/Applications/Notatnik.app" "$package/Payload/Notatnik.app"
+            ditto -c -k --keepParent "$package/Payload" Notatnik-unsigned.ipa
+            unzip -t Notatnik-unsigned.ipa
+          fi
+      - uses: actions/upload-artifact@v6
+        if: matrix.target == 'device'
+        with:
+          name: Notatnik-ios-ipa
+          path: mobile/Notatnik*.ipa
+          if-no-files-found: error
+          compression-level: 0
       - name: Verify linked Rust symbols and preserve bundle permissions
         run: |
           if [[ '${{ matrix.target }}' == 'device' ]]; then
@@ -246,3 +269,57 @@ jobs:
           path: mobile/Notatnik-${{ matrix.target }}.zip
           if-no-files-found: error
           compression-level: 0
+
+  release:
+    needs: [android-runtime, ios]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: Notatnik-android-signed
+          path: release
+      - uses: actions/download-artifact@v6
+        with:
+          name: Notatnik-ios-ipa
+          path: release
+      - name: Publish mobile release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: mobile-build-${{ github.run_number }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          test -s release/Notatnik.apk
+          sha256sum release/*.apk release/*.ipa > release/SHA256SUMS.txt
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Android Release APK with the bundled JavaScript and native Rust engine.
+          Install Notatnik.apk on Android. Future builds use the same release signing key.
+
+          Commit $GITHUB_SHA
+          EOF
+          if [[ -s release/Notatnik-unsigned.ipa ]]; then
+            cat >> "$RUNNER_TEMP/release-notes.md" <<'EOF'
+
+          Notatnik-unsigned.ipa contains the iPhone app and requires signing with an Apple account before installation. Use an iOS signing tool or configure the iOS distribution certificate and provisioning profile and run Mobile with sign_ios enabled.
+          EOF
+          else
+            cat >> "$RUNNER_TEMP/release-notes.md" <<'EOF'
+
+          Notatnik.ipa is signed for the devices included in the repository's provisioning profile.
+          EOF
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/*.apk release/*.ipa release/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" release/*.apk release/*.ipa release/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" --title "Notatnik mobile build $BUILD_NUMBER" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease
+          fi
+          gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"

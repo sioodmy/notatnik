@@ -1,0 +1,165 @@
+import { useState } from 'react';
+import { Alert, Pressable, View } from 'react-native';
+import { pickBackup, shareBackup } from './files';
+import { execute } from './native';
+import type { Book, Mutate, Note, Settings, Snapshot } from './model';
+import { Action, Button, Field, Group, Icon, Row, Segments, Sheet, Txt, styles, useUI } from './ui';
+
+export type Panel =
+  | { kind: 'library' | 'settings' | 'join' | 'create' | 'destination' }
+  | { kind: 'rename' | 'sync'; bookId: string }
+  | { kind: 'unlock'; bookId: string; protect?: Note }
+  | { kind: 'note'; id: string };
+
+export function Library({ data, bookId, select, navigate, close }: {
+  data: Snapshot; bookId?: string; select: (id?: string) => void; navigate: (panel: Panel) => void; close: () => void;
+}) {
+  const { c, t } = useUI();
+  const counts = new Map<string, number>();
+  data.notes.forEach(note => counts.set(note.bookId, (counts.get(note.bookId) ?? 0) + 1));
+  return <Sheet title={t('Biblioteka', 'Library')} close={close}>
+    <Row icon="albums-outline" label={t('Wszystkie', 'All notes')} onPress={() => select()}
+      end={<Txt muted>{data.notes.length}</Txt>} color={!bookId ? c.accent : c.dim} />
+    <Group title={t('Notatniki', 'Notebooks')}>
+      {data.books.map(book => <View key={book.id} style={[styles.row, { gap: 3 }]}>
+        <View style={styles.grow}>
+          <Row label={book.name} icon="book" color={book.color} onPress={() => select(book.id)}
+            detail={book.readOnly ? t('Tylko odczyt', 'Read only') : undefined}
+            end={book.id === bookId ? <Icon name="checkmark" color={c.accent} /> : <Txt muted>{counts.get(book.id) ?? 0}</Txt>} />
+        </View>
+        <Action icon={book.connected ? 'sync-circle' : 'share-social-outline'} color={book.connected ? c.accent : c.dim}
+          label={`${t('Urządzenia', 'Devices')} · ${book.name}`} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />
+        {!book.readOnly && <Action icon="pencil-outline" label={`${t('Edytuj', 'Edit')} · ${book.name}`}
+          color={c.dim} onPress={() => navigate({ kind: 'rename', bookId: book.id })} />}
+      </View>)}
+      <Row icon="add-circle-outline" label={t('Nowy notatnik', 'New notebook')} color={c.accent} onPress={() => navigate({ kind: 'create' })} />
+    </Group>
+    <Group title={t('Na tym urządzeniu', 'This device')}>
+      <Row icon="link-outline" label={t('Dołącz z zaproszeniem', 'Join with invitation')} onPress={() => navigate({ kind: 'join' })} />
+      <Row icon="settings-outline" label={t('Ustawienia', 'Settings')} onPress={() => navigate({ kind: 'settings' })} />
+    </Group>
+  </Sheet>;
+}
+
+const colors = ['#e05a42', '#577ec4', '#319372', '#e7a336', '#ab76bb', '#d6638b', '#596172'];
+export function BookSheet({ book, mutate, close, select }: { book?: Book; mutate: Mutate; close: () => void; select: (id: string) => void }) {
+  const { t } = useUI();
+  const [name, setName] = useState(book?.name ?? '');
+  const [color, setColor] = useState(book?.color ?? colors[0]);
+  const [busy, setBusy] = useState(false);
+  async function save() {
+    if (busy || !name.trim()) return;
+    setBusy(true);
+    const values = { name: name.trim(), color };
+    const data = await mutate(book ? { op: 'renameBook', bookId: book.id, ...values } : { op: 'createBook', ...values });
+    setBusy(false);
+    if (data?.createdId) select(data.createdId);
+    else if (data) close();
+  }
+  return <Sheet title={book ? t('Edytuj notatnik', 'Edit notebook') : t('Nowy notatnik', 'New notebook')} close={close}>
+    <Field autoFocus value={name} placeholder={t('Nazwa notatnika', 'Notebook name')} onChangeText={setName} onSubmitEditing={save} />
+    <View style={[styles.row, { gap: 6, justifyContent: 'space-between', flexWrap: 'wrap' }]}>
+      {colors.map(item => <Pressable key={item} onPress={() => setColor(item)} accessibilityRole="button" accessibilityLabel={item}
+        accessibilityState={{ selected: item === color }} style={[styles.center, { width: 36, height: 36, borderRadius: 18, backgroundColor: item }]}>
+        {item === color && <Icon name="checkmark" color="#fff" />}
+      </Pressable>)}
+    </View>
+    <Button label={t('Zapisz', 'Save')} onPress={save} disabled={busy || !name.trim()} solid />
+  </Sheet>;
+}
+
+export function NoteMenu({ original, book, note, mutate, close, navigate, open, movable, first, last }: {
+  original?: Note; book: Book; note: Note; mutate: Mutate; close: () => void; navigate: (panel: Panel) => void; open: () => void;
+  movable: boolean; first: boolean; last: boolean;
+}) {
+  const { c, t } = useUI();
+  const { id, revision } = note;
+  const hide = !note.hidden;
+  const [busy, setBusy] = useState(false);
+  async function run(action: Parameters<Mutate>[0]) {
+    if (busy) return;
+    setBusy(true);
+    const result = await mutate(action);
+    setBusy(false);
+    if (result) close();
+  }
+  function protect() {
+    if (!book.unlocked) navigate({ kind: 'unlock', bookId: book.id, protect: note });
+    else void run({ op: 'protect', id, revision, hidden: hide });
+  }
+  return <Sheet title={note.title || t('Bez tytułu', 'Untitled')} close={close}>
+    {original && [original,note].map((version, index) => <Group key={version.id} title={index ? t('Równoległa edycja','Concurrent edit') : t('Oryginał','Original')}>
+      <Txt>{version.emoji} {version.title}</Txt>
+      <Txt>{version.body}</Txt>
+      {version.media.map(m => <Txt key={m.id} muted>{m.title}</Txt>)}
+      {!book.readOnly && <Button label={index ? t('Zachowaj tę wersję','Keep this version') : t('Zachowaj oryginał','Keep original')}
+        disabled={busy} onPress={() => run({op:'resolveConflict',id,revision,originalRevision:original.revision,keepVariant:!!index})} />}
+    </Group>)}
+    <Row icon="document-text-outline" label={t('Otwórz notatkę', 'Open note')} onPress={open} />
+    {!book.readOnly && <>
+      {movable && <View style={styles.row}>
+        <Button icon="arrow-up" label={t('W górę', 'Move up')} disabled={busy || first} style={styles.grow} active onPress={() => run({ op: 'move', id, direction: -1 })} />
+        <Button icon="arrow-down" label={t('W dół', 'Move down')} disabled={busy || last} style={styles.grow} active onPress={() => run({ op: 'move', id, direction: 1 })} />
+      </View>}
+      <Row icon={hide ? 'lock-closed-outline' : 'lock-open-outline'} disabled={busy}
+        label={hide ? t('Ukryj notatkę', 'Hide note') : t('Przenieś do jawnych', 'Make visible')}
+        detail={hide ? t('Nie usunie wcześniej udostępnionych kopii.', 'Existing shared copies cannot be recalled.') :
+          t('Będzie widoczna także na połączonych urządzeniach.', 'It will also be visible on paired devices.')} onPress={protect} />
+      <Row icon="trash-outline" color={c.accent} label={t('Usuń notatkę', 'Delete note')} disabled={busy} onPress={() =>
+        Alert.alert(t('Usunąć notatkę?', 'Delete note?'), t('Tej operacji nie można cofnąć.', 'This cannot be undone.'), [
+          { text: t('Anuluj', 'Cancel'), style: 'cancel' },
+          { text: t('Usuń', 'Delete'), style: 'destructive', onPress: () => run({ op: 'deleteNote', id, revision }) },
+        ])} />
+    </>}
+  </Sheet>;
+}
+
+export function SettingsSheet({ mutate, close }: { mutate: Mutate; close: () => void }) {
+  const { language, theme, sleepDays, t } = useUI();
+  const [busy, setBusy] = useState(false);
+  async function update(changes: Partial<Settings>) {
+    if (busy) return;
+    setBusy(true);
+    await mutate({ op: 'settings', language, theme, sleepDays, ...changes });
+    setBusy(false);
+  }
+  async function backup(importing: boolean) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (importing) {
+        const json = await pickBackup();
+        if (json !== undefined) {
+          const result = await mutate({ op: 'import', json });
+          if (result) Alert.alert(t('Dodano notatniki z kopii', 'Notebooks added from backup'));
+        }
+      } else {
+        const { json } = await execute({ op: 'export' });
+        await shareBackup(json);
+      }
+    } catch {
+      Alert.alert(t('Błąd pliku', 'File error'), t('Sprawdź dostęp do pliku i wolne miejsce. Spróbuj ponownie.', 'Check file permissions and free space, then retry.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <Sheet title={t('Ustawienia', 'Settings')} close={close}>
+    <Group title={t('Wygląd', 'Appearance')}>
+      <Segments<Settings['theme']> items={[['light', t('Jasny', 'Light')], ['dark', t('Ciemny', 'Dark')], ['rose', t('Różany', 'Rose')]]}
+        value={theme} onChange={theme => update({ theme })} />
+    </Group>
+    <Group title={t('Język', 'Language')}>
+      <Segments<Settings['language']> items={[['pl', 'Polski'], ['en', 'English']]} value={language} onChange={language => update({ language })} />
+    </Group>
+    <Group title={t('Usypiaj media po (dni)', 'Sleep media after (days)')}>
+      <Segments<Settings['sleepDays']> items={[[0, t('Nie', 'Off')], [7, '7'], [14, '14'], [30, '30'], [90, '90']]}
+        value={sleepDays} onChange={sleepDays => update({ sleepDays })} />
+      <Txt muted style={styles.small}>{t('Nieaktywne notatki z mediami są kompresowane lokalnie bez utraty jakości. Dotknięcie przywraca podgląd.', 'Inactive notes containing media are compressed locally without losing quality. Tap to restore the preview.')}</Txt>
+    </Group>
+    <Group title={t('Kopia zapasowa', 'Backup')}>
+      <Row icon="share-outline" label={t('Eksportuj JSON', 'Export JSON')} disabled={busy} onPress={() => backup(false)} />
+      <Row icon="download-outline" label={t('Importuj JSON', 'Import JSON')} disabled={busy} onPress={() => backup(true)} />
+      <Txt muted style={styles.small}>{t('Kopia zawiera wszystkie notatniki i media. Tylko prywatne notatki są zaszyfrowane. Import dodaje notatniki bez zastępowania obecnych.', 'The backup contains all notebooks and media. Only private notes are encrypted. Import adds notebooks without replacing existing ones.')}</Txt>
+    </Group>
+  </Sheet>;
+}

@@ -1,0 +1,325 @@
+name: Mobile
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish APK and IPA to a GitHub Release
+        type: boolean
+        default: false
+      sign_android:
+        description: Sign the standalone Android APK using the repository release key
+        type: boolean
+        default: false
+      sign_ios:
+        description: Export a signed IPA for devices registered in the ad hoc profile
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - 'core/**'
+      - '.github/workflows/mobile.yml'
+  pull_request:
+    paths:
+      - 'mobile/**'
+      - 'core/**'
+      - '.github/workflows/mobile.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: mobile
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: node scripts/check-autolinking.mjs
+      - run: cargo test --locked --manifest-path modules/notatnik-core/rust/Cargo.toml
+
+  android:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      NDK_VERSION: '27.1.12297006'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm ci
+      - run: npx expo prebuild --platform android --no-install
+      - name: Install the React Native SDK and Rust Android toolchain
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1"
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build Rust for all four Android ABIs
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          bash scripts/build-rust.sh android
+      - name: Build debug and standalone test APKs
+        working-directory: mobile/android
+        env:
+          NODE_ENV: production
+        run: ./gradlew --no-daemon --max-workers=2 :app:assembleDebug :app:assembleRelease
+      - name: Check packaged architectures, JNI symbols and standalone JS bundle
+        run: |
+          apks=android/app/build/outputs/apk
+          python3 scripts/check-apk.py "$apks/debug/app-debug.apk" "$apks/release/app-release.apk"
+          unzip -t "$apks/release/app-release.apk" assets/index.android.bundle
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apks/release/app-release.apk"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Notatnik-android-debug
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Notatnik-android-standalone-test
+          path: mobile/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          compression-level: 0
+      - name: Sign release APK
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && (inputs.sign_android || inputs.publish_release))
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -eu
+          umask 077
+          store=$(mktemp "$RUNNER_TEMP/notatnik-signing.XXXXXX")
+          trap 'rm -f "$store"' EXIT
+          printf '%s' "${KEYSTORE_BASE64:?Missing Android keystore}" | base64 --decode > "$store"
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$signer" sign --ks "$store" --ks-key-alias "${KEY_ALIAS:?Missing Android key alias}" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out Notatnik.apk \
+            android/app/build/outputs/apk/release/app-release.apk
+          "$signer" verify --verbose --print-certs Notatnik.apk
+      - uses: actions/upload-artifact@v6
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && (inputs.sign_android || inputs.publish_release))
+        with:
+          name: Notatnik-android-signed
+          path: mobile/Notatnik.apk
+          if-no-files-found: error
+          compression-level: 0
+
+  android-runtime:
+    needs: android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
+        with:
+          name: Notatnik-android-standalone-test
+          path: mobile
+      - name: Boot emulator and verify note persistence
+        run: |
+          sudo chmod 666 /dev/kvm
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$sdk/sdkmanager" "platform-tools" "emulator" "system-images;android-36;google_apis;x86_64"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          echo no | "$sdk/avdmanager" create avd --name notatnik --package "system-images;android-36;google_apis;x86_64"
+          "$ANDROID_HOME/emulator/emulator" -avd notatnik -no-window -no-snapshot -no-boot-anim -no-audio -gpu software > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 300 bash -e <<'BOOT'
+          adb wait-for-device
+          until [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]; do sleep 2; done
+          BOOT
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb install app-release.apk
+          python3 scripts/smoke-android.py
+
+  ios:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [simulator, device]
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npx expo prebuild --platform ios --no-install
+      - run: bash scripts/build-rust.sh ios-${{ matrix.target }}
+      - run: pod install --project-directory=ios
+      - name: Build unsigned simulator app with the bundled JS
+        if: matrix.target == 'simulator'
+        env:
+          NODE_ENV: production
+        run: |
+          xcodebuild -workspace ios/Notatnik.xcworkspace -scheme Notatnik \
+            -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" ARCHS="$(uname -m)" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO STRIP_INSTALLED_PRODUCT=NO build
+      - name: Archive for physical iPhones
+        if: matrix.target == 'device' && !inputs.sign_ios
+        env:
+          NODE_ENV: production
+        run: |
+          xcodebuild -workspace ios/Notatnik.xcworkspace -scheme Notatnik \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Notatnik.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO STRIP_INSTALLED_PRODUCT=NO archive
+      - name: Verify the simulator app opens its Rust library from JavaScript
+        if: matrix.target == 'simulator'
+        run: |
+          device=$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          print(next(d["udid"] for runtime, devices in json.load(sys.stdin)["devices"].items()
+                     if ".iOS-" in runtime for d in devices if "iPhone" in d["name"]))')
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphonesimulator/Notatnik.app"
+          xcrun simctl launch "$device" pl.notatnik.app
+          data=$(xcrun simctl get_app_container "$device" pl.notatnik.app data)
+          library="$data/Library/Application Support/Notatnik/library.v1"
+          for _ in {1..60}; do [[ -s "$library" ]] && break; sleep 1; done
+          test -s "$library"
+      - name: Sign and export iPhone build
+        if: matrix.target == 'device' && github.event_name == 'workflow_dispatch' && inputs.sign_ios
+        env:
+          NODE_ENV: production
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROFILE_BASE64: ${{ secrets.IOS_PROFILE_BASE64 }}
+        run: bash scripts/sign-ios.sh
+      - uses: actions/upload-artifact@v6
+        if: matrix.target == 'device' && github.event_name == 'workflow_dispatch' && inputs.sign_ios
+        with:
+          name: Notatnik-ios-signed
+          path: mobile/Notatnik.ipa
+          if-no-files-found: error
+          compression-level: 0
+      - name: Package iPhone IPA
+        if: matrix.target == 'device'
+        run: |
+          if [[ -s Notatnik.ipa ]]; then
+            unzip -t Notatnik.ipa
+          else
+            package=$(mktemp -d "$RUNNER_TEMP/notatnik-ipa.XXXXXX")
+            mkdir "$package/Payload"
+            ditto "$RUNNER_TEMP/Notatnik.xcarchive/Products/Applications/Notatnik.app" "$package/Payload/Notatnik.app"
+            ditto -c -k --keepParent "$package/Payload" Notatnik-unsigned.ipa
+            unzip -t Notatnik-unsigned.ipa
+          fi
+      - uses: actions/upload-artifact@v6
+        if: matrix.target == 'device'
+        with:
+          name: Notatnik-ios-ipa
+          path: mobile/Notatnik*.ipa
+          if-no-files-found: error
+          compression-level: 0
+      - name: Verify linked Rust symbols and preserve bundle permissions
+        run: |
+          if [[ '${{ matrix.target }}' == 'device' ]]; then
+            package="$RUNNER_TEMP/Notatnik.xcarchive"
+            app="$package/Products/Applications/Notatnik.app"
+          else
+            package="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphonesimulator/Notatnik.app"
+            app="$package"
+          fi
+          test -s "$app/main.jsbundle"
+          xcrun nm -U "$app/Notatnik" | awk '
+            $NF == "_notatnik_execute" { execute = 1 }
+            $NF == "_notatnik_free" { freeBuffer = 1 }
+            END { exit !(execute && freeBuffer) }'
+          ditto -c -k --keepParent "$package" Notatnik-${{ matrix.target }}.zip
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Notatnik-ios-${{ matrix.target }}
+          path: mobile/Notatnik-${{ matrix.target }}.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: [android-runtime, ios]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: Notatnik-android-signed
+          path: release
+      - uses: actions/download-artifact@v6
+        with:
+          name: Notatnik-ios-ipa
+          path: release
+      - name: Publish mobile release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: mobile-build-${{ github.run_number }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          test -s release/Notatnik.apk
+          sha256sum release/*.apk release/*.ipa > release/SHA256SUMS.txt
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Android Release APK with the bundled JavaScript and native Rust engine.
+          Install Notatnik.apk on Android. Future builds use the same release signing key.
+
+          Commit $GITHUB_SHA
+          EOF
+          if [[ -s release/Notatnik-unsigned.ipa ]]; then
+            cat >> "$RUNNER_TEMP/release-notes.md" <<'EOF'
+
+          Notatnik-unsigned.ipa contains the iPhone app and requires signing with an Apple account before installation. Use an iOS signing tool or configure the iOS distribution certificate and provisioning profile and run Mobile with sign_ios enabled.
+          EOF
+          else
+            cat >> "$RUNNER_TEMP/release-notes.md" <<'EOF'
+
+          Notatnik.ipa is signed for the devices included in the repository's provisioning profile.
+          EOF
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/*.apk release/*.ipa release/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" release/*.apk release/*.ipa release/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" --title "Notatnik mobile build $BUILD_NUMBER" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease
+          fi
+          gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,15 @@
+**/target/
+**/node_modules/
+**/.expo/
+**/dist/
+mobile/android/
+mobile/ios/
+**/.gradle/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.mobileprovision

@@ -1,0 +1,29 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'pl.notatnik.core'
+version = '0.1.0'
+
+android {
+  namespace 'pl.notatnik.core'
+  defaultConfig {
+    versionCode 1
+    versionName project.version.toString()
+  }
+}
+
+// AGP packages src/main/jniLibs automatically, but will happily build an
+// installable APK without the Rust library if a target was skipped.
+def abis = (findProperty('reactNativeArchitectures') ?: 'armeabi-v7a,arm64-v8a,x86,x86_64').split(',')
+def rustLibraries = abis.collect { file("src/main/jniLibs/${it.trim()}/libnotatnik_mobile.so") }
+tasks.named('preBuild').configure {
+  doFirst {
+    rustLibraries.each { lib ->
+      if (!lib.isFile()) {
+        throw new GradleException("Missing ${lib}. Run bash scripts/build-rust.sh android from mobile/.")
+      }
+    }
+  }
+}

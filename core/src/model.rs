@@ -1,0 +1,401 @@
+use crate::{
+    crypto::{self, Secret, Vault},
+    sync::Connection,
+};
+use anyhow::{Result, anyhow, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const MIB: usize = 1024 * 1024;
+pub const MAX_DOCUMENT: usize = 60 * MIB;
+pub type Id = Uuid;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub language: String,
+    pub theme: String,
+    pub sleep_days: u8,
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.theme.as_str(), "light" | "dark" | "rose")
+                && matches!(self.language.as_str(), "pl" | "en")
+                && matches!(self.sleep_days, 0 | 7 | 14 | 30 | 90),
+            "Unknown preferences"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Library {
+    pub version: u8,
+    pub books: Vec<Book>,
+    pub settings: Settings,
+    // Last playback is device-local and does not change a note's revision.
+    #[serde(default)]
+    pub last_played: HashMap<Id, u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    pub version: u8,
+    pub books: Vec<Document>,
+    pub settings: Settings,
+}
+
+impl Library {
+    pub fn new() -> Self {
+        Self {
+            version: 1,
+            last_played: HashMap::new(),
+            books: vec![Book::local(Document::new(
+                "Osobiste".into(),
+                "#5b83cd".into(),
+            ))],
+            settings: Settings {
+                language: "pl".into(),
+                theme: "light".into(),
+                sleep_days: 30,
+            },
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.version == 1 && !self.books.is_empty() && self.books.len() <= 512,
+            "Unsupported library"
+        );
+        self.settings.validate()?;
+        let mut ids = HashSet::new();
+        for b in &self.books {
+            ensure!(ids.insert(b.id), "Duplicate notebook");
+            for n in &b.data.notes {
+                ensure!(ids.insert(n.id), "A note with this ID already exists");
+            }
+            b.data.validate()?;
+        }
+        Ok(())
+    }
+    pub fn book_mut(&mut self, id: Id) -> Result<&mut Book> {
+        self.books
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or_else(|| anyhow!("Notebook not found"))
+    }
+    pub fn locate(&mut self, id: Id) -> Result<(&mut Book, usize)> {
+        for book in &mut self.books {
+            if let Some(i) = book.data.notes.iter().position(|note| note.id == id) {
+                return Ok((book, i));
+            }
+        }
+        anyhow::bail!("Note not found")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Book {
+    pub id: Id,
+    pub data: Document,
+    pub connection: Option<Connection>,
+}
+
+impl Book {
+    pub fn local(data: Document) -> Self {
+        Self {
+            id: Id::new_v4(),
+            data,
+            connection: None,
+        }
+    }
+    pub fn read_only(&self) -> bool {
+        self.connection.as_ref().is_some_and(Connection::read_only)
+    }
+    pub fn writable(&self) -> Result<()> {
+        ensure!(!self.read_only(), "This notebook is read-only");
+        Ok(())
+    }
+}
+
+// This is the only type sent to peers and the only book representation
+// allowed in backups. It cannot contain service credentials or local paths.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Document {
+    pub name: String,
+    pub color: String,
+    pub vault: Option<Vault>,
+    pub notes: Vec<Entry>,
+}
+impl Document {
+    pub fn detach_ids(&mut self) {
+        let ids: HashMap<_, _> = self.notes.iter().map(|n| (n.id, Id::new_v4())).collect();
+        for n in &mut self.notes {
+            n.id = ids[&n.id];
+            n.conflict_of = n.conflict_of.and_then(|id| ids.get(&id).copied());
+        }
+    }
+
+    pub fn new(name: String, color: String) -> Self {
+        Self {
+            name,
+            color,
+            vault: None,
+            notes: Vec::new(),
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.name.trim().is_empty() && self.name.chars().count() <= 100,
+            "Invalid notebook name"
+        );
+        ensure!(
+            self.color.len() == 7
+                && self.color.starts_with('#')
+                && self.color[1..].bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid notebook color"
+        );
+        ensure!(self.notes.len() <= 20000, "Too many notes");
+        if let Some(v) = &self.vault {
+            v.validate()?;
+        }
+        let mut total = 0;
+        let mut ids = HashSet::new();
+        for note in &self.notes {
+            ensure!(
+                ids.insert(note.id) && note.modified <= 9_007_199_254_740_991,
+                "Invalid record"
+            );
+            total += match &note.value {
+                Payload::Public(content) => content.validate()?,
+                Payload::Private {
+                    ciphertext,
+                    media_bytes,
+                } => {
+                    ensure!(
+                        self.vault.is_some()
+                            && ciphertext.len() <= MAX_DOCUMENT
+                            && STANDARD.decode(ciphertext.as_bytes())?.len() >= crypto::OVERHEAD,
+                        "Malformed private note"
+                    );
+                    ensure!(*media_bytes <= 24 * MIB, "Invalid private record size");
+                    *media_bytes
+                }
+            };
+            ensure!(total <= 24 * MIB, "Maximum 24 MiB of media per notebook");
+        }
+        // Count escaped JSON bytes without allocating another copy of the book.
+        let mut counter = Counter(0);
+        serde_json::to_writer(&mut counter, self)?;
+        ensure!(counter.0 <= MAX_DOCUMENT, "Notebook exceeds 60 MiB");
+        Ok(())
+    }
+}
+struct Counter(usize);
+impl std::io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Content {
+    pub title: String,
+    pub emoji: String,
+    pub body: String,
+    pub media: Vec<Media>,
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Media {
+    pub id: String,
+    title: String,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    peaks: Vec<u8>,
+    files: Vec<Attachment>,
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attachment {
+    mime: String,
+    data: Arc<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<Arc<str>>,
+}
+impl Content {
+    pub fn validate(&self) -> Result<usize> {
+        ensure!(
+            self.title.len() <= 4096 && self.emoji.len() <= 128 && self.body.len() <= MIB,
+            "Note text is too long"
+        );
+        let mut bytes = 0;
+        let mut ids = HashSet::new();
+        for m in &self.media {
+            ensure!(
+                !m.id.is_empty()
+                    && m.id.len() <= 128
+                    && m.id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    && ids.insert(&m.id)
+                    && m.title.len() <= 4096,
+                "Invalid attachment ID or title"
+            );
+            let audio = m.kind == "audio";
+            ensure!(
+                m.peaks.len() <= 64 && (audio || m.peaks.is_empty()),
+                "Invalid waveform"
+            );
+            ensure!(
+                (audio && m.files.len() == 1)
+                    || (m.kind == "album" && (1..=100).contains(&m.files.len())),
+                "Invalid media block"
+            );
+            for f in &m.files {
+                let valid = if audio {
+                    matches!(
+                        f.mime.as_str(),
+                        "audio/mpeg"
+                            | "audio/mp3"
+                            | "audio/aac"
+                            | "audio/mp4"
+                            | "audio/m4a"
+                            | "audio/x-m4a"
+                            | "audio/wav"
+                            | "audio/x-wav"
+                            | "audio/webm"
+                            | "audio/ogg"
+                    )
+                } else {
+                    matches!(
+                        f.mime.as_str(),
+                        "image/jpeg"
+                            | "image/jpg"
+                            | "image/png"
+                            | "image/gif"
+                            | "image/webp"
+                            | "image/heic"
+                            | "image/heif"
+                    )
+                };
+                ensure!(
+                    valid && !f.data.is_empty() && f.data.len() <= 32 * MIB,
+                    "Invalid file type or size"
+                );
+                if let Some(preview) = &f.preview {
+                    ensure!(!audio && preview.len() <= 32768, "Invalid album thumbnail");
+                    bytes += STANDARD.decode(preview.as_bytes())?.len();
+                }
+                bytes += STANDARD.decode(f.data.as_bytes())?.len();
+                ensure!(bytes <= 24 * MIB, "Media limit exceeded");
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    pub id: Id,
+    pub revision: Id,
+    pub modified: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_of: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<(Id, crate::reconcile::EditSpan)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_revision: Option<Id>,
+    value: Payload,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum Payload {
+    Public(Arc<Content>),
+    Private {
+        ciphertext: Arc<str>,
+        media_bytes: usize,
+    },
+}
+
+impl Entry {
+    pub fn has_media(&self) -> bool {
+        match &self.value {
+            Payload::Public(c) => !c.media.is_empty(),
+            Payload::Private { media_bytes, .. } => *media_bytes > 0,
+        }
+    }
+    pub fn hidden(&self) -> bool {
+        matches!(self.value, Payload::Private { .. })
+    }
+    pub fn check(&self, revision: Id, key: Option<&Secret>) -> Result<()> {
+        ensure!(
+            self.revision == revision,
+            "Note changed on another device. Reopen before saving."
+        );
+        ensure!(!self.hidden() || key.is_some(), "Unlock the notebook first");
+        Ok(())
+    }
+    pub fn write(id: Id, content: Arc<Content>, key: Option<&Secret>) -> Result<Self> {
+        let revision = Id::new_v4();
+        let value = if let Some(key) = key {
+            let media_bytes = content.validate()?;
+            let json = Zeroizing::new(serde_json::to_vec(&content)?);
+            let ciphertext = STANDARD
+                .encode(crypto::seal(key, revision.as_bytes(), &json)?)
+                .into();
+            Payload::Private {
+                ciphertext,
+                media_bytes,
+            }
+        } else {
+            Payload::Public(content)
+        };
+        Ok(Self {
+            id,
+            revision,
+            conflict_of: None,
+            edit: None,
+            merged_revision: None,
+            modified: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
+            value,
+        })
+    }
+    pub fn read(&self, key: Option<&Secret>) -> Result<Option<Arc<Content>>> {
+        match &self.value {
+            Payload::Public(c) => Ok(Some(c.clone())),
+            Payload::Private {
+                ciphertext,
+                media_bytes,
+            } => {
+                let Some(key) = key else { return Ok(None) };
+                let json = crypto::open(
+                    key,
+                    self.revision.as_bytes(),
+                    &STANDARD.decode(ciphertext.as_bytes())?,
+                )?;
+                let content: Content = serde_json::from_slice(&json)?;
+                ensure!(content.validate()? == *media_bytes, "Invalid private media");
+                Ok(Some(Arc::new(content)))
+            }
+        }
+    }
+}

@@ -1,0 +1,110 @@
+export type Settings = {
+  language: 'pl' | 'en';
+  theme: 'light' | 'dark' | 'rose';
+  sleepDays: 0 | 7 | 14 | 30 | 90;
+};
+
+export type Book = {
+  id: string;
+  name: string;
+  color: string;
+  connected: boolean;
+  address?: string | null;
+  listening?: boolean;
+  unlocked: boolean;
+  protected: boolean;
+  readOnly: boolean;
+};
+
+export type Attachment = { mime: string; data: string; preview?: string };
+export type Media = { id: string; kind: 'album' | 'audio'; title: string; files: Attachment[]; peaks?: number[] };
+export type Draft = {
+  bookId: string;
+  id?: string;
+  revision?: string;
+  title: string;
+  emoji: string;
+  body: string;
+  media: Media[];
+};
+export type Note = Draft & { id: string; revision: string; modified: number; lastMediaUse?: number; conflictOf?: string | null; hidden: boolean };
+export type Hit = { id: string; line: number; text: string };
+export type Occurrence = Hit & { date: string; column: number; length: number };
+export type Snapshot = { snapshotToken?: string; books: Book[]; notes: Note[]; settings: Settings; createdId?: string };
+export type SnapshotUpdate = Omit<Snapshot,'notes'> & {notes:((Omit<Note,"media"> & {media:Media[] | number}) | number)[]};
+
+export function expandSnapshot(update: SnapshotUpdate, base?: Snapshot): Snapshot {
+  return {...update, notes:update.notes.map(row => {
+    if (typeof row !== 'number') {
+      const media = typeof row.media === 'number' ? base?.notes[row.media]?.media : row.media;
+      if (!media) throw new Error('Missing snapshot media');
+      return {...row, media};
+    }
+    const note = base?.notes[row];
+    if (!note) throw new Error('Missing snapshot row');
+    return note;
+  })};
+}
+
+export type Command =
+  | { op: 'snapshot'; changesOnly?: boolean }
+  | { op: 'import'; json: string }
+  | { op: 'createBook'; name: string; color: string }
+  | { op: 'renameBook'; name: string; color: string; bookId: string }
+  | { op: 'saveNote'; base?: Pick<Draft,'title'|'emoji'|'body'|'media'>; wasHidden?: boolean; bookId: string; title: string; body: string; emoji: string; media: Media[]; id?: string; revision?: string }
+  | { op: 'resolveConflict'; id: string; revision: string; originalRevision: string; keepVariant: boolean }
+  | { op: 'deleteNote'; id: string; revision: string }
+  | { op: 'move'; id: string; direction: 1 | -1 }
+  | { op: 'protect'; id: string; revision: string; hidden: boolean }
+  | { op: 'lock'; bookId?: string }
+  | { op: 'unlock'; bookId: string; password: string }
+  | ({ op: 'settings' } & Settings)
+  | { op: 'connect'; bookId: string; address: string }
+  | { op: 'sync' | 'disconnect'; bookId: string; changesOnly?: boolean }
+  | { op: 'join'; invite: string };
+export type Mutate = (command: Command) => Promise<Snapshot | undefined>;
+
+// Input feedback only: the native engine validates the socket and binds it.
+export function isLocalAddress(value: string) {
+  const match = /^(\d{1,3}(?:\.\d{1,3}){3}|\[f[cd][0-9a-f]{2}:[0-9a-f:]+\]):(\d{4,5})$/i.exec(value.trim());
+  if (!match || +match[2] < 1024 || +match[2] > 65535) return false;
+  if (match[1].startsWith('[')) {
+    const literal = match[1].slice(1, -1);
+    const halves = literal.split('::');
+    const groups = halves.flatMap(half => half ? half.split(':') : []);
+    if (halves.length > 2 || groups.some(group => !/^[a-f0-9]{1,4}$/i.test(group))) return false;
+    return halves.length === 2 ? groups.length < 8 : groups.length === 8;
+  }
+  const octets = match[1].split('.').map(Number);
+  if (octets.some(o => o > 255)) return false;
+  const [a, b] = octets;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+}
+
+export function notesIn(notes: Note[], bookId?: string) {
+  return bookId ? notes.filter(n => n.bookId === bookId) : [...notes].sort((a, b) => b.modified - a.modified);
+}
+
+export function redact(snapshot: Snapshot): Snapshot {
+  return {
+    ...snapshot,
+    snapshotToken: undefined,
+    books: snapshot.books.map(book => ({ ...book, unlocked: false })),
+    notes: snapshot.notes.filter(n => !n.hidden),
+  };
+}
+
+export function saveCommand({ id, revision, title, emoji, body, media, bookId }: Draft, original?: Note): Command {
+  return {
+    op: 'saveNote', bookId, title, emoji, body, media,
+    ...(id ? { id, revision } : {}),
+    ...(id && original ? {base:{title:original.title,emoji:original.emoji,body:original.body,media:original.media},wasHidden:original.hidden} : {}),
+  };
+}
+
+export const maxBytes = 24 * 1024 * 1024;
+export function mediaBytes(media: Media[]) {
+  const bytes = (data: string) => data.length / 4 * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+  return media.reduce((sum, block) => sum + block.files.reduce((n, file) =>
+    n + bytes(file.data) + (file.preview ? bytes(file.preview) : 0), 0), 0);
+}

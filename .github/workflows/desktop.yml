@@ -1,0 +1,73 @@
+name: Desktop
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/**'
+      - 'core/**'
+      - '.github/workflows/desktop.yml'
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - 'core/**'
+      - '.github/workflows/desktop.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: desktop
+
+env:
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Native · ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            file: notatnik-desktop.tar.gz
+          - os: windows-2025
+            platform: windows-x86_64
+            file: target/release/notatnik-desktop.exe
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Wayland, X11, fonts and audio development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libasound2-dev libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev libegl1-mesa-dev libssl-dev mesa-vulkan-drivers xvfb xauth xdotool xclip
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - if: runner.os == 'Linux'
+        run: cargo +stable fmt --check
+      - run: cargo +stable build --release --locked
+      - run: cargo +stable test --release --locked
+      - name: Save and reopen a note in GPUI
+        if: runner.os == 'Linux'
+        run: xvfb-run -a bash tests/smoke-linux.sh target/release/notatnik-desktop
+      - name: Preserve Linux executable permissions
+        if: runner.os == 'Linux'
+        run: tar -czf notatnik-desktop.tar.gz -C target/release notatnik-desktop
+      - uses: actions/upload-artifact@v6
+        with:
+          name: notatnik-${{ matrix.platform }}
+          path: desktop/${{ matrix.file }}
+          if-no-files-found: error

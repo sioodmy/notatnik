@@ -4,6 +4,9 @@ apk=${1:?Pass the APK to install}
 test -s "$apk"
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
 export ANDROID_SERIAL=emulator-5554
+export ANDROID_AVD_HOME="$RUNNER_TEMP/notatnik-avd"
+export ANDROID_USER_HOME="$RUNNER_TEMP/notatnik-android-home"
+mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME"
 sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
 log="$RUNNER_TEMP/emulator.log"
 emulator_pid=
@@ -21,7 +24,9 @@ sudo chmod 666 /dev/kvm
 sudo apt-get update -qq
 sudo apt-get install -y --no-install-recommends libpulse0 libnss3 libx11-xcb1 libxcb-cursor0 libasound2t64
 "$sdk/sdkmanager" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
-echo no | "$sdk/avdmanager" create avd --force --name notatnik --device pixel_2 --package "system-images;android-35;google_apis;x86_64"
+echo no | "$sdk/avdmanager" create avd --force --name notatnik --path "$ANDROID_AVD_HOME/notatnik.avd" --device pixel_2 --package "system-images;android-35;google_apis;x86_64"
+test -s "$ANDROID_AVD_HOME/notatnik.ini"
+"$ANDROID_HOME/emulator/emulator" -list-avds
 "$ANDROID_HOME/emulator/emulator" -accel-check
 adb start-server
 "$ANDROID_HOME/emulator/emulator" -avd notatnik -port 5554 -no-window -no-snapshot \

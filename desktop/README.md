@@ -55,25 +55,11 @@ zaszyfrowany. Import dodaje oddzielne notatniki i przywraca preferencje.
   (`mlx-community/whisper-small-mlx-8bit`, ~282 MB) z automatycznym fallbackiem
   na `whisper-cli` (`ggml-small-q5_1.bin`, ~181 MB; opcjonalnie
   `NOTATNIK_WHISPER_BACKEND=mlx|whisper-cpp`). Gotowe transkrypcje są
-  zapisywane przy nagraniu i przeszukiwane zarówno z `Ctrl+K`, jak i z czatu AI.
+  zapisywane przy nagraniu i przeszukiwane z `Ctrl+K`.
 - Przycisk **PDF** w edytorze dołącza dokumenty PDF (do limitu 24 MiB na
   notatnik) z automatyczną ekstrakcją tekstu ze stron i wbudowaną przeglądarką
   PDF (pasek miniatur, powiększanie `Ctrl++`/`Ctrl+-`, wyszukiwanie `Ctrl+F`,
   podgląd wyodrębnionego tekstu i zapis kopii).
-- **Asystent** (`Ctrl+J`) działa całkowicie lokalnie w oparciu o szybki,
-  najmniejszy model **Gemma 3 1B (abliterated)**. Na systemach z zainstalowanym
-  `mlx-omarchy` (Apple Silicon GPU przez MLX) aplikacja automatycznie uruchamia
-  backend MLX (`mlx-community/gemma-3-1b-it-abliterated-4bit`, ~736 MB), a w
-  razie jego braku lub błędu płynnie przełącza się na wbudowany fallback
-  `llama-server` (`huihui-ai_gemma-3-1b-it-abliterated-Q4_K_M.gguf`, ~769 MB,
-  pobierany automatycznie w tle bez konfiguracji serwerów). Backend można też
-  wymusić zmienną `NOTATNIK_AI_BACKEND=mlx|llama`. Asystent używa narzędzi do
-  przeszukiwania notatek, kalendarza, PDF-ów, albumów zdjęć i transkrypcji
-  głosówek, potrafi odznaczać zadania oraz edytować i tworzyć notatki, a
-  znalezione albumy, strony PDF i wpisy kalendarza prezentuje jako klikalne
-  karty. Ikona satelity **Sputnik** uruchamia głosowy tryb konwersacyjny
-  (Whisper Small MLX/CPU + Gemma 3 1B + syntezator mowy **Piper TTS** z
-  automatycznie pobieranym polskim głosem).
 - **Magiczny ołówek (GLM-OCR)** na Kartce również automatycznie korzysta z
   `mlx-omarchy` na GPU (`mlx-community/GLM-OCR-4bit`, ~1,2 GB) z pełnym
   fallbackiem na wbudowany `llama-server` (`NOTATNIK_OCR_BACKEND=mlx|llama`).

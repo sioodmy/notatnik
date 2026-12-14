@@ -18,12 +18,12 @@ import {
   type TextInputSelectionChangeEventData,
   type TextStyle,
 } from 'react-native';
-import { Playback, Recorder } from './Audio';
+import { Playback } from './Audio';
 import { DateSheet } from './Calendar';
 import type { Tag } from './dates';
 import { readPdf } from './files';
 import { AlbumSheet, MediaBlock, type ShowStory } from './Media';
-import { maxBytes, mediaBytes, saveCommand, type Book, type Draft, type Media, type Mutate, type Note } from './model';
+import { maxBytes, mediaBytes, saveCommand, type AudioPolicy, type Book, type Draft, type Media, type Mutate, type Note } from './model';
 import { execute, renderPdfPage } from './native';
 import { Paragraph } from './NoteView';
 import {
@@ -33,6 +33,7 @@ import {
   cleanMarks,
   dateAtSelection,
   formatDatePill,
+  insertRichTextAt,
   mapRawColumnToVisible,
   marksAtSelection,
   newBlockId,
@@ -52,6 +53,7 @@ import {
 } from './richText';
 import { caret, toggleTask, type Range } from './text';
 import { Action, Button, Field, Icon, Layer, Sheet, Txt, styles, useBack, useUI } from './ui';
+import { useVoiceCapture } from './VoiceCapture';
 
 export type Session = {
   draft: Draft;
@@ -64,7 +66,6 @@ type BlockTarget = { blockId: string; selection: Range };
 type Tool =
   | { type: 'date'; target: BlockTarget; tag?: Tag }
   | { type: 'album'; album?: Media; target: BlockTarget }
-  | { type: 'audio'; target: BlockTarget }
   | { type: 'emoji' };
 
 const emojis = ['🌿', '✍️', '💡', '🧑‍💻', '🎧', '✨', '☕', '🍊', '🥐', '📚', '🗺️', '✈️', '🎨', '🌙', '☀️', '💛', '🏠', '🐾'];
@@ -94,6 +95,8 @@ type BlockRowProps = {
   onOpenDateReadOnly?: (tag: Tag, range: Range) => void;
   onEditAlbum?: (media: Media) => void;
   onRemoveMedia?: (media: Media) => void;
+  onConvertAudioToText?: (media: Media) => void;
+  onSetAudioPolicy?: (media: Media, policy: AudioPolicy | null) => void;
 };
 
 const BlockRow = memo(function BlockRow({
@@ -121,6 +124,8 @@ const BlockRow = memo(function BlockRow({
   onOpenDateReadOnly,
   onEditAlbum,
   onRemoveMedia,
+  onConvertAudioToText,
+  onSetAudioPolicy,
 }: BlockRowProps) {
   const { c, t, language } = useUI();
   const lastHeightRef = useRef(0);
@@ -132,7 +137,14 @@ const BlockRow = memo(function BlockRow({
         ref={node => registerRow(block.id, node)}
         onLayout={onRowLayout}
         style={{ marginVertical: 10, backgroundColor: highlighted ? c.tint : undefined, borderRadius: 12 }}>
-        <MediaBlock block={media} showStory={showStory} note={original} />
+        <MediaBlock
+          block={media}
+          showStory={showStory}
+          note={original}
+          writable={!readOnly}
+          onConvertAudioToText={!readOnly && onConvertAudioToText ? () => onConvertAudioToText(media) : undefined}
+          onSetAudioPolicy={!readOnly && onSetAudioPolicy ? policy => onSetAudioPolicy(media, policy) : undefined}
+        />
         {!readOnly && media.kind !== 'sheet' && (
           <View style={[styles.row, { justifyContent: 'flex-end', marginTop: 4 }]}>
             {media.kind === 'album' && onEditAlbum && (
@@ -802,25 +814,77 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
     closeTool();
   }, [tool, language, commitBlocks, closeTool]);
 
+  const insertMediaBlock = useCallback((media: Media, target: BlockTarget) => {
+    const currentBlocks = blocksRef.current;
+    const index = currentBlocks.findIndex(b => b.id === target.blockId);
+    const insertAt = index === -1 ? currentBlocks.length : index + 1;
+    const mediaBlock: MediaDocBlock = { id: newBlockId(), type: 'media', mediaId: media.id };
+    const nextBlocks = [...currentBlocks];
+    nextBlocks.splice(insertAt, 0, mediaBlock);
+    if (!nextBlocks[insertAt + 1] || nextBlocks[insertAt + 1].type !== 'text') {
+      nextBlocks.splice(insertAt + 1, 0, { id: newBlockId(), type: 'text', kind: 'paragraph', runs: [] });
+    }
+    commitBlocks(nextBlocks, [...latest.current.draft.media, media]);
+  }, [commitBlocks]);
+
   const addMedia = useCallback((media: Media) => {
-    if (tool?.type !== 'audio' && tool?.type !== 'album') return;
-    if (tool.type === 'album' && tool.album) {
+    if (tool?.type !== 'album') return;
+    if (tool.album) {
       patch({ media: latest.current.draft.media.map(item => item.id === media.id ? media : item) });
     } else {
-      const currentBlocks = blocksRef.current;
-      const index = currentBlocks.findIndex(b => b.id === tool.target.blockId);
-      const insertAt = index === -1 ? currentBlocks.length : index + 1;
-      const mediaBlock: MediaDocBlock = { id: newBlockId(), type: 'media', mediaId: media.id };
-      const nextBlocks = [...currentBlocks];
-      nextBlocks.splice(insertAt, 0, mediaBlock);
-      // Ensure there is a text block right below media so the user can effortlessly keep writing.
-      if (!nextBlocks[insertAt + 1] || nextBlocks[insertAt + 1].type !== 'text') {
-        nextBlocks.splice(insertAt + 1, 0, { id: newBlockId(), type: 'text', kind: 'paragraph', runs: [] });
-      }
-      commitBlocks(nextBlocks, [...latest.current.draft.media, media]);
+      insertMediaBlock(media, tool.target);
     }
     closeTool();
-  }, [tool, patch, commitBlocks, closeTool]);
+  }, [tool, patch, insertMediaBlock, closeTool]);
+
+  const handleVoiceReady = useCallback((media: Media) => {
+    insertMediaBlock(media, getActiveTarget());
+  }, [insertMediaBlock, getActiveTarget]);
+
+  const handleDictationReady = useCallback((text: string) => {
+    const target = getActiveTarget();
+    const currentBlocks = blocksRef.current;
+    const index = currentBlocks.findIndex(b => b.id === target.blockId);
+    if (index === -1) return;
+    const block = currentBlocks[index];
+    if (block.type !== 'text') return;
+    const res = insertRichTextAt(block, target.selection, text, language);
+    const nextBlocks = [...currentBlocks];
+    nextBlocks[index] = res.block;
+    commitBlocks(nextBlocks);
+    bumpSyncGen(block.id);
+    focusBlock(block.id, res.caretOffset);
+  }, [getActiveTarget, language, commitBlocks, bumpSyncGen, focusBlock]);
+
+  const handleConvertAudioToText = useCallback((media: Media) => {
+    if (!media.transcript?.trim()) return;
+    const converted: Media = {
+      id: media.id,
+      kind: 'transcript',
+      title: media.title,
+      transcript: media.transcript,
+      durationSecs: media.durationSecs,
+      recordedAt: media.recordedAt,
+      files: [],
+    };
+    patch({ media: latest.current.draft.media.map(m => m.id === media.id ? converted : m) });
+  }, [patch]);
+
+  const handleSetAudioPolicy = useCallback((media: Media, policy: AudioPolicy | null) => {
+    const updated: Media = {
+      ...media,
+      audioPolicy: policy ?? undefined,
+    };
+    patch({ media: latest.current.draft.media.map(m => m.id === media.id ? updated : m) });
+  }, [patch]);
+
+  const voiceCapture = useVoiceCapture({
+    disabled: readOnly,
+    limit: available,
+    onVoiceReady: handleVoiceReady,
+    onDictationReady: handleDictationReady,
+    onActiveChange: active => { if (active) select(); },
+  });
 
   const handleEditAlbum = useCallback((m: Media) => {
     openTool({ type: 'album', album: m, target: getActiveTarget() });
@@ -922,7 +986,11 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
     if (finishPending) { setFinishPending(false); void done(); }
   }, [finishPending, done]);
 
-  useBack(() => { if (tool) closeTool(); else void done(); });
+  useBack(() => {
+    if (voiceCapture.active) voiceCapture.cancel();
+    else if (tool) closeTool();
+    else void done();
+  });
 
   const discard = () => {
     Alert.alert(t('Odrzucić zmiany?', 'Discard changes?'), undefined, [
@@ -1056,6 +1124,8 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
                 onOpenDateReadOnly={undefined}
                 onEditAlbum={handleEditAlbum}
                 onRemoveMedia={removeMedia}
+                onConvertAudioToText={handleConvertAudioToText}
+                onSetAudioPolicy={handleSetAudioPolicy}
               />
             );
           }}
@@ -1085,116 +1155,120 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
       {!book.readOnly && (
         <View
           pointerEvents={saving ? 'none' : 'auto'}
-          style={[
-            styles.row,
-            {
-              borderTopColor: c.line,
-              borderTopWidth: StyleSheet.hairlineWidth,
-              backgroundColor: c.paper,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              gap: 4,
-            },
-          ]}>
-          <ScrollView
-            horizontal
-            keyboardShouldPersistTaps="always"
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={[styles.row, { gap: 4, paddingRight: 6 }]}>
-            {activeDateSpan?.tag && (
-              <Button
-                icon="calendar"
-                active
-                label={formatDatePill(activeDateSpan.tag, language).trim()}
-                onPress={chooseDate}
-                style={{ minHeight: 38, borderRadius: 12 }}
+          style={{
+            position: 'relative',
+            borderTopColor: c.line,
+            borderTopWidth: StyleSheet.hairlineWidth,
+            backgroundColor: c.paper,
+            overflow: 'visible',
+          }}>
+          <View
+            style={[
+              styles.row,
+              {
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                gap: 4,
+              },
+            ]}>
+            <ScrollView
+              horizontal
+              keyboardShouldPersistTaps="always"
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={[styles.row, { gap: 4, paddingRight: 6 }]}>
+              {activeDateSpan?.tag && (
+                <Button
+                  icon="calendar"
+                  active
+                  label={formatDatePill(activeDateSpan.tag, language).trim()}
+                  onPress={chooseDate}
+                  style={{ minHeight: 38, borderRadius: 12 }}
+                />
+              )}
+              <ToolbarToggle
+                active={activeBlock?.kind === 'task'}
+                icon={activeBlock?.kind === 'task' ? 'checkmark-circle' : 'checkmark-circle-outline'}
+                label={t('Zadanie', 'Task')}
+                onPress={() => applyBlockStyle('task')}
               />
-            )}
-            <ToolbarToggle
-              active={activeBlock?.kind === 'task'}
-              icon={activeBlock?.kind === 'task' ? 'checkmark-circle' : 'checkmark-circle-outline'}
-              label={t('Zadanie', 'Task')}
-              onPress={() => applyBlockStyle('task')}
-            />
-            <ToolbarToggle
-              active={activeBlock?.kind === 'bullet'}
-              icon="list"
-              label={t('Lista', 'Bullets')}
-              onPress={() => applyBlockStyle('bullet')}
-            />
-            <ToolbarTextToggle
-              active={activeBlock?.kind === 'heading'}
-              label={t('Nagłówek', 'Heading')}
-              text="Aa"
-              textStyle={{ fontSize: 16, fontWeight: '700' }}
-              onPress={() => applyBlockStyle('heading')}
-            />
-            <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line, marginHorizontal: 2 }} />
-            <ToolbarTextToggle
-              active={!!activeMarks.bold}
-              label={t('Pogrubienie', 'Bold')}
-              text="B"
-              textStyle={{ fontSize: 18, fontWeight: '700' }}
-              onPress={() => applyInlineMark('bold')}
-            />
-            <ToolbarTextToggle
-              active={!!activeMarks.italic}
-              label={t('Kursywa', 'Italic')}
-              text="I"
-              textStyle={{ fontSize: 18, fontStyle: 'italic', fontWeight: '500' }}
-              onPress={() => applyInlineMark('italic')}
-            />
-            <ToolbarTextToggle
-              active={!!activeMarks.strike}
-              label={t('Przekreślenie', 'Strike')}
-              text="S"
-              textStyle={{ fontSize: 18, textDecorationLine: 'line-through' }}
-              onPress={() => applyInlineMark('strike')}
-            />
-            <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line, marginHorizontal: 2 }} />
-            <ToolbarToggle
-              active={!!activeDateSpan}
-              icon="calendar-outline"
-              label={t('Data', 'Date')}
-              onPress={chooseDate}
-            />
-            <ToolbarToggle
-              active={false}
-              icon="images-outline"
-              label={t('Album', 'Album')}
-              onPress={() => openTool({ type: 'album', target: getActiveTarget() })}
-            />
-            <ToolbarToggle
-              active={false}
-              icon="mic-outline"
-              label={t('Nagraj', 'Record')}
-              onPress={() => openTool({ type: 'audio', target: getActiveTarget() })}
-            />
+              <ToolbarToggle
+                active={activeBlock?.kind === 'bullet'}
+                icon="list"
+                label={t('Lista', 'Bullets')}
+                onPress={() => applyBlockStyle('bullet')}
+              />
+              <ToolbarTextToggle
+                active={activeBlock?.kind === 'heading'}
+                label={t('Nagłówek', 'Heading')}
+                text="Aa"
+                textStyle={{ fontSize: 16, fontWeight: '700' }}
+                onPress={() => applyBlockStyle('heading')}
+              />
+              <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line, marginHorizontal: 2 }} />
+              <ToolbarTextToggle
+                active={!!activeMarks.bold}
+                label={t('Pogrubienie', 'Bold')}
+                text="B"
+                textStyle={{ fontSize: 18, fontWeight: '700' }}
+                onPress={() => applyInlineMark('bold')}
+              />
+              <ToolbarTextToggle
+                active={!!activeMarks.italic}
+                label={t('Kursywa', 'Italic')}
+                text="I"
+                textStyle={{ fontSize: 18, fontStyle: 'italic', fontWeight: '500' }}
+                onPress={() => applyInlineMark('italic')}
+              />
+              <ToolbarTextToggle
+                active={!!activeMarks.strike}
+                label={t('Przekreślenie', 'Strike')}
+                text="S"
+                textStyle={{ fontSize: 18, textDecorationLine: 'line-through' }}
+                onPress={() => applyInlineMark('strike')}
+              />
+              <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line, marginHorizontal: 2 }} />
+              <ToolbarToggle
+                active={!!activeDateSpan}
+                icon="calendar-outline"
+                label={t('Data', 'Date')}
+                onPress={chooseDate}
+              />
+              <ToolbarToggle
+                active={false}
+                icon="images-outline"
+                label={t('Album', 'Album')}
+                onPress={() => openTool({ type: 'album', target: getActiveTarget() })}
+              />
+            </ScrollView>
+            {/* Pinned right action area: Mic is outside ScrollView so left/right/up gestures never conflict! */}
+            <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line }} />
+            {voiceCapture.trigger}
             <ToolbarToggle
               active={false}
               icon="document-text-outline"
               label="PDF"
               onPress={() => void attachPdf()}
             />
-          </ScrollView>
-          {keyboardVisible && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t('Ukryj klawiaturę', 'Dismiss keyboard')}
-              onPress={endEdit}
-              style={({ pressed }) => [
-                styles.center,
-                {
-                  width: 38,
-                  height: 38,
-                  borderRadius: 12,
-                  backgroundColor: c.wash,
-                  opacity: pressed ? 0.6 : 1,
-                },
-              ]}>
-              <Icon name="chevron-down" size={20} color={c.ink} />
-            </Pressable>
-          )}
+            {keyboardVisible && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t('Ukryj klawiaturę', 'Dismiss keyboard')}
+                onPress={endEdit}
+                style={({ pressed }) => [
+                  styles.center,
+                  {
+                    width: 38,
+                    height: 38,
+                    borderRadius: 12,
+                    backgroundColor: c.wash,
+                    opacity: pressed ? 0.6 : 1,
+                  },
+                ]}>
+                <Icon name="chevron-down" size={20} color={c.ink} />
+              </Pressable>
+            )}
+          </View>
+          {voiceCapture.overlay}
         </View>
       )}
 
@@ -1208,7 +1282,6 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
           limit={available + (tool.album ? mediaBytes([tool.album]) : 0)}
         />
       )}
-      {tool?.type === 'audio' && <Recorder close={closeTool} limit={available} add={addMedia} />}
       {tool?.type === 'emoji' && (
         <Sheet title={t('Symbol notatki', 'Note symbol')} close={closeTool}>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>

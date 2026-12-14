@@ -121,12 +121,20 @@ export function NoteMenu({ original, book, note, mutate, close, navigate, open, 
 }
 
 export function SettingsSheet({ mutate, close }: { mutate: Mutate; close: () => void }) {
-  const { language, theme, sleepDays, t } = useUI();
+  const { language, theme, sleepDays, audioCleanupDays = 0, audioCleanupMinMb = 5, t } = useUI();
   const [busy, setBusy] = useState(false);
   async function update(changes: Partial<Settings>) {
     if (busy) return;
     setBusy(true);
-    await mutate({ op: 'settings', language, theme, sleepDays, ...changes });
+    await mutate({
+      op: 'settings',
+      language,
+      theme,
+      sleepDays,
+      audioCleanupDays,
+      audioCleanupMinMb,
+      ...changes,
+    });
     setBusy(false);
   }
   async function backup(importing: boolean) {
@@ -161,6 +169,31 @@ export function SettingsSheet({ mutate, close }: { mutate: Mutate; close: () => 
       <Segments<Settings['sleepDays']> items={[[0, t('Nie', 'Off')], [7, '7'], [14, '14'], [30, '30'], [90, '90']]}
         value={sleepDays} onChange={sleepDays => update({ sleepDays })} />
       <Txt muted style={styles.small}>{t('Nieaktywne notatki z mediami są kompresowane lokalnie bez utraty jakości. Dotknięcie przywraca podgląd.', 'Inactive notes containing media are compressed locally without losing quality. Tap to restore the preview.')}</Txt>
+    </Group>
+    <Group title={t('Zamieniaj duże głosówki na tekst po (dni)', 'Convert large voice notes to text after (days)')}>
+      <Segments<NonNullable<Settings['audioCleanupDays']>>
+        items={[[0, t('Nie', 'Off')], [7, '7'], [14, '14'], [30, '30'], [90, '90']]}
+        value={audioCleanupDays}
+        onChange={next => update({ audioCleanupDays: next })}
+      />
+      {audioCleanupDays > 0 && (
+        <View style={{ marginTop: 6, gap: 4 }}>
+          <Txt muted style={{ fontSize: 12, fontWeight: '600' }}>
+            {t('Minimalny rozmiar nagrania', 'Minimum audio size')}
+          </Txt>
+          <Segments<NonNullable<Settings['audioCleanupMinMb']>>
+            items={[[0, t('Wszystkie', 'All')], [1, '1 MB'], [2, '2 MB'], [5, '5 MB'], [10, '10 MB']]}
+            value={audioCleanupMinMb}
+            onChange={next => update({ audioCleanupMinMb: next })}
+          />
+        </View>
+      )}
+      <Txt muted style={styles.small}>
+        {t(
+          'Automatycznie zamienia stare głosówki z gotową transkrypcją na zwijany blok tekstu, zwalniając miejsce. Nagrania bez transkrypcji lub oznaczone „Zachowaj” nigdy nie są usuwane.',
+          'Automatically converts older transcribed voice notes into collapsible text blocks to free space. Recordings without a transcript or marked “Keep” are never removed.',
+        )}
+      </Txt>
     </Group>
     <Group title={t('Kopia zapasowa', 'Backup')}>
       <Row icon="share-outline" label={t('Eksportuj JSON', 'Export JSON')} disabled={busy} onPress={() => backup(false)} />

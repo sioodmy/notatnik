@@ -38,12 +38,20 @@ pub struct Book {
     pub read_only: bool,
 }
 
+fn default_audio_cleanup_min_mb() -> i64 {
+    5
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub language: String,
     pub theme: String,
     pub sleep_days: i64,
+    #[serde(default)]
+    pub audio_cleanup_days: i64,
+    #[serde(default = "default_audio_cleanup_min_mb")]
+    pub audio_cleanup_min_mb: i64,
 }
 
 impl Default for Settings {
@@ -52,6 +60,8 @@ impl Default for Settings {
             language: "pl".into(),
             theme: "light".into(),
             sleep_days: 30,
+            audio_cleanup_days: 0,
+            audio_cleanup_min_mb: default_audio_cleanup_min_mb(),
         }
     }
 }
@@ -98,6 +108,24 @@ pub struct Media {
     pub text: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<Arc<str>>,
+    #[serde(
+        rename = "durationSecs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub duration_secs: Option<u32>,
+    #[serde(
+        rename = "recordedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recorded_at: Option<u64>,
+    #[serde(
+        rename = "audioPolicy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub audio_policy: Option<String>,
     pub files: Vec<Attachment>,
 }
 
@@ -195,6 +223,12 @@ pub struct Hit {
     pub length: Option<usize>,
     #[serde(default)]
     pub date: String,
+    #[serde(default, rename = "mediaId")]
+    pub media_id: Option<String>,
+    #[serde(default, rename = "markerId")]
+    pub marker_id: Option<String>,
+    #[serde(default, rename = "markerY")]
+    pub marker_y: Option<f64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -203,6 +237,7 @@ pub enum Effect {
     Poll,
     TouchMedia,
     SetTranscript,
+    AudioAction,
     BackgroundSync,
     LiveSave,
     Addresses,
@@ -230,6 +265,7 @@ impl Effect {
                 | Self::Poll
                 | Self::TouchMedia
                 | Self::SetTranscript
+                | Self::AudioAction
                 | Self::LiveSave
                 | Self::BackgroundSync
         )
@@ -247,21 +283,10 @@ pub enum Job {
     Command(Value),
     Save(Note),
     SaveDraft(Note, Box<Note>),
-    Lock {
-        draft: Option<Note>,
-        saving: bool,
-    },
+    Lock { draft: Option<Note>, saving: bool },
     Import(PathBuf),
     Export(PathBuf),
     Attach(Vec<PathBuf>, AttachKind),
-    AgentTool {
-        name: String,
-        args: Value,
-        today: String,
-        book_id: Option<String>,
-        language: String,
-        reply: mpsc::SyncSender<Result<Value>>,
-    },
 }
 
 pub enum Reply {
@@ -270,6 +295,12 @@ pub enum Reply {
     Hits(Vec<Hit>),
     Invite(String),
     Files(Vec<Attachment>),
+    AudioClip {
+        file: Attachment,
+        peaks: Vec<u8>,
+        duration_secs: Option<u32>,
+        title: String,
+    },
     Pdf(Media),
     Exported,
     Touched,
@@ -380,8 +411,56 @@ fn prepare_pdf(path: PathBuf) -> Result<Media> {
         pages,
         text,
         transcript: None,
+        duration_secs: None,
+        recorded_at: None,
+        audio_policy: None,
         files: vec![file],
     })
+}
+
+fn prepare_audio_file(path: PathBuf) -> Result<(Attachment, Vec<u8>, Option<u32>, String)> {
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mime = match extension.as_str() {
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" | "mp4" => "audio/mp4",
+        "aac" => "audio/aac",
+        "webm" => "audio/webm",
+        _ => bail!("Nieobsługiwany format audio. Wybierz MP3, WAV, M4A, AAC, Ogg lub WebM."),
+    };
+    let meta = path.metadata()?;
+    // Allow importing up to 160 MiB raw WAV/MP3 lecture files because we crush them to speech MP3.
+    ensure!(
+        meta.is_file() && meta.len() <= 160 * 1024 * 1024,
+        "Plik audio jest za duży."
+    );
+    let data = std::fs::read(&path)?;
+    let (final_mime, final_bytes, peaks, duration_secs) =
+        crate::audio::compress_imported_audio(mime, data)?;
+    ensure!(
+        final_bytes.len() <= 24 * 1024 * 1024,
+        "Limit plików: 24 MiB na notatnik."
+    );
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Głosówka")
+        .chars()
+        .take(120)
+        .collect();
+    Ok((
+        Attachment::from_bytes(&final_mime, final_bytes),
+        peaks,
+        duration_secs,
+        title,
+    ))
 }
 
 fn attachments(paths: Vec<PathBuf>, album: bool) -> Result<Vec<Attachment>> {
@@ -494,30 +573,21 @@ impl Store {
                 let path = paths.into_iter().next().context("Nie wybrano pliku PDF.")?;
                 return Ok(Reply::Pdf(prepare_pdf(path)?));
             }
-            Job::Attach(paths, kind) => {
-                return Ok(Reply::Files(attachments(paths, kind == AttachKind::Album)?));
-            }
-            Job::AgentTool {
-                name,
-                args,
-                today,
-                book_id,
-                language,
-                reply,
-            } => {
-                let mut cmd = json!({
-                    "op": "agentTool",
-                    "name": name,
-                    "args": args,
-                    "today": today,
-                    "language": language,
+            Job::Attach(paths, AttachKind::Audio) => {
+                let path = paths
+                    .into_iter()
+                    .next()
+                    .context("Nie wybrano pliku audio.")?;
+                let (file, peaks, duration_secs, title) = prepare_audio_file(path)?;
+                return Ok(Reply::AudioClip {
+                    file,
+                    peaks,
+                    duration_secs,
+                    title,
                 });
-                if let Some(bid) = book_id {
-                    cmd["bookId"] = json!(bid);
-                }
-                let res = self.engine.execute(cmd);
-                let _ = reply.send(res);
-                return Ok(Reply::Touched);
+            }
+            Job::Attach(paths, AttachKind::Album) => {
+                return Ok(Reply::Files(attachments(paths, true)?));
             }
         };
         let result = self.engine.execute(command)?;
@@ -648,6 +718,9 @@ mod tests {
                 pages: None,
                 text: None,
                 transcript: None,
+                duration_secs: None,
+                recorded_at: None,
+                audio_policy: None,
                 title: "Memo".into(),
                 files: vec![Attachment::from_bytes("audio/wav", vec![1, 2, 3])],
             }],

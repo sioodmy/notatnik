@@ -2,7 +2,11 @@ export type Settings = {
   language: 'pl' | 'en';
   theme: 'light' | 'dark' | 'rose';
   sleepDays: 0 | 7 | 14 | 30 | 90;
+  audioCleanupDays?: 0 | 7 | 14 | 30 | 90;
+  audioCleanupMinMb?: 0 | 1 | 2 | 5 | 10;
 };
+
+export type AudioPolicy = 'keep' | 'auto7' | 'auto14' | 'auto30' | 'auto90';
 
 export type Book = {
   id: string;
@@ -19,13 +23,16 @@ export type Book = {
 export type Attachment = { mime: string; data: string; preview?: string; page?: number };
 export type Media = {
   id: string;
-  kind: 'album' | 'audio' | 'sheet' | 'pdf';
+  kind: 'album' | 'audio' | 'sheet' | 'pdf' | 'transcript';
   title: string;
   files: Attachment[];
   peaks?: number[];
   pages?: number;
   text?: string;
   transcript?: string;
+  durationSecs?: number;
+  recordedAt?: number;
+  audioPolicy?: AudioPolicy;
 };
 export type Draft = {
   bookId: string;
@@ -70,7 +77,10 @@ export type Command =
   | ({ op: 'settings' } & Settings)
   | { op: 'connect'; bookId: string; address: string }
   | { op: 'sync' | 'disconnect'; bookId: string; changesOnly?: boolean }
-  | { op: 'join'; invite: string };
+  | { op: 'join'; invite: string }
+  | { op: 'convertAudioToText'; noteId: string; mediaId: string }
+  | { op: 'setAudioPolicy'; noteId: string; mediaId: string; policy: AudioPolicy | null }
+  | { op: 'sweepAudioCleanup'; nowMs?: number };
 export type Mutate = (command: Command) => Promise<Snapshot | undefined>;
 
 // Input feedback only: the native engine validates the socket and binds it.

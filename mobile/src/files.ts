@@ -2,6 +2,7 @@ import { randomUUID } from 'expo-crypto';
 import * as DocumentPicker from 'expo-document-picker';
 import { Directory, File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
+import { compressAudioForSpeech } from './native';
 import type { Attachment } from './model';
 
 // The native audio player and share sheet need local files. Only stage a copy
@@ -65,15 +66,39 @@ export async function pickBackup() {
   }
 }
 
-export async function readAudio(uri: string, limit: number, mime = 'audio/mp4'): Promise<Attachment> {
-  const file = new File(uri);
+export async function readAudio(
+  uri: string,
+  limit: number,
+  mime = 'audio/mp4',
+  durationSecs?: number,
+): Promise<Attachment> {
+  const original = new File(uri);
+  let compressedUri: string | null = null;
   try {
-    if (!file.size || file.size > limit || !audioExt[mime]) throw new Error('audio');
-    const data = await file.base64();
-    const canonical = mime === 'audio/x-wav' ? 'audio/wav' : mime === 'audio/x-m4a' ? 'audio/mp4' : mime;
+    let activeFile = original;
+    let activeMime = mime;
+    const isLong = (durationSecs ?? 0) >= 300;
+    const isHeavy = (original.size ?? 0) > 2_500_000 || mime.includes('wav');
+    if (isLong || isHeavy) {
+      // Crush long lectures / heavy imports down to compact 16 kHz mono AAC (12-16 kbps).
+      const targetBitrate = (durationSecs ?? 0) >= 5400 ? 12000 : 16000;
+      const outPath = await compressAudioForSpeech(uri, targetBitrate, 16000);
+      if (outPath) {
+        compressedUri = outPath.startsWith('file://') ? outPath : `file://${outPath}`;
+        const candidate = new File(compressedUri);
+        if (candidate.exists && candidate.size > 0 && (!original.size || candidate.size < original.size)) {
+          activeFile = candidate;
+          activeMime = 'audio/mp4';
+        }
+      }
+    }
+    if (!activeFile.size || activeFile.size > limit || !audioExt[activeMime]) throw new Error('audio');
+    const data = await activeFile.base64();
+    const canonical = activeMime === 'audio/x-wav' ? 'audio/wav' : activeMime === 'audio/x-m4a' ? 'audio/mp4' : activeMime;
     return { data, mime: canonical };
   } finally {
     removeCached(uri);
+    if (compressedUri) removeCached(compressedUri);
   }
 }
 

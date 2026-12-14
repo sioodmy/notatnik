@@ -236,7 +236,6 @@ impl Notebook {
                             } else {
                                 s.date = day;
                                 s.agenda = true;
-                                s.assistant = false;
                             }
                         },
                     )

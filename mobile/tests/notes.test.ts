@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { expandSnapshot, isLocalAddress, mediaBytes, notesIn, redact, saveCommand, type Note, type Snapshot } from '../src/model';
-import { caret, continueList, format, insert, insertBlock, mediaPattern, snippet, spans, toggleTask } from '../src/text';
+import { caret, cleanWhisperTranscript, continueList, format, insert, insertBlock, mediaPattern, snippet, spans, toggleTask } from '../src/text';
 import {
   applyDateToBlock,
   applyMultilineChange,
   applyVisibleEdit,
   formatDatePill,
+  insertRichTextAt,
   marksAtSelection,
   parseBlockLine,
   parseDocument,
@@ -19,6 +20,15 @@ import {
   toggleInlineMark,
   type TextBlock,
 } from '../src/richText';
+import {
+  daysUntilCleanup,
+  effectiveCleanupDays,
+  findTextMatches,
+  formatDuration,
+  parseTranscriptSegments,
+  previewExcerpt,
+  wordCount,
+} from '../src/transcript';
 
 const note: Note = {
   id: 'original', bookId: 'travel', revision: 'pinned', modified: 2, hidden: true, title: 'Kioto',
@@ -268,4 +278,70 @@ test('richText Enter splitting and multiline paste never expose raw markdown', (
   assert.equal(projectBlock((pasted.blocks[0] as TextBlock).runs, 'pl').text, 'Tytuł');
   assert.equal((pasted.blocks[1] as TextBlock).kind, 'bullet');
   assert.equal(projectBlock((pasted.blocks[1] as TextBlock).runs, 'pl').text, 'Punkt');
+});
+
+test('Whisper transcript cleaner removes timestamps and blank audio markers', () => {
+  const raw = '[00:00:00.000 --> 00:00:02.000]  Pamiętaj o spotkaniu.\n[BLANK_AUDIO]\n[00:00:02.000 --> 00:00:04.000] O 15 w czwartek.';
+  assert.equal(cleanWhisperTranscript(raw), 'Pamiętaj o spotkaniu. O 15 w czwartek.');
+});
+
+test('transcript parser, Polish/regex grep, preview excerpt and retention helpers work on long lectures', () => {
+  const lecture = [
+    '[00:00] Dzisiaj omawiamy drzewa czerwono-czarne i żółte liście.',
+    '[04:15] Egzamin odbędzie się @{2027-06-18} w auli B.',
+    '[1:05:30] Podsumowanie algorytmu Dijkstry w Łodzi.',
+  ].join('\n');
+
+  const segs = parseTranscriptSegments(lecture);
+  assert.equal(segs.length, 3);
+  assert.equal(segs[0].timeSecs, 0);
+  assert.equal(segs[1].timeSecs, 255);
+  assert.equal(segs[1].timeLabel, '4:15');
+  assert.equal(segs[2].timeSecs, 3930);
+  assert.equal(segs[2].timeLabel, '1:05:30');
+  assert.equal(formatDuration(3930), '1:05:30');
+
+  // Polish diacritic folding matches 'zolte' -> 'żółte' and 'lodzi' -> 'Łodzi'
+  const hit1 = findTextMatches(segs[0].text, 'zolte');
+  assert.equal(hit1.length, 1);
+  assert.equal(segs[0].text.slice(hit1[0].start, hit1[0].end), 'żółte');
+
+  const hit2 = findTextMatches(segs[2].text, 'lodzi');
+  assert.equal(hit2.length, 1);
+  assert.equal(segs[2].text.slice(hit2[0].start, hit2[0].end), 'Łodzi');
+
+  // Regex grep mode
+  const reHits = findTextMatches(segs[0].text, 're:czerwono-[a-z]+');
+  assert.equal(reHits.length, 1);
+  assert.equal(segs[0].text.slice(reHits[0].start, reHits[0].end), 'czerwono-czarne');
+  assert.deepEqual(findTextMatches(segs[0].text, 're:[invalid'), []);
+
+  // Preview strips raw @[...] and [MM:SS]
+  const excerpt = previewExcerpt(lecture, 'pl', 180);
+  assert.ok(!excerpt.includes('[00:00]'));
+  assert.ok(!excerpt.includes('@{'));
+  assert.ok(wordCount(lecture) >= 15);
+
+  // Retention rules
+  const mb = 1024 * 1024;
+  assert.equal(effectiveCleanupDays('keep', 30, 5, 10 * mb), null);
+  assert.equal(effectiveCleanupDays('auto7', 0, 5, 100), 7);
+  assert.equal(effectiveCleanupDays(undefined, 30, 5, 2 * mb), null);
+  assert.equal(effectiveCleanupDays(undefined, 30, 5, 6 * mb), 30);
+  assert.equal(daysUntilCleanup(0, 0, 30, 12 * 86_400_000), 18);
+});
+
+test('insertRichTextAt turns dictated spoken date tags into live Date Pills with smart spacing', () => {
+  const base = parseBlockLine('Lista:') as TextBlock;
+  const { block, caretOffset } = insertRichTextAt(
+    base,
+    caret(6),
+    '@{2026-12-15} trzeba kupić masło',
+    'pl',
+  );
+  const projected = projectBlock(block.runs, 'pl');
+  assert.ok(!projected.text.includes('@{'));
+  assert.equal(block.runs.some(r => r.type === 'date' && r.tag.date === '2026-12-15'), true);
+  assert.equal(serializeInlineRuns(block.runs), 'Lista: @{2026-12-15} trzeba kupić masło');
+  assert.equal(caretOffset, projected.text.length);
 });

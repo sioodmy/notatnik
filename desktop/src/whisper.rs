@@ -1,4 +1,4 @@
-//! Built-in lazy Whisper-Small transcription worker for voice notes and local AI chat dictation.
+//! Built-in lazy Whisper-Small transcription worker for voice notes.
 //! Prefers `mlx-omarchy` (Apple Silicon GPU via MLX, `mlx-community/whisper-small-mlx-8bit`, ~282 MB)
 //! when installed on the host, with automatic fallback to `whisper-cli` (`ggml-small-q5_1.bin`, ~181 MB).
 
@@ -35,24 +35,38 @@ const MLX_WHISPER_SCRIPT: &str = include_str!("whisper_mlx.py");
 pub enum WhisperState {
     Idle,
     Downloading { progress: u8, detail: String },
-    Transcribing { label: String },
+    Transcribing { label: String, progress: Option<u8> },
     Error(String),
 }
 
 #[derive(Clone, Debug)]
 pub enum WhisperEvent {
     State(WhisperState),
+    NoteProgress {
+        note_id: String,
+        media_id: String,
+        progress: u8,
+        partial_transcript: String,
+    },
     NoteTranscript {
         note_id: String,
         media_id: String,
         transcript: String,
+        duration_secs: u32,
     },
     NoteError {
         note_id: String,
         media_id: String,
         error: String,
     },
-    Dictation(Result<String, String>),
+    DictationResult {
+        id: u64,
+        text: String,
+    },
+    DictationError {
+        id: u64,
+        error: String,
+    },
 }
 
 pub enum WhisperRequest {
@@ -63,8 +77,9 @@ pub enum WhisperRequest {
         language: String,
         urgent: bool,
     },
-    Dictation {
-        pcm_16k_mono: Vec<i16>,
+    Dictate {
+        id: u64,
+        pcm: Vec<i16>,
         language: String,
     },
 }
@@ -145,6 +160,23 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         if is_executable(&candidate) {
             return Some(candidate);
         }
+    }
+    None
+}
+
+fn find_mlx_omarchy() -> Option<PathBuf> {
+    if let Ok(env) = std::env::var("NOTATNIK_MLX_BIN") {
+        let p = PathBuf::from(env.trim());
+        if is_executable(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(found) = find_in_path("mlx-omarchy") {
+        return Some(found);
+    }
+    let nix_sys = PathBuf::from("/run/current-system/sw/bin/mlx-omarchy");
+    if is_executable(&nix_sys) {
+        return Some(nix_sys);
     }
     None
 }
@@ -250,6 +282,17 @@ fn find_binary_recursive(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn http_agent() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .build()
+        .new_agent()
+}
+
 fn download_resumable(
     url: &str,
     dest: &Path,
@@ -263,7 +306,7 @@ fn download_resumable(
         dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")
     ));
     let existing = fs::metadata(&part).map_or(0, |m| m.len());
-    let agent = crate::ai_runtime::http_agent();
+    let agent = http_agent();
     let mut req = agent.get(url).header("User-Agent", "Notatnik-Whisper/1.0");
     if existing > 0 {
         req = req.header("Range", &format!("bytes={existing}-"));
@@ -436,33 +479,75 @@ fn ensure_whisper_model(emit: &impl Fn(WhisperState)) -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// Convert any rodio-supported audio container (MP3, WAV, M4A, AAC, Ogg, WebM) to 16 kHz mono PCM16.
+/// Convert any rodio-supported audio container (MP3, WAV, M4A, AAC, Ogg, WebM) to 16 kHz mono PCM16
+/// using streaming online resampling (avoids allocating a giant intermediate f32 buffer on long lectures).
 pub fn decode_audio_to_16k_mono(bytes: Vec<u8>) -> Result<Vec<i16>> {
     let decoder = Decoder::try_from(Cursor::new(bytes))
         .map_err(|e| anyhow!("Nie udało się zdekodować dźwięku: {e}"))?;
     let channels = decoder.channels().max(1) as usize;
     let src_rate = decoder.sample_rate().max(8000);
-    let mut mono = Vec::new();
+    let dst_rate = 16_000u32;
+
+    let mut out = Vec::new();
     let mut acc = 0.0f32;
     let mut ch = 0usize;
+
+    if src_rate == dst_rate {
+        for sample in decoder {
+            acc += sample;
+            ch += 1;
+            if ch == channels {
+                let v = (acc / channels as f32).clamp(-1.0, 1.0);
+                out.push((v * 32767.0) as i16);
+                acc = 0.0;
+                ch = 0;
+            }
+        }
+        ensure!(!out.is_empty(), "Nagranie nie zawiera dźwięku.");
+        return Ok(out);
+    }
+
+    let step = src_rate as f64 / dst_rate as f64;
+    let mut next_pos = 0.0f64;
+    let mut frame_idx = 0u64;
+    let mut prev = 0.0f32;
+    let mut has_prev = false;
+
     for sample in decoder {
         acc += sample;
         ch += 1;
-        if ch == channels {
-            mono.push(acc / channels as f32);
-            acc = 0.0;
-            ch = 0;
+        if ch < channels {
+            continue;
         }
+        let cur = acc / channels as f32;
+        acc = 0.0;
+        ch = 0;
+
+        if !has_prev {
+            prev = cur;
+            has_prev = true;
+            if next_pos == 0.0 {
+                out.push((cur.clamp(-1.0, 1.0) * 32767.0) as i16);
+                next_pos += step;
+            }
+            frame_idx = 1;
+            continue;
+        }
+        let cur_pos = frame_idx as f64;
+        while next_pos <= cur_pos {
+            let frac = (next_pos - (cur_pos - 1.0)) as f32;
+            let v = (prev + (cur - prev) * frac).clamp(-1.0, 1.0);
+            out.push((v * 32767.0) as i16);
+            next_pos += step;
+        }
+        prev = cur;
+        frame_idx += 1;
     }
-    ensure!(!mono.is_empty(), "Nagranie nie zawiera dźwięku.");
-    Ok(resample_to_16k_i16(&mono, src_rate))
+    ensure!(!out.is_empty(), "Nagranie nie zawiera dźwięku.");
+    Ok(out)
 }
 
-pub fn resample_i16_to_16k(samples: &[i16], src_rate: u32) -> Vec<i16> {
-    let floats: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
-    resample_to_16k_i16(&floats, src_rate)
-}
-
+#[cfg_attr(not(test), allow(dead_code))]
 fn resample_to_16k_i16(mono: &[f32], src_rate: u32) -> Vec<i16> {
     if mono.is_empty() {
         return Vec::new();
@@ -486,6 +571,56 @@ fn resample_to_16k_i16(mono: &[f32], src_rate: u32) -> Vec<i16> {
         out.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
     }
     out
+}
+
+/// Split long 16 kHz PCM into ~60-second chunks, cutting at the quietest 250ms RMS valley
+/// within ±6 seconds of each boundary so words are never sliced in half.
+pub fn split_speech_chunks(pcm: &[i16]) -> Vec<(usize, usize)> {
+    const RATE: usize = 16_000;
+    const SHORT_LIMIT: usize = 45 * RATE;
+    const TARGET_CHUNK: usize = 60 * RATE;
+    const SEARCH_RADIUS: usize = 6 * RATE;
+    const WIN: usize = RATE / 4; // 250ms RMS window
+
+    if pcm.is_empty() {
+        return Vec::new();
+    }
+    if pcm.len() <= SHORT_LIMIT {
+        return vec![(0, pcm.len())];
+    }
+
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < pcm.len() {
+        let remaining = pcm.len() - start;
+        if remaining <= TARGET_CHUNK + SEARCH_RADIUS {
+            chunks.push((start, pcm.len()));
+            break;
+        }
+        let target = start + TARGET_CHUNK;
+        let lo = target.saturating_sub(SEARCH_RADIUS).max(start + 15 * RATE);
+        let hi = (target + SEARCH_RADIUS).min(pcm.len().saturating_sub(WIN));
+        let mut best_pos = target;
+        let mut best_energy = f64::INFINITY;
+        let mut probe = lo;
+        while probe + WIN <= hi {
+            let energy: f64 = pcm[probe..probe + WIN]
+                .iter()
+                .map(|&s| {
+                    let v = f64::from(s);
+                    v * v
+                })
+                .sum();
+            if energy < best_energy {
+                best_energy = energy;
+                best_pos = probe + WIN / 2;
+            }
+            probe += WIN / 2;
+        }
+        chunks.push((start, best_pos));
+        start = best_pos;
+    }
+    chunks
 }
 
 fn write_wav_16k_mono(path: &Path, samples: &[i16]) -> Result<()> {
@@ -752,6 +887,7 @@ fn transcribe_pcm16_mlx(
         let model_dir = ensure_mlx_whisper_model(emit)?;
         emit(WhisperState::Transcribing {
             label: "Uruchamianie Whisper MLX GPU…".into(),
+            progress: None,
         });
         *worker = Some(MlxWhisperWorker::spawn(mlx_bin, &model_dir)?);
     }
@@ -829,7 +965,7 @@ fn transcribe_pcm16(
     ensure!(!samples.is_empty(), "Puste nagranie.");
     let lang = if language == "en" { "en" } else { "pl" };
 
-    if !*mlx_disabled && let Some(mlx_bin) = crate::ai_runtime::find_mlx_omarchy() {
+    if !*mlx_disabled && let Some(mlx_bin) = find_mlx_omarchy() {
         match transcribe_pcm16_mlx(samples, lang, &mlx_bin, mlx_worker, emit) {
             Ok(text) => return Ok(text),
             Err(err) if force_mlx => return Err(err),
@@ -845,7 +981,7 @@ fn transcribe_pcm16(
 }
 
 struct QueueState {
-    dictation: VecDeque<(Vec<i16>, String)>,
+    dictate: VecDeque<(u64, Vec<i16>, String)>,
     urgent: VecDeque<(String, String, Vec<u8>, String)>,
     lazy: VecDeque<(String, String, Vec<u8>, String)>,
     queued_notes: HashSet<(String, String)>,
@@ -861,11 +997,8 @@ impl WhisperHandle {
         let (lock, cv) = &*self.state;
         let mut q = lock.lock().unwrap();
         match req {
-            WhisperRequest::Dictation {
-                pcm_16k_mono,
-                language,
-            } => {
-                q.dictation.push_back((pcm_16k_mono, language));
+            WhisperRequest::Dictate { id, pcm, language } => {
+                q.dictate.push_back((id, pcm, language));
             }
             WhisperRequest::Note {
                 note_id,
@@ -897,10 +1030,68 @@ impl WhisperHandle {
     }
 }
 
+enum WorkerJob {
+    Dictate {
+        id: u64,
+        pcm: Vec<i16>,
+        language: String,
+    },
+    Note {
+        note_id: String,
+        media_id: String,
+        audio_bytes: Vec<u8>,
+        language: String,
+        urgent: bool,
+    },
+}
+
+fn transcribe_long_pcm16(
+    pcm: &[i16],
+    lang: &str,
+    mlx_worker: &mut Option<MlxWhisperWorker>,
+    mlx_disabled: &mut bool,
+    force_mlx: bool,
+    emit: &impl Fn(WhisperState),
+    mut on_chunk_progress: impl FnMut(u8, &str),
+) -> Result<String> {
+    let chunks = split_speech_chunks(pcm);
+    if chunks.len() <= 1 {
+        return transcribe_pcm16(pcm, lang, mlx_worker, mlx_disabled, force_mlx, emit);
+    }
+    let total_secs = pcm.len() / 16_000;
+    let use_hours = total_secs >= 3600;
+    let total = chunks.len();
+    let mut lines: Vec<String> = Vec::with_capacity(total);
+    for (idx, &(start, end)) in chunks.iter().enumerate() {
+        let pct = ((idx * 100) / total).min(99) as u8;
+        emit(WhisperState::Transcribing {
+            label: format!("Transkrypcja {}% ({}/{})…", pct, idx + 1, total),
+            progress: Some(pct),
+        });
+        let text = transcribe_pcm16(
+            &pcm[start..end],
+            lang,
+            mlx_worker,
+            mlx_disabled,
+            force_mlx,
+            emit,
+        )?;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let secs = (start / 16_000) as u32;
+            let tag = crate::transcript::format_timestamp_tag(secs, use_hours);
+            lines.push(format!("{tag} {trimmed}"));
+        }
+        let done_pct = (((idx + 1) * 100) / total).min(99) as u8;
+        on_chunk_progress(done_pct, &lines.join("\n"));
+    }
+    Ok(lines.join("\n"))
+}
+
 pub fn start() -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
     let state = Arc::new((
         Mutex::new(QueueState {
-            dictation: VecDeque::new(),
+            dictate: VecDeque::new(),
             urgent: VecDeque::new(),
             lazy: VecDeque::new(),
             queued_notes: HashSet::new(),
@@ -924,27 +1115,38 @@ pub fn start() -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
             let mut mlx_worker: Option<MlxWhisperWorker> = None;
 
             loop {
-                enum Job {
-                    Dictation(Vec<i16>, String),
-                    Note(String, String, Vec<u8>, String, bool),
-                }
                 let job = {
                     let (lock, cv) = &*worker_state;
                     let mut q = lock.lock().unwrap();
                     loop {
-                        if let Some((pcm, lang)) = q.dictation.pop_front() {
-                            break Job::Dictation(pcm, lang);
+                        if let Some((id, pcm, language)) = q.dictate.pop_front() {
+                            break WorkerJob::Dictate { id, pcm, language };
                         }
-                        if let Some((nid, mid, bytes, lang)) = q.urgent.pop_front() {
-                            break Job::Note(nid, mid, bytes, lang, true);
+                        if let Some((note_id, media_id, audio_bytes, language)) =
+                            q.urgent.pop_front()
+                        {
+                            break WorkerJob::Note {
+                                note_id,
+                                media_id,
+                                audio_bytes,
+                                language,
+                                urgent: true,
+                            };
                         }
-                        if let Some((nid, mid, bytes, lang)) = q.lazy.pop_front() {
-                            break Job::Note(nid, mid, bytes, lang, false);
+                        if let Some((note_id, media_id, audio_bytes, language)) = q.lazy.pop_front()
+                        {
+                            break WorkerJob::Note {
+                                note_id,
+                                media_id,
+                                audio_bytes,
+                                language,
+                                urgent: false,
+                            };
                         }
                         if mlx_worker.is_some() {
                             let (guard, _) = cv.wait_timeout(q, Duration::from_secs(20)).unwrap();
                             q = guard;
-                            if q.dictation.is_empty()
+                            if q.dictate.is_empty()
                                 && q.urgent.is_empty()
                                 && q.lazy.is_empty()
                                 && mlx_worker.as_ref().is_some_and(|w| {
@@ -961,42 +1163,94 @@ pub fn start() -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
                 };
 
                 match job {
-                    Job::Dictation(pcm, lang) => {
+                    WorkerJob::Dictate { id, pcm, language } => {
                         emit(WhisperState::Transcribing {
-                            label: "Rozpoznawanie mowy…".into(),
+                            label: if language == "en" {
+                                "Transcribing dictation…".into()
+                            } else {
+                                "Transkrypcja dyktowania…".into()
+                            },
+                            progress: None,
                         });
-                        let res = transcribe_pcm16(
-                            &pcm,
-                            &lang,
-                            &mut mlx_worker,
-                            &mut mlx_disabled,
-                            force_mlx,
-                            &emit,
-                        )
-                        .map_err(|e| e.to_string());
-                        if let Err(ref err) = res {
-                            emit(WhisperState::Error(err.clone()));
-                        } else {
-                            emit(WhisperState::Idle);
-                        }
-                        if tx.send_blocking(WhisperEvent::Dictation(res)).is_err() {
-                            return;
+                        // Chunk long dictation too, joining as plain flowing text (no timestamps).
+                        let chunks = split_speech_chunks(&pcm);
+                        let res = (|| -> Result<String> {
+                            if chunks.len() <= 1 {
+                                return transcribe_pcm16(
+                                    &pcm,
+                                    &language,
+                                    &mut mlx_worker,
+                                    &mut mlx_disabled,
+                                    force_mlx,
+                                    &emit,
+                                );
+                            }
+                            let mut parts = Vec::new();
+                            for &(start, end) in &chunks {
+                                let seg = transcribe_pcm16(
+                                    &pcm[start..end],
+                                    &language,
+                                    &mut mlx_worker,
+                                    &mut mlx_disabled,
+                                    force_mlx,
+                                    &emit,
+                                )?;
+                                if !seg.trim().is_empty() {
+                                    parts.push(seg.trim().to_owned());
+                                }
+                            }
+                            Ok(parts.join(" "))
+                        })();
+                        match res {
+                            Ok(text) => {
+                                emit(WhisperState::Idle);
+                                let _ =
+                                    tx.send_blocking(WhisperEvent::DictationResult { id, text });
+                            }
+                            Err(err) => {
+                                emit(WhisperState::Error(err.to_string()));
+                                let _ = tx.send_blocking(WhisperEvent::DictationError {
+                                    id,
+                                    error: err.to_string(),
+                                });
+                            }
                         }
                     }
-                    Job::Note(note_id, media_id, audio_bytes, lang, urgent) => {
+                    WorkerJob::Note {
+                        note_id,
+                        media_id,
+                        audio_bytes,
+                        language,
+                        urgent,
+                    } => {
                         if urgent {
                             emit(WhisperState::Transcribing {
-                                label: "Transkrypcja głosówki…".into(),
+                                label: if language == "en" {
+                                    "Transcribing voice note…".into()
+                                } else {
+                                    "Transkrypcja głosówki…".into()
+                                },
+                                progress: Some(0),
                             });
                         }
+                        let mut duration_secs = 0u32;
                         let res = decode_audio_to_16k_mono(audio_bytes).and_then(|pcm| {
-                            transcribe_pcm16(
+                            duration_secs = ((pcm.len() as f64 / 16_000.0).round() as u32).max(1);
+                            transcribe_long_pcm16(
                                 &pcm,
-                                &lang,
+                                &language,
                                 &mut mlx_worker,
                                 &mut mlx_disabled,
                                 force_mlx,
                                 &emit,
+                                |progress, partial| {
+                                    let _ = tx.send_blocking(WhisperEvent::NoteProgress {
+                                        note_id: note_id.clone(),
+                                        media_id: media_id.clone(),
+                                        progress,
+                                        partial_transcript: partial.to_owned(),
+                                    });
+                                },
                             )
                         });
                         {
@@ -1013,6 +1267,7 @@ pub fn start() -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
                                     note_id,
                                     media_id,
                                     transcript,
+                                    duration_secs,
                                 });
                             }
                             Err(err) => {
@@ -1051,10 +1306,26 @@ mod tests {
 
     #[test]
     fn resamples_48k_to_16k_cleanly() {
-        let input: Vec<i16> = (0..4800)
-            .map(|i| ((i as f32 * 0.05).sin() * 20000.0) as i16)
-            .collect();
-        let out = resample_i16_to_16k(&input, 48000);
+        let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.6).collect();
+        let out = resample_to_16k_i16(&input, 48000);
         assert_eq!(out.len(), 1600);
+    }
+
+    #[test]
+    fn splits_long_audio_at_silence_valleys() {
+        // 130 seconds of loud tone with a deliberate 1-second silence at 58s.
+        let mut pcm = vec![9000i16; 130 * 16_000];
+        for s in &mut pcm[58 * 16_000..59 * 16_000] {
+            *s = 0;
+        }
+        let chunks = split_speech_chunks(&pcm);
+        assert!(chunks.len() >= 2);
+        // First boundary should land inside the quiet 58..59s window.
+        let boundary = chunks[0].1;
+        assert!(
+            (58 * 16_000..=59 * 16_000).contains(&boundary),
+            "expected cut in silence window, got sample {boundary} ({:.2}s)",
+            boundary as f64 / 16_000.0
+        );
     }
 }

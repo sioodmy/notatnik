@@ -931,6 +931,36 @@ export function applyDateToBlock(
   return { block: { ...block, runs: nextRuns }, caretOffset: caret };
 }
 
+export function insertRichTextAt(
+  block: TextBlock,
+  selection: Range,
+  markdown: string,
+  language: 'pl' | 'en',
+): { block: TextBlock; caretOffset: number } {
+  const cleaned = markdown.trim();
+  if (!cleaned) return { block, caretOffset: selection.start };
+  const start = Math.min(selection.start, selection.end);
+  const end = Math.max(selection.start, selection.end);
+  const [left] = splitRunsAt(block.runs, start, language);
+  const [, right] = splitRunsAt(block.runs, end, language);
+  const leftText = projectBlock(left, language).text;
+  const rightText = projectBlock(right, language).text;
+  const needSpaceBefore = !!leftText && !/[\s(\["']$/.test(leftText);
+  const needSpaceAfter = !!rightText && !/^[\s.,!?;:)\]"']/.test(rightText);
+  const parsed = parseInlineRuns(cleaned);
+  const inserted: InlineRun[] = [
+    ...(needSpaceBefore ? [{ type: 'text' as const, text: ' ', marks: {} }] : []),
+    ...parsed,
+    ...(needSpaceAfter ? [{ type: 'text' as const, text: ' ', marks: {} }] : []),
+  ];
+  const nextRuns = normalizeRuns([...left, ...inserted, ...right]);
+  const insertedVisible = projectBlock(inserted, language).text.length;
+  return {
+    block: { ...block, runs: nextRuns },
+    caretOffset: leftText.length + insertedVisible,
+  };
+}
+
 export function mapRawColumnToVisible(
   rawLine: string,
   rawColumn: number,

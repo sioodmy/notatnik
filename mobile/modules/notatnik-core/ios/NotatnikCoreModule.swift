@@ -136,6 +136,88 @@ public final class NotatnikCoreModule: Module {
           var readError: NSError?
           var convError: NSError?
           let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+            if inFile.framePosition >= inFile.length {
+              outStatus.pointee = .endOfStream
+              return nil
+            }
+            do {
+              try inFile.read(into: inBuf)
+              if inBuf.frameLength == 0 {
+                outStatus.pointee = .endOfStream
+                return nil
+              }
+              outStatus.pointee = .haveData
+              return inBuf
+            } catch let err as NSError {
+              readError = err
+              outStatus.pointee = .endOfStream
+              return nil
+            }
+          }
+          if let err = convError ?? readError {
+            throw err
+          }
+          if outBuf.frameLength > 0 {
+            try outFile.write(from: outBuf)
+          }
+          if status == .endOfStream || status == .error {
+            done = true
+          }
+        }
+        promise.resolve(outputUrl.path)
+      } catch {
+        try? FileManager.default.removeItem(at: outputUrl)
+        promise.reject("ERR_AUDIO", error.localizedDescription)
+      }
+    }.runOnQueue(Self.mediaWorker)
+
+    AsyncFunction("compressAudioForSpeech") { (inputPath: String, targetBitrate: Int, targetSampleRate: Int, promise: Promise) in
+      let inputUrl = URL(fileURLWithPath: inputPath)
+      let tmpDir = FileManager.default.temporaryDirectory
+      let outputUrl = tmpDir.appendingPathComponent("speech-\(UUID().uuidString).m4a")
+      do {
+        let inFile = try AVAudioFile(forReading: inputUrl)
+        let srcFormat = inFile.processingFormat
+        let safeRate = Double(min(max(12000, targetSampleRate), 24000))
+        let safeBitrate = min(max(12000, targetBitrate), 48000)
+        guard let pcmFormat = AVAudioFormat(
+          commonFormat: .pcmFormatFloat32,
+          sampleRate: safeRate,
+          channels: 1,
+          interleaved: false
+        ), let converter = AVAudioConverter(from: srcFormat, to: pcmFormat) else {
+          promise.reject("ERR_AUDIO", "Could not initialize speech compressor.")
+          return
+        }
+        let outSettings: [String: Any] = [
+          AVFormatIDKey: kAudioFormatMPEG4AAC,
+          AVSampleRateKey: safeRate,
+          AVNumberOfChannelsKey: 1,
+          AVEncoderBitRateKey: safeBitrate,
+        ]
+        let outFile = try AVAudioFile(
+          forWriting: outputUrl,
+          settings: outSettings,
+          commonFormat: .pcmFormatFloat32,
+          interleaved: false
+        )
+        let srcFrames: AVAudioFrameCount = 4096
+        let ratio = safeRate / max(8000.0, srcFormat.sampleRate)
+        let dstCap = AVAudioFrameCount(max(512, Int(Double(srcFrames) * ratio) + 256))
+        guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: srcFrames),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: dstCap) else {
+          promise.reject("ERR_AUDIO", "Could not allocate compression buffers.")
+          return
+        }
+        var done = false
+        while !done {
+          var readError: NSError?
+          var convError: NSError?
+          let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+            if inFile.framePosition >= inFile.length {
+              outStatus.pointee = .endOfStream
+              return nil
+            }
             do {
               try inFile.read(into: inBuf)
               if inBuf.frameLength == 0 {

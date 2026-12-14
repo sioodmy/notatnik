@@ -1,4 +1,6 @@
 //! Audio devices and codecs stay on a dedicated thread, including on Windows.
+//! Supports multi-hour lecture recordings via disk-backed 16 kHz PCM staging,
+//! adaptive aggressive speech compression, real-time level metering, and zero-encode dictation.
 use crate::store::Attachment;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -10,29 +12,33 @@ use rodio::{
     },
 };
 use std::{
-    io::Cursor,
-    sync::{Arc, Mutex, mpsc},
+    fs::File,
+    io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
 
+pub const RECORD_SAMPLE_RATE: u32 = 16_000;
+/// Cap at 4 hours of 16 kHz mono audio (fits well inside 24 MiB when compressed at 8-16 kbps).
+const MAX_RECORD_SAMPLES: u64 = 4 * 3600 * RECORD_SAMPLE_RATE as u64;
+const LIVE_BAR_COUNT: usize = 24;
+
 pub enum Action {
     Play(String, Attachment),
+    PlayAt(String, Attachment, f32),
     Toggle,
     Seek(f32),
+    SeekSeconds(f32),
     Speed,
     Record,
     PauseRecording,
     Finish,
-    RecordVoiceAssistant,
-    FinishVoiceAssistant,
-    SpeakWav {
-        utterance_id: u64,
-        wav_bytes: Vec<u8>,
-        envelope: Vec<f32>,
-        duration_secs: f32,
-    },
-    StopSpeech,
+    FinishDictate,
     Stop,
 }
 
@@ -44,28 +50,37 @@ pub struct Status {
     pub position: f32,
     pub duration: f32,
     pub recording: bool,
-    pub voice_listening: bool,
-    pub voice_speaking: bool,
-    pub voice_level: f32,
     pub peaks: Vec<f32>,
+    pub live_level: f32,
+    pub live_bars: Vec<f32>,
 }
 
 pub enum Event {
     Status(Status),
-    Clip(Attachment, Vec<u8>),
-    VoicePcm(Vec<i16>),
-    SpeechDone(u64),
+    Clip {
+        file: Attachment,
+        peaks: Vec<u8>,
+        duration_secs: u32,
+    },
+    DictationPcm(Vec<i16>),
     Error(String),
 }
 
-type Samples = Arc<Mutex<Vec<i16>>>;
-const MAX_SAMPLES: usize = (24 * 1024 * 1024 - 64) / 2;
+struct CaptureBuffer {
+    pending: Vec<i16>,
+    frac_pos: f64,
+    prev: f32,
+    has_prev: bool,
+}
 
 struct Recorder {
-    stream: Stream,
-    samples: Samples,
-    rate: u32,
-    failed: Arc<std::sync::atomic::AtomicBool>,
+    stream: Option<Stream>,
+    capture: Arc<Mutex<CaptureBuffer>>,
+    file: BufWriter<File>,
+    total_samples: u64,
+    peak_bits: Arc<AtomicU32>,
+    failed: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl Recorder {
@@ -74,28 +89,94 @@ impl Recorder {
             .default_input_device()
             .context("Brak mikrofonu")?;
         let config = device.default_input_config()?;
-        let samples = Samples::default();
-        let buffer = samples.clone();
-        let channels = config.channels() as usize;
-        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let error = failed.clone();
+        let src_rate = config.sample_rate().0.max(8000);
+        let channels = config.channels().max(1) as usize;
+        let step = src_rate as f64 / RECORD_SAMPLE_RATE as f64;
+
+        let capture = Arc::new(Mutex::new(CaptureBuffer {
+            pending: Vec::with_capacity(4096),
+            frac_pos: 0.0,
+            prev: 0.0,
+            has_prev: false,
+        }));
+        let peak_bits = Arc::new(AtomicU32::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+
+        let cap_cb = capture.clone();
+        let peak_cb = peak_bits.clone();
+        let err_cb = failed.clone();
+        let pause_cb = paused.clone();
+
         macro_rules! record {
             ($ty:ty) => {
                 device.build_input_stream(
                     &config.config(),
                     move |input: &[$ty], _| {
-                        if let Ok(mut out) = buffer.lock() {
-                            let left = MAX_SAMPLES.saturating_sub(out.len());
-                            out.extend(
-                                input
-                                    .iter()
-                                    .step_by(channels)
-                                    .take(left)
-                                    .map(|s| cpal::Sample::to_sample::<i16>(*s)),
-                            );
+                        if pause_cb.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Ok(mut buf) = cap_cb.lock() {
+                            let frames = input.len() / channels;
+                            if frames == 0 {
+                                return;
+                            }
+                            let mut chunk_peak = 0.0f32;
+                            // Convert interleaved channels to mono f32 and online-resample to 16 kHz.
+                            let mut mono = Vec::with_capacity(frames);
+                            for frame in input.chunks_exact(channels) {
+                                let mut acc = 0.0f32;
+                                for &s in frame {
+                                    acc += cpal::Sample::to_sample::<f32>(s);
+                                }
+                                let v = acc / channels as f32;
+                                chunk_peak = chunk_peak.max(v.abs());
+                                mono.push(v);
+                            }
+                            let prev_peak = f32::from_bits(peak_cb.load(Ordering::Relaxed));
+                            if chunk_peak > prev_peak {
+                                peak_cb.store(chunk_peak.to_bits(), Ordering::Relaxed);
+                            }
+
+                            if src_rate == RECORD_SAMPLE_RATE {
+                                buf.pending.extend(
+                                    mono.iter()
+                                        .map(|&v| (v.clamp(-1.0, 1.0) * 32767.0) as i16),
+                                );
+                            } else {
+                                let first = mono[0];
+                                if !buf.has_prev {
+                                    buf.prev = first;
+                                    buf.has_prev = true;
+                                }
+                                // Virtual buffer: index -1 is `buf.prev`, indices 0..frames are `mono`.
+                                let mut pos = buf.frac_pos;
+                                let limit = frames as f64;
+                                while pos < limit {
+                                    let idx = pos.floor() as isize;
+                                    let frac = (pos - idx as f64) as f32;
+                                    let s0 = if idx < 0 {
+                                        buf.prev
+                                    } else {
+                                        mono[idx as usize]
+                                    };
+                                    let next_idx = (idx + 1) as usize;
+                                    let s1 = if next_idx < frames {
+                                        mono[next_idx]
+                                    } else {
+                                        mono[frames - 1]
+                                    };
+                                    let val = s0 + (s1 - s0) * frac;
+                                    buf.pending
+                                        .push((val.clamp(-1.0, 1.0) * 32767.0) as i16);
+                                    pos += step;
+                                }
+                                buf.frac_pos = pos - limit;
+                                buf.prev = mono[frames - 1];
+                            }
                         }
                     },
-                    move |_| error.store(true, std::sync::atomic::Ordering::Relaxed),
+                    move |_| err_cb.store(true, Ordering::Relaxed),
                     None,
                 )?
             };
@@ -107,77 +188,153 @@ impl Recorder {
             SampleFormat::I32 => record!(i32),
             _ => bail!("Nieobsługiwany format mikrofonu"),
         };
+        let file = BufWriter::new(tempfile::tempfile().context("Nie można utworzyć bufora audio")?);
         stream.play()?;
         Ok(Self {
-            stream,
-            samples,
-            rate: config.sample_rate().0,
+            stream: Some(stream),
+            capture,
+            file,
+            total_samples: 0,
+            peak_bits,
             failed,
+            paused,
         })
     }
 
-    fn finish(self) -> Result<(Attachment, Vec<u8>)> {
-        drop(self.stream);
-        let samples = self.samples.lock().unwrap();
-        ensure!(!samples.is_empty(), "Puste nagranie. Sprawdź mikrofon.");
-        let data = encode_voice(&samples, self.rate)?;
-        let peaks = samples
-            .chunks(samples.len().div_ceil(40))
-            .map(|chunk| {
-                let peak = chunk.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-                (u32::from(peak) * 255 / 32768) as u8
-            })
-            .collect();
-        Ok((Attachment::from_bytes("audio/mpeg", data), peaks))
-    }
-
-    fn finish_pcm_16k(self) -> Result<Vec<i16>> {
-        drop(self.stream);
-        let samples = self.samples.lock().unwrap();
-        ensure!(!samples.is_empty(), "Puste nagranie. Sprawdź mikrofon.");
-        Ok(crate::whisper::resample_i16_to_16k(&samples, self.rate))
-    }
-
-    fn recent_rms(&self) -> f32 {
-        let samples = self.samples.lock().unwrap();
-        let window = (self.rate as usize / 20).max(256); // ~50ms
-        let start = samples.len().saturating_sub(window);
-        let slice = &samples[start..];
-        if slice.is_empty() {
-            return 0.0;
+    fn drain_to_disk(&mut self) -> Result<f32> {
+        let level = f32::from_bits(self.peak_bits.swap(0, Ordering::Relaxed));
+        let mut batch = Vec::new();
+        if let Ok(mut buf) = self.capture.lock() {
+            std::mem::swap(&mut batch, &mut buf.pending);
         }
-        let sum_sq: f64 = slice
-            .iter()
-            .map(|&s| {
-                let f = s as f64 / 32768.0;
-                f * f
-            })
-            .sum();
-        let rms = (sum_sq / slice.len() as f64).sqrt() as f32;
-        (rms * 4.2).min(1.0)
+        if !batch.is_empty() {
+            let room = MAX_RECORD_SAMPLES.saturating_sub(self.total_samples) as usize;
+            let take = batch.len().min(room);
+            if take > 0 {
+                let mut bytes = Vec::with_capacity(take * 2);
+                for &s in &batch[..take] {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                self.file.write_all(&bytes)?;
+                self.total_samples += take as u64;
+            }
+        }
+        Ok(level)
+    }
+
+    fn finalize_file(mut self) -> Result<(File, u64)> {
+        drop(self.stream.take());
+        self.drain_to_disk()?;
+        self.file.flush()?;
+        let mut file = self.file.into_inner().map_err(|e| e.into_error())?;
+        file.seek(SeekFrom::Start(0))?;
+        ensure!(self.total_samples > 0, "Puste nagranie. Sprawdź mikrofon.");
+        Ok((file, self.total_samples))
+    }
+
+    fn finish_voice(self) -> Result<(Attachment, Vec<u8>, u32)> {
+        let (mut file, total) = self.finalize_file()?;
+        let duration_secs = ((total as f64 / RECORD_SAMPLE_RATE as f64).round() as u32).max(1);
+        let peaks = compute_peaks_from_pcm_file(&mut file, total, 48)?;
+        file.seek(SeekFrom::Start(0))?;
+        let data = encode_voice_adaptive_from_file(&mut file, total, RECORD_SAMPLE_RATE)?;
+        Ok((
+            Attachment::from_bytes("audio/mpeg", data),
+            peaks,
+            duration_secs,
+        ))
+    }
+
+    fn finish_dictate(self) -> Result<Vec<i16>> {
+        let (mut file, total) = self.finalize_file()?;
+        // Cap dictation clip to 20 minutes to bound memory cleanly.
+        let count = total.min(20 * 60 * RECORD_SAMPLE_RATE as u64) as usize;
+        let mut raw = vec![0u8; count * 2];
+        file.read_exact(&mut raw)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(2) {
+            out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(out)
     }
 }
 
-fn encode_voice(samples: &[i16], rate: u32) -> Result<Vec<u8>> {
+fn compute_peaks_from_pcm_file(
+    file: &mut File,
+    total_samples: u64,
+    bars: usize,
+) -> Result<Vec<u8>> {
+    if total_samples == 0 || bars == 0 {
+        return Ok(Vec::new());
+    }
+    let bar_count = bars.min(total_samples as usize);
+    let mut peaks = vec![0u8; bar_count];
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = [0u8; 8192];
+    let mut sample_idx = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for pair in buf[..n].chunks_exact(2) {
+            let s = i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs();
+            let scaled = (u32::from(s) * 255 / 32768).min(255) as u8;
+            let bucket = ((sample_idx * bar_count as u64) / total_samples)
+                .min((bar_count - 1) as u64) as usize;
+            if scaled > peaks[bucket] {
+                peaks[bucket] = scaled;
+            }
+            sample_idx += 1;
+        }
+    }
+    Ok(peaks)
+}
+
+/// Choose aggressive mono speech encoding parameters based on duration:
+/// - < 3 min:   16 kHz @ 32 kbps (~240 KB/min)
+/// - 3..15 min: 24 kHz @ 24 kbps (~180 KB/min)
+/// - 15m..2h:   16 kHz @ 16 kbps (~120 KB/min; 1h = 7.2 MB, 2h = 14.4 MB)
+/// - >= 2h:     16 kHz @  8 kbps (~60 KB/min; 3h = 10.8 MB, 4h = 14.4 MB)
+pub fn speech_profile_for_duration(duration_secs: u64) -> (u32, u32) {
+    if duration_secs >= 7200 {
+        (16_000, 8)
+    } else if duration_secs >= 900 {
+        (16_000, 16)
+    } else if duration_secs >= 180 {
+        (24_000, 24)
+    } else {
+        (16_000, 32)
+    }
+}
+
+pub fn encode_voice(samples: &[i16], rate: u32) -> Result<Vec<u8>> {
+    ensure!(rate > 0 && !samples.is_empty(), "Empty recording");
+    let duration_secs = samples.len() as u64 / u64::from(rate);
+    let (target_rate, bitrate) = speech_profile_for_duration(duration_secs);
+    encode_voice_with_profile(samples, rate, target_rate, bitrate)
+}
+
+pub fn encode_voice_with_profile(
+    samples: &[i16],
+    rate: u32,
+    output_rate: u32,
+    bitrate: u32,
+) -> Result<Vec<u8>> {
     use shine_rs::{Mp3Encoder, Mp3EncoderConfig, StereoMode};
     ensure!(rate > 0 && !samples.is_empty(), "Empty recording");
-    let output_rate = if shine_rs::SUPPORTED_SAMPLE_RATES.contains(&rate) {
-        rate
-    } else {
-        32000
-    };
     let config = Mp3EncoderConfig::new()
         .channels(1)
         .stereo_mode(StereoMode::Mono)
         .sample_rate(output_rate)
-        .bitrate(48);
+        .bitrate(bitrate);
     let mut encoder = Mp3Encoder::new(config)?;
     let mut encoded = Vec::new();
     let mut block = Vec::with_capacity(4096);
     let count = (samples.len() as u64 * u64::from(output_rate)).div_ceil(u64::from(rate));
     for i in 0..count {
         let start = (i * u64::from(rate) / u64::from(output_rate)) as usize;
-        block.push(samples[start]);
+        block.push(samples[start.min(samples.len() - 1)]);
         if block.len() == 4096 || i + 1 == count {
             for frame in encoder.encode_interleaved(&block)? {
                 encoded.extend(frame);
@@ -189,157 +346,228 @@ fn encode_voice(samples: &[i16], rate: u32) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
-struct SpeechPlayback {
-    sink: Sink,
-    _output: OutputStream,
-    utterance_id: u64,
-    envelope: Vec<f32>,
-    duration_secs: f32,
+fn encode_voice_adaptive_from_file(
+    file: &mut File,
+    total_samples: u64,
+    src_rate: u32,
+) -> Result<Vec<u8>> {
+    use shine_rs::{Mp3Encoder, Mp3EncoderConfig, StereoMode};
+    ensure!(total_samples > 0 && src_rate > 0, "Empty recording");
+    let duration_secs = total_samples / u64::from(src_rate);
+    let (output_rate, bitrate) = speech_profile_for_duration(duration_secs);
+    let config = Mp3EncoderConfig::new()
+        .channels(1)
+        .stereo_mode(StereoMode::Mono)
+        .sample_rate(output_rate)
+        .bitrate(bitrate);
+    let mut encoder = Mp3Encoder::new(config)?;
+    let mut encoded =
+        Vec::with_capacity(((duration_secs.max(1) * u64::from(bitrate) * 1000) / 8) as usize);
+
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw_buf = [0u8; 8192];
+    let mut block = Vec::with_capacity(4096);
+    let step = src_rate as f64 / output_rate as f64;
+    let mut frac_pos = 0.0f64;
+    let mut prev = 0i16;
+    let mut has_prev = false;
+
+    loop {
+        let n = reader.read(&mut raw_buf)?;
+        if n == 0 {
+            break;
+        }
+        let samples: Vec<i16> = raw_buf[..n]
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        if samples.is_empty() {
+            continue;
+        }
+        if output_rate == src_rate {
+            for s in samples {
+                block.push(s);
+                if block.len() == 4096 {
+                    for frame in encoder.encode_interleaved(&block)? {
+                        encoded.extend(frame);
+                    }
+                    block.clear();
+                }
+            }
+        } else {
+            if !has_prev {
+                prev = samples[0];
+                has_prev = true;
+            }
+            let limit = samples.len() as f64;
+            while frac_pos < limit {
+                let idx = frac_pos.floor() as isize;
+                let frac = frac_pos - idx as f64;
+                let s0 = if idx < 0 { prev } else { samples[idx as usize] } as f64;
+                let next_idx = (idx + 1) as usize;
+                let s1 = if next_idx < samples.len() {
+                    samples[next_idx]
+                } else {
+                    samples[samples.len() - 1]
+                } as f64;
+                block.push((s0 + (s1 - s0) * frac).round().clamp(-32768.0, 32767.0) as i16);
+                if block.len() == 4096 {
+                    for frame in encoder.encode_interleaved(&block)? {
+                        encoded.extend(frame);
+                    }
+                    block.clear();
+                }
+                frac_pos += step;
+            }
+            frac_pos -= limit;
+            prev = samples[samples.len() - 1];
+        }
+    }
+    if !block.is_empty() {
+        for frame in encoder.encode_interleaved(&block)? {
+            encoded.extend(frame);
+        }
+    }
+    encoded.extend(encoder.finish()?);
+    Ok(encoded)
+}
+
+/// Aggressively compress large imported audio files (> 2.5 MiB or WAV) down to compact mono speech MP3.
+pub fn compress_imported_audio(
+    mime: &str,
+    bytes: Vec<u8>,
+) -> Result<(String, Vec<u8>, Vec<u8>, Option<u32>)> {
+    let should_compress = bytes.len() > 2_500_000 || mime.contains("wav");
+    let Ok(pcm16) = crate::whisper::decode_audio_to_16k_mono(bytes.clone()) else {
+        return Ok((mime.to_owned(), bytes, Vec::new(), None));
+    };
+    let duration_secs = ((pcm16.len() as f64 / RECORD_SAMPLE_RATE as f64).round() as u32).max(1);
+    let peaks: Vec<u8> = if pcm16.is_empty() {
+        Vec::new()
+    } else {
+        pcm16
+            .chunks(pcm16.len().div_ceil(48))
+            .map(|chunk| {
+                let peak = chunk.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+                (u32::from(peak) * 255 / 32768).min(255) as u8
+            })
+            .collect()
+    };
+    if should_compress
+        && let Ok(compressed) = encode_voice(&pcm16, RECORD_SAMPLE_RATE)
+        && compressed.len() < bytes.len()
+    {
+        return Ok(("audio/mpeg".into(), compressed, peaks, Some(duration_secs)));
+    }
+    Ok((mime.to_owned(), bytes, peaks, Some(duration_secs)))
 }
 
 #[derive(Default)]
 struct Audio {
     playback: Option<(Sink, OutputStream)>,
     recorder: Option<Recorder>,
-    voice_mode: bool,
-    voice_heard_speech: bool,
-    voice_silent_ticks: u32,
-    speech: Option<SpeechPlayback>,
-    speech_queue: std::collections::VecDeque<(u64, Vec<u8>, Vec<f32>, f32)>,
     status: Status,
 }
 
 impl Audio {
-    fn start_next_speech(&mut self) -> Result<()> {
-        if self.speech.is_some() {
-            return Ok(());
-        }
-        let Some((utterance_id, wav_bytes, envelope, duration_secs)) =
-            self.speech_queue.pop_front()
-        else {
-            return Ok(());
-        };
-        let source = Decoder::try_from(Cursor::new(wav_bytes))?;
+    fn start_playback(
+        &mut self,
+        id: String,
+        file: Attachment,
+        seek_secs: Option<f32>,
+    ) -> Result<()> {
+        *self = Self::default();
+        let bytes: Arc<[u8]> = STANDARD.decode(file.data.as_bytes())?.into();
+        let source = Decoder::try_from(Cursor::new(bytes.clone()))?;
+        let duration = source.total_duration().unwrap_or_default().as_secs_f32();
         let mut output = OutputStreamBuilder::open_default_stream()?;
         output.log_on_drop(false);
         let sink = Sink::connect_new(output.mixer());
         sink.append(source);
-        self.speech = Some(SpeechPlayback {
-            sink,
-            _output: output,
-            utterance_id,
-            envelope,
-            duration_secs,
-        });
-        self.status.voice_speaking = true;
+        if let Some(secs) = seek_secs
+            && secs > 0.0
+        {
+            let target = if duration > 0.0 {
+                secs.min((duration - 0.1).max(0.0))
+            } else {
+                secs
+            };
+            let _ = sink.try_seek(Duration::from_secs_f32(target));
+        }
+        self.playback = Some((sink, output));
+        self.status = Status {
+            id,
+            speed: 1.,
+            position: seek_secs.unwrap_or(0.0),
+            duration,
+            ..Default::default()
+        };
+        if duration > 0.
+            && let Ok(mut decoder) = Decoder::try_from(Cursor::new(bytes))
+        {
+            for i in 0..40 {
+                let offset = Duration::from_secs_f32(duration * (i as f32 / 40.));
+                if decoder.try_seek(offset).is_err() {
+                    break;
+                }
+                let peak = decoder
+                    .by_ref()
+                    .take(1024)
+                    .fold(0_f32, |p, v| p.max(v.abs()));
+                self.status.peaks.push(peak);
+            }
+        }
         Ok(())
     }
 
     fn handle(&mut self, action: Action) -> Result<Event> {
         match action {
             Action::Stop => *self = Self::default(),
-            Action::StopSpeech => {
-                self.speech = None;
-                self.speech_queue.clear();
-                self.status.voice_speaking = false;
-                if !self.status.voice_listening {
-                    self.status.voice_level = 0.0;
-                }
-            }
             Action::Record => {
                 *self = Self::default();
                 self.recorder = Some(Recorder::new()?);
                 self.status.recording = true;
-            }
-            Action::RecordVoiceAssistant => {
-                *self = Self::default();
-                self.recorder = Some(Recorder::new()?);
-                self.voice_mode = true;
-                self.status.voice_listening = true;
-                self.status.voice_level = 0.0;
-            }
-            Action::FinishVoiceAssistant => {
-                if let Some(rec) = self.recorder.take() {
-                    let was_voice = self.voice_mode;
-                    self.voice_mode = false;
-                    self.voice_heard_speech = false;
-                    self.voice_silent_ticks = 0;
-                    self.status.voice_listening = false;
-                    self.status.voice_level = 0.0;
-                    if was_voice {
-                        let pcm = rec.finish_pcm_16k()?;
-                        return Ok(Event::VoicePcm(pcm));
-                    }
-                }
-            }
-            Action::SpeakWav {
-                utterance_id,
-                wav_bytes,
-                envelope,
-                duration_secs,
-            } => {
-                // Clear stale utterance chunks if a newer reply supersedes them.
-                if let Some(cur) = self.speech.as_ref()
-                    && cur.utterance_id != utterance_id
-                {
-                    self.speech = None;
-                    self.speech_queue.clear();
-                }
-                self.speech_queue
-                    .push_back((utterance_id, wav_bytes, envelope, duration_secs));
-                self.start_next_speech()?;
+                self.status.live_bars = vec![0.0; LIVE_BAR_COUNT];
             }
             Action::Finish => {
                 if let Some(rec) = self.recorder.take() {
                     self.status = Status::default();
-                    let (file, peaks) = rec.finish()?;
-                    return Ok(Event::Clip(file, peaks));
+                    let (file, peaks, duration_secs) = rec.finish_voice()?;
+                    return Ok(Event::Clip {
+                        file,
+                        peaks,
+                        duration_secs,
+                    });
+                }
+            }
+            Action::FinishDictate => {
+                if let Some(rec) = self.recorder.take() {
+                    self.status = Status::default();
+                    let pcm = rec.finish_dictate()?;
+                    return Ok(Event::DictationPcm(pcm));
                 }
             }
             Action::PauseRecording => {
-                if let Some(rec) = &self.recorder {
+                if let Some(rec) = &self.recorder
+                    && let Some(stream) = &rec.stream
+                {
                     if self.status.paused {
-                        rec.stream.play()?;
+                        rec.paused.store(false, Ordering::Relaxed);
+                        stream.play()?;
                     } else {
-                        rec.stream.pause()?;
+                        rec.paused.store(true, Ordering::Relaxed);
+                        stream.pause()?;
                     }
                     self.status.paused = !self.status.paused;
                 }
             }
             Action::Play(id, file) => {
-                *self = Self::default();
-                let bytes: Arc<[u8]> = STANDARD.decode(file.data.as_bytes())?.into();
-                let source = Decoder::try_from(Cursor::new(bytes.clone()))?;
-                let duration = source.total_duration().unwrap_or_default().as_secs_f32();
-                let mut output = OutputStreamBuilder::open_default_stream()?;
-                output.log_on_drop(false);
-                let sink = Sink::connect_new(output.mixer());
-                sink.append(source);
-                self.playback = Some((sink, output));
-                self.status = Status {
-                    id,
-                    speed: 1.,
-                    duration,
-                    ..Default::default()
-                };
-                // Bound the work before we can service another pause/stop command.
-                if duration > 0.
-                    && let Ok(mut decoder) = Decoder::try_from(Cursor::new(bytes))
-                {
-                    for i in 0..40 {
-                        let offset = Duration::from_secs_f32(duration * (i as f32 / 40.));
-                        if decoder.try_seek(offset).is_err() {
-                            break;
-                        }
-                        let peak = decoder
-                            .by_ref()
-                            .take(1024)
-                            .fold(0_f32, |p, v| p.max(v.abs()));
-                        self.status.peaks.push(peak);
-                    }
-                }
+                self.start_playback(id, file, None)?;
             }
-            Action::Toggle | Action::Seek(_) | Action::Speed => {
+            Action::PlayAt(id, file, secs) => {
+                self.start_playback(id, file, Some(secs))?;
+            }
+            Action::Toggle | Action::Seek(_) | Action::SeekSeconds(_) | Action::Speed => {
                 if let Some((sink, _)) = &self.playback {
                     match action {
                         Action::Toggle if sink.is_paused() => sink.play(),
@@ -347,6 +575,18 @@ impl Audio {
                         Action::Seek(ratio) => sink
                             .try_seek(Duration::from_secs_f32(self.status.duration * ratio))
                             .map_err(|e| anyhow::anyhow!("{e}"))?,
+                        Action::SeekSeconds(secs) => {
+                            let target = if self.status.duration > 0.0 {
+                                secs.clamp(0.0, (self.status.duration - 0.1).max(0.0))
+                            } else {
+                                secs.max(0.0)
+                            };
+                            sink.try_seek(Duration::from_secs_f32(target))
+                                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                            if sink.is_paused() {
+                                sink.play();
+                            }
+                        }
                         Action::Speed => {
                             self.status.speed = if self.status.speed >= 2. {
                                 1.
@@ -375,55 +615,28 @@ impl Audio {
                 self.status.duration = 0.0;
             }
         }
-        if let Some(sp) = &self.speech {
-            if sp.sink.empty() {
-                let finished_id = sp.utterance_id;
-                self.speech = None;
-                if !self.speech_queue.is_empty() {
-                    self.start_next_speech()?;
-                } else {
-                    self.status.voice_speaking = false;
-                    if !self.status.voice_listening {
-                        self.status.voice_level = 0.0;
-                    }
-                    return Ok(Event::SpeechDone(finished_id));
-                }
-            } else {
-                let pos = sp.sink.get_pos().as_secs_f32();
-                let frac = if sp.duration_secs > 0.01 {
-                    (pos / sp.duration_secs).clamp(0.0, 0.999)
-                } else {
-                    0.0
-                };
-                let idx = (frac * sp.envelope.len() as f32) as usize;
-                self.status.voice_speaking = true;
-                self.status.voice_level = sp.envelope.get(idx).copied().unwrap_or(0.18);
-            }
-        }
-        if let Some(rec) = &self.recorder {
+        if let Some(rec) = self.recorder.as_mut() {
             ensure!(
-                !rec.failed.load(std::sync::atomic::Ordering::Relaxed),
+                !rec.failed.load(Ordering::Relaxed),
                 "Utracono dostęp do mikrofonu"
             );
-            let n = rec.samples.lock().unwrap().len();
-            self.status.position = n as f32 / rec.rate as f32;
-            if self.voice_mode {
-                let rms = rec.recent_rms();
-                self.status.voice_level = rms;
-                if rms > 0.06 {
-                    self.voice_heard_speech = true;
-                    self.voice_silent_ticks = 0;
-                } else if self.voice_heard_speech && self.status.position >= 0.75 {
-                    self.voice_silent_ticks += 1;
-                    // ~1.45s of silence after speech ends -> automatically send to Whisper
-                    if self.voice_silent_ticks >= 32 {
-                        return self.handle(Action::FinishVoiceAssistant);
-                    }
+            let raw_level = rec.drain_to_disk()?;
+            let boosted = if self.status.paused {
+                0.0
+            } else {
+                // Perceptual curve so quiet voice clearly animates bars without clipping.
+                (raw_level * 2.8).sqrt().clamp(0.0, 1.0)
+            };
+            self.status.live_level = self.status.live_level * 0.45 + boosted * 0.55;
+            if !self.status.paused {
+                if self.status.live_bars.len() >= LIVE_BAR_COUNT {
+                    self.status.live_bars.remove(0);
                 }
-                if self.status.position >= 45.0 {
-                    return self.handle(Action::FinishVoiceAssistant);
-                }
-            } else if n >= MAX_SAMPLES {
+                self.status.live_bars.push(self.status.live_level);
+            }
+            let n = rec.total_samples;
+            self.status.position = n as f32 / RECORD_SAMPLE_RATE as f32;
+            if n >= MAX_RECORD_SAMPLES {
                 return self.handle(Action::Finish);
             }
         }
@@ -440,17 +653,19 @@ pub fn start() -> (mpsc::Sender<(u64, Action)>, Events) {
         let mut state = Audio::default();
         let mut epoch = 0;
         loop {
-            let active_voice = state.voice_mode || state.speech.is_some();
-            let timeout = Duration::from_millis(if active_voice { 45 } else { 180 });
+            let timeout =
+                Duration::from_millis(if state.playback.is_some() || state.recorder.is_some() {
+                    45
+                } else {
+                    180
+                });
             let result = match commands.recv_timeout(timeout) {
                 Ok((generation, action)) => {
                     epoch = generation;
                     state.handle(action)
                 }
                 Err(mpsc::RecvTimeoutError::Timeout)
-                    if state.playback.is_some()
-                        || state.recorder.is_some()
-                        || state.speech.is_some() =>
+                    if state.playback.is_some() || state.recorder.is_some() =>
                 {
                     state.tick()
                 }
@@ -472,16 +687,44 @@ pub fn start() -> (mpsc::Sender<(u64, Action)>, Events) {
 #[cfg(test)]
 mod recording_tests {
     use super::*;
+
     #[test]
     fn mono_voice_is_compact_and_playable() -> Result<()> {
         let samples: Vec<_> = (0..48000)
             .map(|i| ((i as f32 * 0.06).sin() * 14000.0) as i16)
             .collect();
         let data = encode_voice(&samples, 48000)?;
-        assert!(data.len() < 7500);
+        assert!(data.len() < 5500, "encoded size was {}", data.len());
         let decoded = Decoder::try_from(Cursor::new(data))?;
         assert_eq!(decoded.channels(), 1);
-        assert!(decoded.filter(|s| s.abs() > 0.01).count() > 24000);
+        assert!(decoded.filter(|s| s.abs() > 0.01).count() > 8000);
+        Ok(())
+    }
+
+    #[test]
+    fn aggressive_lecture_tiers_all_encode_and_decode_cleanly() -> Result<()> {
+        let samples: Vec<i16> = (0..64_000)
+            .map(|i| ((i as f32 * 0.12).sin() * 12000.0) as i16)
+            .collect();
+        for (duration_secs, max_bytes) in [
+            (30u64, 18_000usize),
+            (300, 13_500),
+            (1800, 9_000),
+            (9000, 5_000),
+        ] {
+            let (rate, bitrate) = speech_profile_for_duration(duration_secs);
+            let encoded = encode_voice_with_profile(&samples, 16_000, rate, bitrate)
+                .with_context(|| format!("encode {rate}Hz@{bitrate}k"))?;
+            assert!(
+                !encoded.is_empty() && encoded.len() <= max_bytes,
+                "tier {rate}Hz@{bitrate}k produced {} bytes (limit {max_bytes})",
+                encoded.len()
+            );
+            let decoded = Decoder::try_from(Cursor::new(encoded))
+                .with_context(|| format!("decode {rate}Hz@{bitrate}k"))?;
+            assert_eq!(decoded.channels(), 1);
+            assert!(decoded.take(4000).any(|s| s.abs() > 0.01));
+        }
         Ok(())
     }
 }

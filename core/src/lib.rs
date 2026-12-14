@@ -1,11 +1,11 @@
 //! One offline engine per app installation. UI commands are serialized by the
 //! caller. Incoming peer changes commit under the same lock as local writes.
-mod agent_tools;
 mod archive;
 mod crypto;
+pub mod dates_nlp;
 mod model;
 pub mod pdf;
-mod queries;
+pub mod queries;
 mod reconcile;
 mod storage;
 mod sync;
@@ -13,10 +13,7 @@ mod sync;
 mod tests;
 mod transport;
 
-pub use agent_tools::tool_definitions;
-
 use anyhow::{Context, Result, anyhow, ensure};
-use chrono::NaiveDate;
 use crypto::{Secret, Vault};
 use model::{Backup, Book, Content, Document, Entry, Id, Library, Media};
 use queries::Indexed;
@@ -92,6 +89,10 @@ enum Command {
         language: String,
         theme: String,
         sleep_days: u8,
+        #[serde(default)]
+        audio_cleanup_days: u8,
+        #[serde(default = "model::default_audio_cleanup_min_mb")]
+        audio_cleanup_min_mb: u8,
     },
     Search {
         query: String,
@@ -135,18 +136,32 @@ enum Command {
         note_id: Id,
         media_id: String,
         transcript: String,
+        #[serde(default)]
+        duration_secs: Option<u32>,
+        #[serde(default)]
+        anchor_date: Option<String>,
     },
-    AgentToolsSchema,
-    AgentTool {
-        name: String,
+    ConvertAudioToText {
+        note_id: Id,
+        media_id: String,
+    },
+    SetAudioPolicy {
+        note_id: Id,
+        media_id: String,
+        policy: Option<String>,
+    },
+    SweepAudioCleanup {
         #[serde(default)]
-        args: Value,
+        now_ms: Option<u64>,
+    },
+    ParseDates {
+        text: String,
         #[serde(default)]
-        today: Option<String>,
+        anchor_date: Option<String>,
         #[serde(default)]
-        book_id: Option<Id>,
+        anchor_ms: Option<u64>,
         #[serde(default)]
-        language: Option<String>,
+        is_long: bool,
     },
 }
 
@@ -197,9 +212,87 @@ pub struct Engine {
     mobile_cache: SnapshotCache,
 }
 
+const DAY_MS: u64 = 86_400_000;
+
+fn sweep_expired_audio(
+    lib: &mut Library,
+    keys: &HashMap<Id, Secret>,
+    now_ms: u64,
+) -> Result<usize> {
+    let default_days = lib.settings.audio_cleanup_days as u64;
+    let default_min_bytes = (lib.settings.audio_cleanup_min_mb as usize) * 1024 * 1024;
+    let mut converted = 0usize;
+    for book in &mut lib.books {
+        if book.read_only() {
+            continue;
+        }
+        let key = keys.get(&book.id);
+        for entry in &mut book.data.notes {
+            let private = entry.hidden();
+            if private && key.is_none() {
+                continue;
+            }
+            let Some(current) = entry.read(key)? else {
+                continue;
+            };
+            let mut changed = false;
+            let mut updated_media = current.media.clone();
+            for m in &mut updated_media {
+                if m.kind != "audio" {
+                    continue;
+                }
+                if !m
+                    .transcript
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+                {
+                    continue;
+                }
+                let (days, min_bytes) = match m.audio_policy.as_deref() {
+                    Some("keep") => continue,
+                    Some("auto7") => (7u64, 0usize),
+                    Some("auto14") => (14u64, 0usize),
+                    Some("auto30") => (30u64, 0usize),
+                    Some("auto90") => (90u64, 0usize),
+                    _ => {
+                        if default_days == 0 {
+                            continue;
+                        }
+                        (default_days, default_min_bytes)
+                    }
+                };
+                if min_bytes > 0 && m.decoded_bytes() < min_bytes {
+                    continue;
+                }
+                let anchor = m.recorded_at.unwrap_or(entry.modified);
+                if now_ms.saturating_sub(anchor) >= days * DAY_MS && m.convert_to_text_block() {
+                    changed = true;
+                    converted += 1;
+                }
+            }
+            if changed {
+                let updated_content = Arc::new(Content {
+                    title: current.title.clone(),
+                    emoji: current.emoji.clone(),
+                    body: current.body.clone(),
+                    media: updated_media,
+                });
+                let mut updated = Entry::write(entry.id, updated_content, key.filter(|_| private))?;
+                updated.conflict_of = entry.conflict_of;
+                *entry = updated;
+            }
+        }
+    }
+    Ok(converted)
+}
+
 impl Engine {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        let (storage, library) = Storage::open(dir.as_ref())?;
+        let (storage, mut library) = Storage::open(dir.as_ref())?;
+        // Opportunistic startup cleanup for expired transcribed voice notes (never fails open).
+        if sweep_expired_audio(&mut library, &HashMap::new(), archive::now()).unwrap_or(0) > 0 {
+            let _ = storage.save(&library);
+        }
         let addresses = library
             .books
             .iter()
@@ -638,11 +731,19 @@ impl Engine {
                 language,
                 theme,
                 sleep_days,
+                audio_cleanup_days,
+                audio_cleanup_min_mb,
             } => {
-                Arc::make_mut(&mut next).settings = model::Settings {
+                let lib = Arc::make_mut(&mut next);
+                lib.settings = model::Settings {
                     language,
                     theme,
                     sleep_days,
+                    audio_cleanup_days,
+                    audio_cleanup_min_mb,
+                };
+                if audio_cleanup_days > 0 {
+                    let _ = sweep_expired_audio(lib, &self.keys, archive::now());
                 }
             }
             Export => {
@@ -754,6 +855,8 @@ impl Engine {
                 note_id,
                 media_id,
                 transcript,
+                duration_secs,
+                anchor_date,
             } => {
                 let (b, idx) = Arc::make_mut(&mut next).locate(note_id)?;
                 if b.read_only() {
@@ -765,23 +868,38 @@ impl Engine {
                 let Some(current) = entry.read(key)? else {
                     return self.snapshot(&next, None, base, None);
                 };
-                let cleaned = transcript.trim().to_owned();
-                let Some(pos) = current
-                    .media
-                    .iter()
-                    .position(|m| m.id == media_id && m.kind == "audio")
-                else {
+                let Some(pos) = current.media.iter().position(|m| {
+                    m.id == media_id && (m.kind == "audio" || m.kind == "transcript")
+                }) else {
                     return self.snapshot(&next, None, base, None);
                 };
-                if current.media[pos].transcript.as_deref() == Some(cleaned.as_str()) {
+                let anchor_ms = current.media[pos].recorded_at.or(Some(entry.modified));
+                let anchor = dates_nlp::anchor_date(anchor_date.as_deref(), anchor_ms);
+                let cleaned = dates_nlp::apply_date_tags(
+                    transcript.trim(),
+                    anchor,
+                    transcript.trim().len() > 500,
+                );
+                let same_text = current.media[pos].transcript.as_deref() == Some(cleaned.as_str());
+                let same_dur =
+                    duration_secs.is_none() || current.media[pos].duration_secs == duration_secs;
+                if same_text && same_dur {
                     return self.snapshot(&next, None, base, None);
                 }
                 let mut updated_media = current.media.clone();
+                if updated_media[pos].kind == "transcript" && cleaned.is_empty() {
+                    return self.snapshot(&next, None, base, None);
+                }
                 updated_media[pos].transcript = if cleaned.is_empty() {
                     None
                 } else {
                     Some(cleaned.into())
                 };
+                if let Some(secs) = duration_secs
+                    && secs > 0
+                {
+                    updated_media[pos].duration_secs = Some(secs);
+                }
                 let updated_content = Arc::new(Content {
                     title: current.title.clone(),
                     emoji: current.emoji.clone(),
@@ -793,67 +911,91 @@ impl Engine {
                 updated_entry.conflict_of = b.data.notes[idx].conflict_of;
                 b.data.notes[idx] = updated_entry;
             }
-            AgentToolsSchema => {
-                return Ok(agent_tools::tool_definitions());
-            }
-            AgentTool {
-                name,
-                args,
-                today,
-                book_id,
-                language,
-            } => {
-                let en = language
-                    .as_deref()
-                    .unwrap_or(next.settings.language.as_str())
-                    == "en";
-                if agent_tools::is_mutation_tool(&name) {
-                    let mut lib = Arc::unwrap_or_clone(next);
-                    let response = agent_tools::execute_mutation_tool(
-                        &mut lib, &self.keys, &name, &args, book_id, en,
-                    )?;
-                    let committed = {
-                        let mut db = self.db()?;
-                        ensure!(
-                            generation == db.generation,
-                            "A peer updated the library. Please retry."
-                        );
-                        for b in &mut lib.books {
-                            if let Some(c @ Connection::Listen { .. }) = &mut b.connection
-                                && let Some(old) = db.library.books.iter().find(|x| x.id == b.id)
-                                && sync::Manifest::of(&b.data) != sync::Manifest::of(&old.data)
-                            {
-                                c.changed()
-                            }
-                        }
-                        db.commit(lib)?;
-                        Arc::clone(&db.library)
-                    };
-                    self.refresh(&committed)?;
-                    return Ok(response);
-                }
-                self.refresh(&next)?;
-                let parsed_today = today
-                    .as_deref()
-                    .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
-                    .unwrap_or_else(|| {
-                        let secs = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_secs() as i64);
-                        chrono::DateTime::from_timestamp(secs, 0).map_or_else(
-                            || NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
-                            |dt| dt.date_naive(),
-                        )
-                    });
-                return agent_tools::execute_tool(
-                    &next,
-                    &self.index,
-                    &name,
-                    &args,
-                    parsed_today,
-                    book_id,
-                    en,
+            ConvertAudioToText { note_id, media_id } => {
+                let (b, idx) = Arc::make_mut(&mut next).locate(note_id)?;
+                b.writable()?;
+                let key = self.keys.get(&b.id);
+                let entry = &b.data.notes[idx];
+                let private = entry.hidden();
+                let current = entry.read(key)?.context("Unlock the notebook first")?;
+                let pos = current
+                    .media
+                    .iter()
+                    .position(|m| m.id == media_id && m.kind == "audio")
+                    .context("Audio block not found")?;
+                let mut updated_media = current.media.clone();
+                ensure!(
+                    updated_media[pos].convert_to_text_block(),
+                    "Transcribe this recording before converting it to a text block"
                 );
+                let updated_content = Arc::new(Content {
+                    title: current.title.clone(),
+                    emoji: current.emoji.clone(),
+                    body: current.body.clone(),
+                    media: updated_media,
+                });
+                let mut updated_entry =
+                    Entry::write(note_id, updated_content, key.filter(|_| private))?;
+                updated_entry.conflict_of = b.data.notes[idx].conflict_of;
+                b.data.notes[idx] = updated_entry;
+            }
+            SetAudioPolicy {
+                note_id,
+                media_id,
+                policy,
+            } => {
+                if let Some(ref p) = policy {
+                    ensure!(
+                        matches!(
+                            p.as_str(),
+                            "keep" | "auto7" | "auto14" | "auto30" | "auto90"
+                        ),
+                        "Invalid audio retention policy"
+                    );
+                }
+                let (b, idx) = Arc::make_mut(&mut next).locate(note_id)?;
+                b.writable()?;
+                let key = self.keys.get(&b.id);
+                let entry = &b.data.notes[idx];
+                let private = entry.hidden();
+                let current = entry.read(key)?.context("Unlock the notebook first")?;
+                let pos = current
+                    .media
+                    .iter()
+                    .position(|m| m.id == media_id && m.kind == "audio")
+                    .context("Audio block not found")?;
+                if current.media[pos].audio_policy == policy {
+                    return self.snapshot(&next, None, base, None);
+                }
+                let mut updated_media = current.media.clone();
+                updated_media[pos].audio_policy = policy;
+                let updated_content = Arc::new(Content {
+                    title: current.title.clone(),
+                    emoji: current.emoji.clone(),
+                    body: current.body.clone(),
+                    media: updated_media,
+                });
+                let mut updated_entry =
+                    Entry::write(note_id, updated_content, key.filter(|_| private))?;
+                updated_entry.conflict_of = b.data.notes[idx].conflict_of;
+                b.data.notes[idx] = updated_entry;
+            }
+            SweepAudioCleanup { now_ms } => {
+                let ts = now_ms.unwrap_or_else(archive::now);
+                let count = sweep_expired_audio(Arc::make_mut(&mut next), &self.keys, ts)?;
+                if count == 0 {
+                    return self.snapshot(&next, None, base, None);
+                }
+            }
+            ParseDates {
+                text,
+                anchor_date,
+                anchor_ms,
+                is_long,
+            } => {
+                let anchor = dates_nlp::anchor_date(anchor_date.as_deref(), anchor_ms);
+                let tagged = dates_nlp::apply_date_tags(&text, anchor, is_long);
+                return Ok(json!({ "text": tagged }));
             }
         }
         let next = {

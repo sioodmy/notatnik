@@ -17,12 +17,20 @@ const MIB: usize = 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 60 * MIB;
 pub type Id = Uuid;
 
+pub(crate) fn default_audio_cleanup_min_mb() -> u8 {
+    5
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub language: String,
     pub theme: String,
     pub sleep_days: u8,
+    #[serde(default)]
+    pub audio_cleanup_days: u8,
+    #[serde(default = "default_audio_cleanup_min_mb")]
+    pub audio_cleanup_min_mb: u8,
 }
 
 impl Settings {
@@ -30,7 +38,9 @@ impl Settings {
         ensure!(
             matches!(self.theme.as_str(), "light" | "dark" | "rose")
                 && matches!(self.language.as_str(), "pl" | "en")
-                && matches!(self.sleep_days, 0 | 7 | 14 | 30 | 90),
+                && matches!(self.sleep_days, 0 | 7 | 14 | 30 | 90)
+                && matches!(self.audio_cleanup_days, 0 | 7 | 14 | 30 | 90)
+                && matches!(self.audio_cleanup_min_mb, 0 | 1 | 2 | 5 | 10),
             "Unknown preferences"
         );
         Ok(())
@@ -69,6 +79,8 @@ impl Library {
                 language: "pl".into(),
                 theme: "light".into(),
                 sleep_days: 30,
+                audio_cleanup_days: 0,
+                audio_cleanup_min_mb: default_audio_cleanup_min_mb(),
             },
         }
     }
@@ -235,7 +247,56 @@ pub struct Media {
     pub(crate) text: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) transcript: Option<Arc<str>>,
+    #[serde(
+        rename = "durationSecs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) duration_secs: Option<u32>,
+    #[serde(
+        rename = "recordedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) recorded_at: Option<u64>,
+    #[serde(
+        rename = "audioPolicy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) audio_policy: Option<String>,
     pub(crate) files: Vec<Attachment>,
+}
+
+impl Media {
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        fn b64_len(s: &str) -> usize {
+            let pad = s.bytes().rev().take_while(|&b| b == b'=').count();
+            (s.len() / 4) * 3 - pad
+        }
+        self.files
+            .iter()
+            .map(|f| b64_len(&f.data) + f.preview.as_deref().map_or(0, b64_len))
+            .sum()
+    }
+
+    pub(crate) fn convert_to_text_block(&mut self) -> bool {
+        if self.kind != "audio" {
+            return false;
+        }
+        if !self
+            .transcript
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+        {
+            return false;
+        }
+        self.kind = "transcript".into();
+        self.files.clear();
+        self.peaks.clear();
+        self.audio_policy = None;
+        true
+    }
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -267,6 +328,7 @@ impl Content {
                 "Invalid attachment ID or title"
             );
             let audio = m.kind == "audio";
+            let transcript_block = m.kind == "transcript";
             let sheet = m.kind == "sheet";
             let pdf = m.kind == "pdf";
             ensure!(
@@ -278,17 +340,39 @@ impl Content {
                 "Unexpected document metadata"
             );
             ensure!(
-                audio || m.transcript.is_none(),
+                audio || transcript_block || m.transcript.is_none(),
                 "Unexpected audio transcript"
             );
+            ensure!(
+                audio || transcript_block || (m.duration_secs.is_none() && m.recorded_at.is_none()),
+                "Unexpected audio metadata"
+            );
+            ensure!(
+                audio || m.audio_policy.is_none(),
+                "Unexpected audio retention policy"
+            );
+            if let Some(policy) = &m.audio_policy {
+                ensure!(
+                    matches!(
+                        policy.as_str(),
+                        "keep" | "auto7" | "auto14" | "auto30" | "auto90"
+                    ),
+                    "Invalid audio retention policy"
+                );
+            }
             if let Some(text) = &m.text {
                 ensure!(text.len() <= 2 * MIB, "Extracted document text is too long");
             }
             if let Some(transcript) = &m.transcript {
-                ensure!(transcript.len() <= MIB, "Audio transcript is too long");
+                ensure!(transcript.len() <= 2 * MIB, "Audio transcript is too long");
             }
             ensure!(
                 (audio && m.files.len() == 1)
+                    || (transcript_block
+                        && m.files.is_empty()
+                        && m.transcript
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty()))
                     || (m.kind == "album" && (1..=100).contains(&m.files.len()))
                     || (sheet && m.files.len() >= 2)
                     || (pdf && m.files.len() == 1),

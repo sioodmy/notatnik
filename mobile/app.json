@@ -30,8 +30,7 @@
       ["expo-secure-store", { "faceIDPermission": "Odblokuj prywatne notatki za pomocą Face ID." }],
       ["expo-image-picker", { "photosPermission": "Wybierz zdjęcia do albumu w notatce.", "cameraPermission": false, "microphonePermission": "Nagraj wiadomość głosową w notatce." }],
       ["expo-audio", { "microphonePermission": "Nagraj wiadomość głosową w notatce.", "enableBackgroundRecording": false, "enableBackgroundPlayback": false }],
-      ["llama.rn", { "enableEntitlements": false, "enableOpenCLAndHexagon": true, "forceCxx20": true }],
-      "./plugins/withLocalAi"
+      "./plugins/withWhisper"
     ]
   }
 }

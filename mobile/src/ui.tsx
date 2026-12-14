@@ -13,7 +13,13 @@ const palettes = {
   rose: { paper: '#fff9fc', ink: '#472538', dim: '#846276', line: '#efdae4', wash: '#f9eaf2', tint: '#f9dee9', accent: '#af3466', button: '#b13668' },
 };
 
-export const defaults: Settings = { language: 'pl', theme: 'light', sleepDays: 30 };
+export const defaults: Settings = {
+  language: 'pl',
+  theme: 'light',
+  sleepDays: 30,
+  audioCleanupDays: 0,
+  audioCleanupMinMb: 5,
+};
 export const Preferences = createContext(defaults);
 export const ReducedMotion = createContext(true);
 export function useUI() {

@@ -5,9 +5,9 @@ import { launchImageLibraryAsync } from 'expo-image-picker';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, AppState, VirtualizedList, Image, PanResponder, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Voice } from './Audio';
+import { TranscriptBlock, Voice } from './Audio';
 import { removeCached } from './files';
-import { mediaBytes, type Attachment, type Media, type Note } from './model';
+import { mediaBytes, type Attachment, type AudioPolicy, type Media, type Note } from './model';
 import { execute } from './native';
 import { Action, Button, Field, Icon, Reveal, Sheet, Txt, styles, useBack, useUI } from './ui';
 
@@ -15,8 +15,14 @@ const previewSource = (file: Attachment) => file.preview ? {uri: `data:image/jpe
 const source = (file: Attachment) => ({ uri: `data:${file.mime};base64,${file.data}` });
 export type ShowStory = (album: Media, index: number) => void;
 
-export function MediaBlock({ block, compact, showStory, note }: {
-  block: Media; compact?: boolean; showStory: ShowStory; note?: Note;
+export function MediaBlock({ block, compact, showStory, note, writable, onConvertAudioToText, onSetAudioPolicy }: {
+  block: Media;
+  compact?: boolean;
+  showStory: ShowStory;
+  note?: Note;
+  writable?: boolean;
+  onConvertAudioToText?: () => void;
+  onSetAudioPolicy?: (policy: AudioPolicy | null) => void;
 }) {
   const { t, c, sleepDays } = useUI();
   const [last, setLast] = useState(0);
@@ -26,6 +32,9 @@ export function MediaBlock({ block, compact, showStory, note }: {
     const now = Date.now();
     setLast(now);
     if (note?.id) void execute({ op: 'touchMedia', mediaId: block.id, noteId: note.id }).catch(() => {});
+  }
+  if (block.kind === 'transcript') {
+    return <TranscriptBlock block={block} compact={compact} />;
   }
   if (!block.files.length) return null;
   const cover = block.files[0];
@@ -61,7 +70,19 @@ export function MediaBlock({ block, compact, showStory, note }: {
     </Pressable>;
   }
   if (block.kind === 'audio') return <View style={{ opacity: sleeping ? 0.62 : 1 }}>
-    <Voice title={block.title} file={cover} peaks={block.peaks} transcript={block.transcript} noteId={note?.id} media={block} wake={wake} />
+    <Voice
+      title={block.title}
+      file={cover}
+      peaks={block.peaks}
+      transcript={block.transcript}
+      noteId={note?.id}
+      media={block}
+      noteModified={note?.modified}
+      writable={writable}
+      wake={wake}
+      onConvertAudioToText={onConvertAudioToText}
+      onSetAudioPolicy={onSetAudioPolicy}
+    />
   </View>;
   const open = (index: number) => { wake(); showStory(block, index); };
   if (compact) return <Pressable onPress={() => open(0)} accessibilityRole="button" style={[styles.row, { backgroundColor: c.wash, padding: 8, borderRadius: 16 }]}>

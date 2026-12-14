@@ -234,6 +234,48 @@ impl RichEditor {
         self.invalidate(window, cx, true);
     }
 
+    pub fn insert_dictated_text(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            return;
+        }
+        // Add a clean leading space when appending directly after non-whitespace text.
+        let needs_space = {
+            let pos = self.doc.selection.head;
+            if self.doc.selection.is_collapsed()
+                && let Some(Block::Text { runs, .. }) = self.doc.blocks.get(pos.block)
+            {
+                let proj = project_runs(runs, &self.lang);
+                let idx = pos.offset.min(proj.text.len());
+                proj.text[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| !ch.is_whitespace() && !matches!(ch, '(' | '[' | '"'))
+            } else {
+                false
+            }
+        };
+        let payload = if needs_space {
+            format!(" {cleaned}")
+        } else {
+            cleaned.to_owned()
+        };
+        let removed = self.doc.insert_text(&payload, &self.lang);
+        self.focus_handle.focus(window, cx);
+        self.invalidate(window, cx, true);
+        if !removed.is_empty() {
+            cx.emit(RichEditorEvent::RemoveMedia(removed));
+        }
+    }
+
     pub fn remove_media(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only {
             return;

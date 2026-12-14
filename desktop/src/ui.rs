@@ -46,6 +46,17 @@ pub fn btn(
         }))
 }
 
+pub fn tip_btn(
+    cx: &Cx,
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    tip: &'static str,
+    action: impl Fn(&mut Notebook, &mut Window, &mut Cx) + 'static,
+) -> Button {
+    btn(cx, id, content, action)
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+}
+
 #[derive(Clone, Copy)]
 pub struct Colors {
     pub paper: Rgba,
@@ -165,7 +176,7 @@ impl Notebook {
         let mut books = col().gap_1();
         for book in std::iter::once(None).chain(self.db.books.iter().map(Some)) {
             let selected = book.map(|b| b.id.clone());
-            let current = selected == self.selected && !self.agenda && !self.assistant;
+            let current = selected == self.selected && !self.agenda;
             let mut item = row().gap_3().w_full();
             if let Some(book) = book {
                 item = item
@@ -194,42 +205,19 @@ impl Notebook {
                 }),
             );
             if book.is_none() {
-                books = books
-                    .child(
-                        btn(
-                            cx,
-                            "nav-assistant",
-                            row()
-                                .gap_3()
-                                .w_full()
-                                .child(icon(I::Sparkles).text_color(if self.assistant {
-                                    c.red
-                                } else {
-                                    c.ink
-                                }))
-                                .child(div().flex_1().child(self.t("Asystent", "Assistant")))
-                                .child(self.caption("Ctrl J").text_size(px(11.))),
-                            |s, w, cx| s.open_assistant(w, cx),
+                books = books.child(
+                    row()
+                        .justify_between()
+                        .pl_2()
+                        .mt_3()
+                        .child(
+                            self.caption(self.t("Notatniki", "Notebooks"))
+                                .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .h(px(38.))
-                        .justify_start()
-                        .when(self.assistant, |b| {
-                            b.bg(c.paper).shadow_sm().font_weight(FontWeight::SEMIBOLD)
-                        }),
-                    )
-                    .child(
-                        row()
-                            .justify_between()
-                            .pl_2()
-                            .mt_3()
-                            .child(
-                                self.caption(self.t("Notatniki", "Notebooks"))
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(btn(cx, "add-book", icon(I::Plus), |s, w, cx| {
-                                s.show(Panel::Create, w, cx)
-                            })),
-                    );
+                        .child(btn(cx, "add-book", icon(I::Plus), |s, w, cx| {
+                            s.show(Panel::Create, w, cx)
+                        })),
+                );
             }
         }
         let footer = col()
@@ -288,9 +276,7 @@ impl Notebook {
     fn header(&self, cx: &Cx) -> Div {
         let c = self.colors();
         let book = self.active();
-        let name = if self.assistant {
-            self.t("Asystent", "Assistant")
-        } else if self.agenda {
+        let name = if self.agenda {
             self.t("Kalendarz", "Calendar")
         } else {
             book.map_or(self.t("Wszystkie", "All notes"), |b| b.name.as_str())
@@ -306,7 +292,7 @@ impl Notebook {
             })
             .text_color(c.dim),
         );
-        if let Some(book) = book.filter(|_| !self.agenda && !self.assistant) {
+        if let Some(book) = book.filter(|_| !self.agenda) {
             head = head.child(
                 btn(cx, "rename", title, |s, w, cx| {
                     if s.active().is_some_and(|b| !b.read_only) {
@@ -460,13 +446,67 @@ impl Render for Notebook {
             .on_mouse_move(cx.listener(|s, _, _, _| s.last_input = Instant::now()))
             .on_scroll(cx.listener(|s, _, _, _| s.last_input = Instant::now()));
         if self.sheet.is_some() {
+            self.sync_sheet_viewport(w);
+        }
+        let morph_active = self.sheet_morph.as_ref().is_some_and(|m| !m.is_done());
+        if morph_active {
+            w.request_animation_frame();
+        } else if self.sheet_morph.as_ref().is_some_and(|m| !m.opening) {
+            self.sheet_morph = None;
+        }
+        if let Some(session) = &self.sheet {
+            if let Some(morph) = &self.sheet_morph
+                && morph.opening
+                && (!morph.is_done() || !session.ready)
+            {
+                if let Some(d) = &self.draft {
+                    root = root.child(self.editor(d, w, cx));
+                }
+                return root.child(self.sheet_morph_overlay(morph, w, cx));
+            }
+            if session.embedded {
+                return root.bg(rgb(0xeeece9));
+            }
             return root
+                .bg(rgb(0xeeece9))
                 .justify_center()
                 .items_center()
-                .child(self.caption(self.t(
-                    "Kartka jest otwarta w osobnym oknie.",
-                    "Sheet open in a separate window.",
-                )));
+                .child(
+                col()
+                    .items_center()
+                    .gap_3()
+                    .p_6()
+                    .rounded(px(14.))
+                    .bg(rgb(0xfffefa))
+                    .border_1()
+                    .border_color(rgb(0xe5dfd8))
+                    .shadow_md()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x242120))
+                            .child(session.title.clone()),
+                    )
+                    .child(self.caption(self.t(
+                        "Kartka jest aktywna (na Wayland system wyświetla ją w dopasowanym oknie).",
+                        "Sheet is active (Wayland presents it in a matched window).",
+                    )))
+                    .child(
+                        btn(
+                            cx,
+                            "sheet-close-req",
+                            self.t("Zapisz i wróć", "Save and return"),
+                            |s, _, _| {
+                                if let Some(sess) = &s.sheet {
+                                    sess.send_command(json!({"type": "close"}));
+                                }
+                            },
+                        )
+                        .bg(rgb(0xf9eae5))
+                        .text_color(rgb(0xb44635))
+                        .font_weight(FontWeight::SEMIBOLD),
+                    ),
+            );
         }
         if let Some(d) = &self.draft {
             root = root.child(self.editor(d, w, cx));
@@ -474,20 +514,15 @@ impl Render for Notebook {
             if !self.collapsed {
                 root = root.child(self.sidebar(cx));
             }
-            let main_body = if self.assistant {
-                self.assistant_view(cx)
-            } else if self.agenda {
+            let main_body = if self.agenda {
                 self.agenda_view(cx)
             } else {
                 self.list(cx)
             };
-            let hide_header = self.assistant && self.chat.voice_open;
-            root = root.child(
-                col()
-                    .flex_1()
-                    .when(!hide_header, |col_el| col_el.child(self.header(cx)))
-                    .child(main_body),
-            );
+            root = root.child(col().flex_1().child(self.header(cx)).child(main_body));
+        }
+        if self.panel == Panel::None && self.draft.is_some() && self.emoji_picker.open {
+            root = root.child(self.emoji_popover(cx));
         }
         if self.panel != Panel::None {
             root = root.child(self.dialog(w, cx));
@@ -512,6 +547,12 @@ impl Render for Notebook {
                             .child(icon(I::X)),
                     ),
             );
+        }
+        if let Some(morph) = &self.sheet_morph
+            && !morph.opening
+            && !morph.is_done()
+        {
+            root = root.child(self.sheet_morph_overlay(morph, w, cx));
         }
         if self.busy.is_some() {
             root = root.child(

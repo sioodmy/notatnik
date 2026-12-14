@@ -5,16 +5,20 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.os.ParcelFileDescriptor
 import android.util.Base64
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -134,15 +138,39 @@ class NotatnikCoreModule : Module() {
         val outputFile = File(cacheDir, "pcm16k-${UUID.randomUUID()}.wav")
         try {
           inputFile.writeBytes(Base64.decode(base64Audio, Base64.DEFAULT))
-          val (monoSamples, srcRate) = decodeFileToMonoPcm16(inputFile)
-          val resampled = resamplePcm16To16k(monoSamples, srcRate)
-          writeWav16kMono(outputFile, resampled)
+          decodeFileToWav16kStreaming(inputFile, outputFile)
           promise.resolve(outputFile.absolutePath)
         } catch (err: Exception) {
           outputFile.delete()
           promise.reject("ERR_AUDIO", err.message ?: "Could not decode audio.", null)
         } finally {
           inputFile.delete()
+        }
+      }
+    }
+
+    AsyncFunction("compressAudioForSpeech") { inputPath: String, targetBitrate: Int, targetSampleRate: Int, promise: Promise ->
+      mediaWorker.execute {
+        val context = appContext.reactContext
+        if (context == null) {
+          promise.reject("ERR_AUDIO", "Missing Android context.", null)
+          return@execute
+        }
+        val srcFile = File(inputPath)
+        if (!srcFile.isFile) {
+          promise.reject("ERR_AUDIO", "Input audio file not found.", null)
+          return@execute
+        }
+        val cacheDir = File(context.cacheDir, "notatnik-stage").also { it.mkdirs() }
+        val outFile = File(cacheDir, "speech-${UUID.randomUUID()}.m4a")
+        try {
+          val safeRate = targetSampleRate.coerceIn(12000, 24000)
+          val safeBitrate = targetBitrate.coerceIn(12000, 48000)
+          transcodeToSpeechM4a(srcFile, outFile, safeRate, safeBitrate)
+          promise.resolve(outFile.absolutePath)
+        } catch (err: Exception) {
+          outFile.delete()
+          promise.reject("ERR_AUDIO", err.message ?: "Could not compress audio.", null)
         }
       }
     }
@@ -168,7 +196,47 @@ class NotatnikCoreModule : Module() {
     return file
   }
 
-  private fun decodeFileToMonoPcm16(file: File): Pair<ShortArray, Int> {
+  /**
+   * Stream-decodes any MediaExtractor-supported audio file directly to a 16 kHz mono PCM16 WAV
+   * without buffering the full recording in JVM memory (handles multi-hour lectures safely).
+   */
+  private fun decodeFileToWav16kStreaming(inputFile: File, outputFile: File) {
+    val headerPlaceholder = ByteArray(44)
+    var totalOutSamples = 0L
+    BufferedOutputStream(FileOutputStream(outputFile), 64 * 1024).use { bos ->
+      bos.write(headerPlaceholder)
+      streamResampledMonoPcm(inputFile, 16000) { pcmBytes, len ->
+        bos.write(pcmBytes, 0, len)
+        totalOutSamples += len / 2
+      }
+      bos.flush()
+    }
+    require(totalOutSamples > 0L) { "Empty audio stream." }
+    val dataBytes = (totalOutSamples * 2L).coerceAtMost(Int.MAX_VALUE.toLong() - 36L).toInt()
+    val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+    header.put("RIFF".toByteArray(Charsets.US_ASCII))
+    header.putInt(36 + dataBytes)
+    header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
+    header.putInt(16)
+    header.putShort(1) // PCM
+    header.putShort(1) // mono
+    header.putInt(16000)
+    header.putInt(32000)
+    header.putShort(2)
+    header.putShort(16)
+    header.put("data".toByteArray(Charsets.US_ASCII))
+    header.putInt(dataBytes)
+    RandomAccessFile(outputFile, "rw").use { raf ->
+      raf.seek(0)
+      raf.write(header.array())
+    }
+  }
+
+  private fun streamResampledMonoPcm(
+    file: File,
+    dstRate: Int,
+    onChunk: (ByteArray, Int) -> Unit,
+  ) {
     val extractor = MediaExtractor()
     try {
       extractor.setDataSource(file.absolutePath)
@@ -186,7 +254,7 @@ class NotatnikCoreModule : Module() {
       require(trackIdx >= 0 && format != null) { "No audio track found." }
       extractor.selectTrack(trackIdx)
       val mime = format.getString(MediaFormat.KEY_MIME)!!
-      var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 16000
+      var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else dstRate
       var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
 
       val codec = MediaCodec.createDecoderByType(mime)
@@ -194,9 +262,13 @@ class NotatnikCoreModule : Module() {
         codec.configure(format, null, null, 0)
         codec.start()
         val info = MediaCodec.BufferInfo()
-        val out = ByteArrayOutputStream(64 * 1024)
         var inputDone = false
         var outputDone = false
+        var fracPos = 0.0
+        var prevSample = 0.0
+        var hasPrev = false
+        var outScratch = ByteArray(16 * 1024)
+
         while (!outputDone) {
           if (!inputDone) {
             val inIdx = codec.dequeueInputBuffer(10_000)
@@ -217,10 +289,10 @@ class NotatnikCoreModule : Module() {
             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
               val outFmt = codec.outputFormat
               if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                sampleRate = max(8000, outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE))
               }
               if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                channels = max(1, outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
               }
             }
             outIdx >= 0 -> {
@@ -228,9 +300,53 @@ class NotatnikCoreModule : Module() {
               if (outBuf != null && info.size > 0) {
                 outBuf.position(info.offset)
                 outBuf.limit(info.offset + info.size)
-                val chunk = ByteArray(info.size)
-                outBuf.get(chunk)
-                out.write(chunk)
+                val raw = ByteArray(info.size)
+                outBuf.get(raw)
+                val ch = max(1, channels)
+                val frames = raw.size / (2 * ch)
+                if (frames > 0) {
+                  val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                  val mono = ShortArray(frames)
+                  for (i in 0 until frames) {
+                    var sum = 0
+                    for (c in 0 until ch) sum += bb.short.toInt()
+                    mono[i] = (sum / ch).toShort()
+                  }
+                  if (sampleRate == dstRate) {
+                    val needed = frames * 2
+                    if (outScratch.size < needed) outScratch = ByteArray(needed)
+                    val outBb = ByteBuffer.wrap(outScratch, 0, needed).order(ByteOrder.LITTLE_ENDIAN)
+                    for (s in mono) outBb.putShort(s)
+                    onChunk(outScratch, needed)
+                  } else {
+                    val step = sampleRate.toDouble() / dstRate.toDouble()
+                    if (!hasPrev) {
+                      prevSample = mono[0].toDouble()
+                      hasPrev = true
+                    }
+                    val estOut = ((frames / step) + 8).toInt() * 2
+                    if (outScratch.size < estOut) outScratch = ByteArray(estOut)
+                    var written = 0
+                    val limit = frames.toDouble()
+                    while (fracPos < limit) {
+                      val idx = kotlin.math.floor(fracPos).toInt()
+                      val frac = fracPos - idx
+                      val s0 = if (idx < 0) prevSample else mono[idx].toDouble()
+                      val s1 = if (idx + 1 < frames) mono[idx + 1].toDouble() else mono[frames - 1].toDouble()
+                      val v = (s0 + (s1 - s0) * frac).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                      if (written + 2 > outScratch.size) {
+                        outScratch = outScratch.copyOf(outScratch.size * 2)
+                      }
+                      outScratch[written] = (v.toInt() and 0xff).toByte()
+                      outScratch[written + 1] = ((v.toInt() ushr 8) and 0xff).toByte()
+                      written += 2
+                      fracPos += step
+                    }
+                    fracPos -= limit
+                    prevSample = mono[frames - 1].toDouble()
+                    if (written > 0) onChunk(outScratch, written)
+                  }
+                }
               }
               codec.releaseOutputBuffer(outIdx, false)
               if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
@@ -239,19 +355,6 @@ class NotatnikCoreModule : Module() {
             }
           }
         }
-        val raw = out.toByteArray()
-        val ch = max(1, channels)
-        val totalFrames = raw.size / (2 * ch)
-        val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
-        val mono = ShortArray(totalFrames)
-        for (i in 0 until totalFrames) {
-          var sum = 0
-          for (c in 0 until ch) {
-            sum += bb.short.toInt()
-          }
-          mono[i] = (sum / ch).toShort()
-        }
-        return Pair(mono, max(8000, sampleRate))
       } finally {
         try { codec.stop() } catch (_: Exception) {}
         codec.release()
@@ -261,43 +364,88 @@ class NotatnikCoreModule : Module() {
     }
   }
 
-  private fun resamplePcm16To16k(mono: ShortArray, srcRate: Int): ShortArray {
-    if (mono.isEmpty() || srcRate == 16000) return mono
-    val ratio = srcRate.toDouble() / 16000.0
-    val outLen = max(1, (mono.size / ratio).roundToInt())
-    val out = ShortArray(outLen)
-    for (i in 0 until outLen) {
-      val pos = i * ratio
-      val idx = min(pos.toInt(), mono.size - 1)
-      val next = min(idx + 1, mono.size - 1)
-      val frac = pos - idx
-      val v = mono[idx] + (mono[next] - mono[idx]) * frac
-      out[i] = v.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+  private fun transcodeToSpeechM4a(inputFile: File, outputFile: File, sampleRate: Int, bitrate: Int) {
+    val encFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
+      setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+      setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+      setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
     }
-    return out
-  }
+    val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+    val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    var muxerTrack = -1
+    var muxerStarted = false
+    val outInfo = MediaCodec.BufferInfo()
+    var ptsSamples = 0L
 
-  private fun writeWav16kMono(file: File, samples: ShortArray) {
-    val dataBytes = samples.size * 2
-    val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-    header.put("RIFF".toByteArray(Charsets.US_ASCII))
-    header.putInt(36 + dataBytes)
-    header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
-    header.putInt(16)
-    header.putShort(1) // PCM
-    header.putShort(1) // mono
-    header.putInt(16000)
-    header.putInt(32000)
-    header.putShort(2)
-    header.putShort(16)
-    header.put("data".toByteArray(Charsets.US_ASCII))
-    header.putInt(dataBytes)
+    fun drainEncoder(endOfStream: Boolean) {
+      var idleSpins = 0
+      while (true) {
+        val outIdx = encoder.dequeueOutputBuffer(outInfo, if (endOfStream) 10_000 else 0)
+        when {
+          outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+            if (!endOfStream || ++idleSpins > 200) break
+          }
+          outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+            idleSpins = 0
+            if (!muxerStarted) {
+              muxerTrack = muxer.addTrack(encoder.outputFormat)
+              muxer.start()
+              muxerStarted = true
+            }
+          }
+          outIdx >= 0 -> {
+            idleSpins = 0
+            val encodedBuf = encoder.getOutputBuffer(outIdx)
+            if (encodedBuf != null && outInfo.size > 0 && muxerStarted &&
+                (outInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+              encodedBuf.position(outInfo.offset)
+              encodedBuf.limit(outInfo.offset + outInfo.size)
+              muxer.writeSampleData(muxerTrack, encodedBuf, outInfo)
+            }
+            encoder.releaseOutputBuffer(outIdx, false)
+            if ((outInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+          }
+        }
+      }
+    }
 
-    val pcm = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN)
-    for (s in samples) pcm.putShort(s)
-    FileOutputStream(file).use { fos ->
-      fos.write(header.array())
-      fos.write(pcm.array())
+    try {
+      encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+      encoder.start()
+      streamResampledMonoPcm(inputFile, sampleRate) { pcmBytes, len ->
+        var offset = 0
+        while (offset < len) {
+          val inIdx = encoder.dequeueInputBuffer(10_000)
+          if (inIdx >= 0) {
+            val inBuf = encoder.getInputBuffer(inIdx)!!
+            inBuf.clear()
+            val take = min(len - offset, inBuf.capacity())
+            inBuf.put(pcmBytes, offset, take)
+            val ptsUs = (ptsSamples * 1_000_000L) / sampleRate
+            encoder.queueInputBuffer(inIdx, 0, take, ptsUs, 0)
+            ptsSamples += take / 2
+            offset += take
+          }
+          drainEncoder(false)
+        }
+      }
+      var eosSent = false
+      for (attempt in 0 until 50) {
+        val eosIdx = encoder.dequeueInputBuffer(10_000)
+        if (eosIdx >= 0) {
+          val ptsUs = (ptsSamples * 1_000_000L) / sampleRate
+          encoder.queueInputBuffer(eosIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+          eosSent = true
+          break
+        }
+        drainEncoder(false)
+      }
+      if (eosSent) drainEncoder(true)
+    } finally {
+      try { encoder.stop() } catch (_: Exception) {}
+      encoder.release()
+      try { if (muxerStarted) muxer.stop() } catch (_: Exception) {}
+      muxer.release()
     }
   }
 }

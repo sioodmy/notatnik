@@ -77,7 +77,23 @@ impl Notebook {
     pub fn jump(&mut self, target: &Hit, w: &mut Window, cx: &mut Cx) {
         if let Some(note) = self.note(&target.id).cloned() {
             self.dismiss(w, cx);
+            let marker_sheet = target.media_id.as_ref().and_then(|mid| {
+                note.media
+                    .iter()
+                    .find(|m| m.id == *mid && m.kind == "sheet")
+                    .cloned()
+            });
             self.edit(note, Some(target.line), w, cx);
+            if let Some(sheet_block) = marker_sheet {
+                self.open_sheet_at(
+                    Some(sheet_block),
+                    target.marker_id.clone(),
+                    target.marker_y,
+                    w,
+                    cx,
+                );
+                return;
+            }
             if target.line > 0
                 && let Some(d) = &self.draft
             {
@@ -90,6 +106,11 @@ impl Notebook {
     }
 
     pub fn edit(&mut self, note: Note, line: Option<usize>, w: &mut Window, cx: &mut Cx) {
+        self.emoji_picker.close();
+        if matches!(self.mic_mode, MicUiMode::Recording(_)) {
+            self.sound(audio::Action::Stop);
+        }
+        self.mic_mode = MicUiMode::Idle;
         let read_only = !self.writable(&note.book_id);
         let title = input(
             &note.title,
@@ -98,7 +119,7 @@ impl Notebook {
             w,
             cx,
         );
-        let emoji = input(&note.emoji, "＋", false, w, cx);
+        let emoji = note.emoji.clone();
         let placeholder = self.t("Zacznij pisać…", "Start writing…");
         let lang = self.db.settings.language.clone();
         let body = cx.new(|cx| RichEditor::new(&note.body, placeholder, &lang, read_only, w, cx));
@@ -161,23 +182,27 @@ impl Notebook {
         }
         let mut note = draft.original.clone();
         let title = draft.title.read(cx).value();
-        let emoji = draft.emoji.read(cx).value();
         let body = draft.body.read(cx).value_ref();
         if note.body == body
-            && note.emoji == emoji.as_str()
+            && note.emoji == draft.emoji
             && note.title == title.as_str()
             && !draft.media_changed
         {
             return None;
         }
         note.body = body;
-        note.emoji = emoji.to_string();
+        note.emoji = draft.emoji.clone();
         note.title = title.to_string();
         note.media = draft.media.clone();
         Some(note)
     }
 
     pub fn finish(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.emoji_picker.close();
+        if matches!(self.mic_mode, MicUiMode::Recording(_)) {
+            self.sound(audio::Action::Stop);
+        }
+        self.mic_mode = MicUiMode::Idle;
         if self.live_sent.is_some() {
             self.finish_after_live = true;
             return;
@@ -326,7 +351,9 @@ impl Notebook {
         let mut head = row()
             .gap_2()
             .mb_2()
-            .child(div().text_size(px(22.)).child(note.emoji.clone()))
+            .when(!note.emoji.is_empty(), |h| {
+                h.child(div().text_size(px(22.)).child(note.emoji.clone()))
+            })
             .child(
                 div()
                     .flex_1()
@@ -507,6 +534,310 @@ impl Notebook {
             }))
     }
 
+    fn mic_toolbar_control(&self, cx: &Cx) -> AnyElement {
+        let c = self.colors();
+        let dark = self.db.settings.theme == "dark";
+        let dictate_accent = if dark { rgb(0x88a4ff) } else { rgb(0x4a66e0) };
+        let dictate_tint = if dark { rgb(0x232a45) } else { rgb(0xedf1ff) };
+
+        match self.mic_mode {
+            MicUiMode::Idle => tip_btn(
+                cx,
+                "audio",
+                ui::icon(I::Mic),
+                self.t("Głosówka lub dyktowanie", "Voice note or dictation"),
+                |s, _, _| {
+                    s.mic_mode = MicUiMode::Picker;
+                },
+            )
+            .size(px(32.))
+            .px_0()
+            .rounded(px(9.))
+            .hover(|b| b.bg(c.wash).text_color(c.ink))
+            .into_any_element(),
+
+            MicUiMode::Picker => row()
+                .h(px(34.))
+                .px(px(4.))
+                .gap(px(3.))
+                .rounded_full()
+                .bg(c.wash)
+                .border_1()
+                .border_color(c.line)
+                .shadow_sm()
+                .child(
+                    tip_btn(
+                        cx,
+                        "mic-pick-voice",
+                        row()
+                            .gap(px(5.))
+                            .child(icon(I::AudioLines).size(px(15.)).text_color(c.red))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.ink)
+                                    .child(self.t("Głosówka", "Voice")),
+                            ),
+                        self.t("Nagraj głosówkę do notatki", "Record a voice note"),
+                        |s, _, _| {
+                            s.mic_mode = MicUiMode::Recording(MicCaptureKind::Voice);
+                            s.sound(audio::Action::Record);
+                        },
+                    )
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded_full()
+                    .bg(c.paper)
+                    .shadow_xs(),
+                )
+                .child(
+                    tip_btn(
+                        cx,
+                        "mic-pick-dictate",
+                        row()
+                            .gap(px(5.))
+                            .child(icon(I::Speech).size(px(15.)).text_color(dictate_accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.ink)
+                                    .child(self.t("Dyktuj", "Dictate")),
+                            ),
+                        self.t("Dyktuj tekst w miejsce kursora", "Dictate text at cursor"),
+                        |s, _, _| {
+                            s.mic_mode = MicUiMode::Recording(MicCaptureKind::Dictate);
+                            s.sound(audio::Action::Record);
+                        },
+                    )
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded_full()
+                    .bg(c.paper)
+                    .shadow_xs(),
+                )
+                .child(
+                    tip_btn(
+                        cx,
+                        "mic-pick-file",
+                        icon(I::Paperclip).size(px(14.)),
+                        self.t("Dodaj plik audio", "Attach audio file"),
+                        |s, w, cx| {
+                            s.mic_mode = MicUiMode::Idle;
+                            s.pick_file(Effect::Attach, w, cx);
+                        },
+                    )
+                    .size(px(26.))
+                    .px_0()
+                    .rounded_full()
+                    .text_color(c.dim),
+                )
+                .child(
+                    tip_btn(
+                        cx,
+                        "mic-pick-close",
+                        icon(I::X).size(px(14.)),
+                        self.t("Zamknij", "Close"),
+                        |s, _, _| s.mic_mode = MicUiMode::Idle,
+                    )
+                    .size(px(26.))
+                    .px_0()
+                    .rounded_full()
+                    .text_color(c.dim),
+                )
+                .into_any_element(),
+
+            MicUiMode::Recording(kind) => {
+                let is_voice = kind == MicCaptureKind::Voice;
+                let accent = if is_voice { c.red } else { dictate_accent };
+                let surface = if is_voice { c.peach } else { dictate_tint };
+                let secs = self.player.position as u32;
+                let mut eq = row().h(px(20.)).gap(px(2.)).items_center();
+                let bar_count = 14usize;
+                let bars = &self.player.live_bars;
+                let start = bars.len().saturating_sub(bar_count);
+                for i in 0..bar_count {
+                    let level = bars.get(start + i).copied().unwrap_or(0.08);
+                    let h = if self.player.paused {
+                        3.5
+                    } else {
+                        3.5 + level.clamp(0.0, 1.0) * 14.5
+                    };
+                    eq = eq.child(
+                        div()
+                            .w(px(2.5))
+                            .h(px(h))
+                            .rounded_full()
+                            .bg(accent.opacity(if self.player.paused { 0.35 } else { 0.85 })),
+                    );
+                }
+
+                let mut capsule = row()
+                    .h(px(34.))
+                    .px(px(6.))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(surface)
+                    .border_1()
+                    .border_color(accent.opacity(0.35))
+                    .shadow_sm()
+                    .child(
+                        div()
+                            .ml(px(3.))
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(if self.player.paused { c.dim } else { accent }),
+                    )
+                    .child(
+                        tip_btn(
+                            cx,
+                            "mic-switch-mode",
+                            icon(if is_voice { I::AudioLines } else { I::Speech })
+                                .size(px(15.))
+                                .text_color(accent),
+                            if is_voice {
+                                self.t(
+                                    "Tryb: Głosówka (kliknij, aby przełączyć na dyktowanie)",
+                                    "Mode: Voice note (click to switch to dictation)",
+                                )
+                            } else {
+                                self.t(
+                                    "Tryb: Dyktowanie (kliknij, aby przełączyć na głosówkę)",
+                                    "Mode: Dictation (click to switch to voice note)",
+                                )
+                            },
+                            |s, _, _| {
+                                if let MicUiMode::Recording(cur) = s.mic_mode {
+                                    s.mic_mode = MicUiMode::Recording(match cur {
+                                        MicCaptureKind::Voice => MicCaptureKind::Dictate,
+                                        MicCaptureKind::Dictate => MicCaptureKind::Voice,
+                                    });
+                                }
+                            },
+                        )
+                        .size(px(24.))
+                        .px_0()
+                        .rounded_full()
+                        .bg(c.paper.opacity(0.7)),
+                    )
+                    .child(eq)
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.ink)
+                            .child(transcript::format_duration(secs)),
+                    );
+
+                if is_voice && secs >= 180 {
+                    let (_, kbps) = audio::speech_profile_for_duration(u64::from(secs));
+                    capsule = capsule.child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(c.paper.opacity(0.75))
+                            .text_size(px(10.5))
+                            .text_color(c.dim)
+                            .child(format!("{kbps}k")),
+                    );
+                }
+
+                capsule
+                    .child(
+                        tip_btn(
+                            cx,
+                            "mic-pause",
+                            icon(if self.player.paused {
+                                I::Play
+                            } else {
+                                I::Pause
+                            })
+                            .size(px(14.)),
+                            if self.player.paused {
+                                self.t("Wznów nagrywanie", "Resume recording")
+                            } else {
+                                self.t("Wstrzymaj nagrywanie", "Pause recording")
+                            },
+                            |s, _, _| s.sound(audio::Action::PauseRecording),
+                        )
+                        .size(px(26.))
+                        .px_0()
+                        .rounded_full()
+                        .bg(c.paper.opacity(0.8))
+                        .text_color(c.ink),
+                    )
+                    .child(
+                        tip_btn(
+                            cx,
+                            "mic-cancel",
+                            icon(I::Trash).size(px(14.)),
+                            self.t("Odrzuć nagranie", "Discard recording"),
+                            |s, _, _| {
+                                s.sound(audio::Action::Stop);
+                                s.mic_mode = MicUiMode::Idle;
+                            },
+                        )
+                        .size(px(26.))
+                        .px_0()
+                        .rounded_full()
+                        .text_color(c.dim),
+                    )
+                    .child(
+                        tip_btn(
+                            cx,
+                            "mic-finish",
+                            icon(I::Check).size(px(15.)).text_color(rgb(0xffffff)),
+                            if is_voice {
+                                self.t("Zakończ i wstaw głosówkę", "Finish and insert voice note")
+                            } else {
+                                self.t("Zakończ i wstaw tekst", "Finish and insert dictated text")
+                            },
+                            move |s, _, _| {
+                                if is_voice {
+                                    s.sound(audio::Action::Finish);
+                                } else {
+                                    s.sound(audio::Action::FinishDictate);
+                                }
+                            },
+                        )
+                        .size(px(26.))
+                        .px_0()
+                        .rounded_full()
+                        .bg(accent),
+                    )
+                    .into_any_element()
+            }
+
+            MicUiMode::TranscribingDictation(_) => {
+                let status_text = match &self.whisper_state {
+                    whisper::WhisperState::Downloading { progress, .. } => {
+                        format!("Whisper {progress}%…")
+                    }
+                    _ => self.t("Dyktowanie…", "Dictating…").into(),
+                };
+                row()
+                    .h(px(34.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(dictate_tint)
+                    .border_1()
+                    .border_color(dictate_accent.opacity(0.35))
+                    .child(icon(I::Speech).size(px(15.)).text_color(dictate_accent))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.ink)
+                            .child(status_text),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
     fn toolbar(&self, draft: &Draft, cx: &Cx) -> Div {
         let c = self.colors();
         let editor = draft.body.read(cx);
@@ -515,92 +846,149 @@ impl Notebook {
         let has_date = editor.date_at_cursor().is_some();
 
         let mut bar = row()
-            .gap_1()
+            .gap(px(3.))
             .flex_wrap()
             .text_color(c.dim)
             .pb_2()
             .border_b_1()
             .border_color(c.line);
 
-        for (id, icon_name, mark, active) in [
-            ("fmt-bold", I::Bold, Mark::Bold, marks.bold),
-            ("fmt-italic", I::Italic, Mark::Italic, marks.italic),
-            ("fmt-strike", I::Strikethrough, Mark::Strike, marks.strike),
+        for (id, icon_name, tip, mark, active) in [
+            (
+                "fmt-bold",
+                I::Bold,
+                self.t("Pogrubienie (Ctrl+B)", "Bold (Ctrl+B)"),
+                Mark::Bold,
+                marks.bold,
+            ),
+            (
+                "fmt-italic",
+                I::Italic,
+                self.t("Kursywa (Ctrl+I)", "Italic (Ctrl+I)"),
+                Mark::Italic,
+                marks.italic,
+            ),
+            (
+                "fmt-strike",
+                I::Strikethrough,
+                self.t(
+                    "Przekreślenie (Ctrl+Shift+X)",
+                    "Strikethrough (Ctrl+Shift+X)",
+                ),
+                Mark::Strike,
+                marks.strike,
+            ),
         ] {
             bar = bar.child(
-                btn(cx, id, ui::icon(icon_name), move |s, w, cx| {
+                tip_btn(cx, id, ui::icon(icon_name), tip, move |s, w, cx| {
                     if let Some(d) = s.draft.as_ref().filter(|d| !d.read_only) {
                         d.body.update(cx, |ed, cx| ed.toggle_mark(mark, w, cx));
                     }
                 })
-                .when(active, |b| b.bg(c.peach).text_color(c.red)),
+                .size(px(32.))
+                .px_0()
+                .rounded(px(9.))
+                .when(active, |b| b.bg(c.peach).text_color(c.red))
+                .when(!active, |b| b.hover(|s| s.bg(c.wash).text_color(c.ink))),
             );
         }
 
-        bar = bar.child(div().mx_1().h(px(18.)).w(px(1.)).bg(c.line));
+        bar = bar.child(div().mx(px(4.)).h(px(16.)).w(px(1.)).bg(c.line));
 
-        for (id, icon_name, target, active) in [
+        for (id, icon_name, tip, target, active) in [
             (
                 "fmt-heading",
                 I::Heading2,
+                self.t("Nagłówek", "Heading"),
                 BlockKind::Heading,
                 block_kind == Some(BlockKind::Heading),
             ),
             (
                 "fmt-bullet",
                 I::List,
+                self.t("Lista punktowana", "Bullet list"),
                 BlockKind::Bullet,
                 block_kind == Some(BlockKind::Bullet),
             ),
             (
                 "fmt-task",
                 I::ListChecks,
+                self.t("Lista zadań", "Checklist"),
                 BlockKind::Task { checked: false },
                 matches!(block_kind, Some(BlockKind::Task { .. })),
             ),
         ] {
             bar = bar.child(
-                btn(cx, id, ui::icon(icon_name), move |s, w, cx| {
+                tip_btn(cx, id, ui::icon(icon_name), tip, move |s, w, cx| {
                     if let Some(d) = s.draft.as_ref().filter(|d| !d.read_only) {
                         d.body
                             .update(cx, |ed, cx| ed.toggle_block_kind(target, w, cx));
                     }
                 })
-                .when(active, |b| b.bg(c.peach).text_color(c.red)),
+                .size(px(32.))
+                .px_0()
+                .rounded(px(9.))
+                .when(active, |b| b.bg(c.peach).text_color(c.red))
+                .when(!active, |b| b.hover(|s| s.bg(c.wash).text_color(c.ink))),
             );
         }
 
-        bar.child(div().mx_1().h(px(18.)).w(px(1.)).bg(c.line))
-            .child(btn(
-                cx,
-                "sheet",
-                label(I::Pencil, self.t("Kartka", "Sheet")),
-                |s, w, cx| s.open_sheet(None, w, cx),
-            ))
+        bar.child(div().mx(px(4.)).h(px(16.)).w(px(1.)).bg(c.line))
             .child(
-                btn(
+                tip_btn(
+                    cx,
+                    "sheet",
+                    ui::icon(I::PenTool),
+                    self.t("Kartka", "Sheet"),
+                    |s, w, cx| s.open_sheet(None, w, cx),
+                )
+                .size(px(32.))
+                .px_0()
+                .rounded(px(9.))
+                .hover(|b| b.bg(c.wash).text_color(c.ink)),
+            )
+            .child(
+                tip_btn(
                     cx,
                     "date",
-                    label(I::CalendarDays, self.t("Data", "Date")),
+                    ui::icon(I::CalendarDays),
+                    self.t("Data i powtarzanie", "Date & repeat"),
                     |s, w, cx| s.open_date(None, w, cx),
                 )
-                .when(has_date, |b| b.bg(c.peach).text_color(c.red)),
+                .size(px(32.))
+                .px_0()
+                .rounded(px(9.))
+                .when(has_date, |b| b.bg(c.peach).text_color(c.red))
+                .when(!has_date, |b| b.hover(|s| s.bg(c.wash).text_color(c.ink))),
             )
-            .child(btn(
-                cx,
-                "album",
-                label(I::Image, self.t("Album", "Album")),
-                |s, w, cx| s.media_editor(None, true, w, cx),
-            ))
-            .child(btn(
-                cx,
-                "audio",
-                label(I::Mic, self.t("Głosówka", "Voice")),
-                |s, w, cx| s.media_editor(None, false, w, cx),
-            ))
-            .child(btn(cx, "pdf", label(I::FileText, "PDF"), |s, w, cx| {
-                s.pick_file(Effect::AttachPdf, w, cx)
-            }))
+            .child(
+                tip_btn(
+                    cx,
+                    "album",
+                    ui::icon(I::Image),
+                    self.t("Album zdjęć", "Photo album"),
+                    |s, w, cx| s.media_editor(None, true, w, cx),
+                )
+                .size(px(32.))
+                .px_0()
+                .rounded(px(9.))
+                .hover(|b| b.bg(c.wash).text_color(c.ink)),
+            )
+            .child(
+                tip_btn(
+                    cx,
+                    "pdf",
+                    ui::icon(I::FileText),
+                    self.t("Dokument PDF", "PDF document"),
+                    |s, w, cx| s.pick_file(Effect::AttachPdf, w, cx),
+                )
+                .size(px(32.))
+                .px_0()
+                .rounded(px(9.))
+                .hover(|b| b.bg(c.wash).text_color(c.ink)),
+            )
+            .child(div().mx(px(4.)).h(px(16.)).w(px(1.)).bg(c.line))
+            .child(self.mic_toolbar_control(cx))
     }
 
     pub fn editor(&self, draft: &Draft, _w: &Window, cx: &Cx) -> Div {
@@ -702,42 +1090,65 @@ impl Notebook {
             content = content.child(self.toolbar(draft, cx));
         }
 
-        let title_row = row()
-            .gap_2()
-            .mb_3()
-            .items_center()
-            .child(
+        let mut title_row = row().gap_2().mb_3().items_center();
+        if !frozen || !draft.emoji.is_empty() {
+            let picker_open = self.emoji_picker.open;
+            let bounds_cell = self.emoji_picker.trigger_bounds.clone();
+            let trigger_content = if draft.emoji.is_empty() {
+                icon(I::FaceSlightlySmilingPlus)
+                    .size(px(21.))
+                    .text_color(if picker_open { c.ink } else { c.dim })
+                    .into_any_element()
+            } else {
                 div()
-                    .w(px(44.))
-                    .h(px(44.))
-                    .rounded_lg()
-                    .when(!frozen, |d| d.hover(|s| s.bg(c.wash)))
-                    .child(
-                        Input::new(&draft.emoji)
-                            .appearance(false)
-                            .readonly(frozen)
-                            .h(px(44.))
-                            .px_0()
-                            .py_0()
-                            .text_size(px(26.))
-                            .line_height(px(36.))
-                            .text_center()
-                            .aria_label("Emoji"),
-                    ),
-            )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&draft.title)
-                        .appearance(false)
-                        .readonly(frozen)
-                        .h(px(44.))
-                        .px_0()
-                        .py_0()
-                        .text_size(px(28.))
-                        .line_height(px(38.))
-                        .font_weight(FontWeight::BOLD),
-                ),
+                    .text_size(px(28.))
+                    .line_height(px(32.))
+                    .child(draft.emoji.clone())
+                    .into_any_element()
+            };
+            let trigger = div()
+                .id("note-emoji-trigger")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(44.))
+                .h(px(44.))
+                .rounded(px(10.))
+                .when(!frozen, |d| {
+                    d.cursor_pointer()
+                        .when(picker_open, |d| d.bg(c.wash))
+                        .when(!picker_open, |d| d.hover(|s| s.bg(c.wash)))
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.last_input = Instant::now();
+                            s.toggle_emoji_picker(w, cx);
+                            cx.notify();
+                        }))
+                })
+                .child(trigger_content);
+            title_row = title_row.child(
+                div()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(&b) = bounds.first() {
+                            bounds_cell.set(Some(b));
+                        }
+                    })
+                    .child(trigger),
             );
+        }
+        title_row = title_row.child(
+            div().flex_1().min_w_0().child(
+                Input::new(&draft.title)
+                    .appearance(false)
+                    .readonly(frozen)
+                    .h(px(44.))
+                    .px_0()
+                    .py_0()
+                    .text_size(px(28.))
+                    .line_height(px(38.))
+                    .font_weight(FontWeight::BOLD),
+            ),
+        );
 
         let body_entity = draft.body.clone();
         let body_state = body_entity.read(cx);

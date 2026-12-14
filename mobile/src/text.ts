@@ -98,3 +98,12 @@ export function insertBlock(text: string, range: Range, id: string) {
   const after = right.startsWith('\n') ? '' : '\n';
   return insert(text, range, `${before}!{${id}}${after}`);
 }
+
+export function cleanWhisperTranscript(raw: string): string {
+  return raw
+    .split('\n')
+    .map(line => line.replace(/^\[[^\]]*-->[^\]]*\]\s*/, '').trim())
+    .filter(line => line && !/^[\[(](?:BLANK_AUDIO|SILENCE)[\])]$/i.test(line))
+    .join(' ')
+    .trim();
+}

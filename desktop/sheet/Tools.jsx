@@ -85,6 +85,7 @@ function Icon({ name }) {
 export function Tools({
   api,
   onMath,
+  onAddMarker,
   mathMode,
   setMathMode,
   magicMode,
@@ -412,6 +413,17 @@ export function Tools({
               >
                 ƒ Obliczenie…
               </button>
+              {onAddMarker && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    open(null);
+                    onAddMarker();
+                  }}
+                >
+                  § Znacznik w spisie treści (B)
+                </button>
+              )}
               <button type="button" onClick={() => tool('text')}>
                 Tekst
               </button>

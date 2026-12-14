@@ -90,7 +90,7 @@ pub fn render_page_image(
     }
 }
 
-/// Render a compact JPEG thumbnail (<= 24 KiB) of page 1 for inline note & chat cards.
+/// Render a compact JPEG thumbnail (<= 24 KiB) of page 1 for inline note cards.
 pub fn render_cover_thumbnail(pdf_bytes: &[u8]) -> Option<Vec<u8>> {
     let bytes = Arc::new(pdf_bytes.to_vec());
     catch_unwind(AssertUnwindSafe(move || {

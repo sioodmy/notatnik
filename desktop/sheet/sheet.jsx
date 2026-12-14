@@ -14,6 +14,21 @@ import {
 import '@excalidraw/excalidraw/index.css';
 import './sheet.css';
 import { Tools } from './Tools.jsx';
+import { TocSidebar, CanvasMarkerPins, MarkerQuickJump } from './TocSidebar.jsx';
+import { PdfDrawer } from './PdfDrawer.jsx';
+import {
+  MARKER_COLORS,
+  ancestorIds,
+  buildMarkerTree,
+  createMarker,
+  deleteMarker,
+  findActiveMarkerId,
+  indentMarker,
+  moveMarkerRelative,
+  normalizeMarkers,
+  outdentMarker,
+  updateMarker,
+} from './markers.js';
 import { formulaImage, previewSourceSvg, refreshMathCardFiles } from './formula.js';
 import { attachPen, triggerRedo, triggerUndo } from './pen.js';
 import { createOcrAnimator } from './ocr_animator.js';
@@ -287,10 +302,28 @@ async function pasteImages(api, images, byteLimit) {
 }
 
 function Worksheet({ bridge, initial }) {
+  const initialMarkers = useMemo(() => normalizeMarkers(initial.scene.markers), [initial.scene]);
   const [advanced, setAdvanced] = useState(false);
   const [api, setApi] = useState(null);
   const [title, setTitle] = useState(initial.title);
   const [paperStyle, setPaperStyle] = useState(initial.scene.paper || 'dots');
+  const [markers, setMarkers] = useState(initialMarkers);
+  const [tocOpen, setTocOpen] = useState(
+    () => initialMarkers.length > 0 || Boolean(initial.focusMarkerId),
+  );
+  const [collapsedIds, setCollapsedIds] = useState(() => new Set());
+  const [editingMarkerId, setEditingMarkerId] = useState(null);
+  const [pinMode, setPinMode] = useState(false);
+  const [flashMarkerId, setFlashMarkerId] = useState(null);
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false);
+  const [pdfOpen, setPdfOpen] = useState(false);
+  const [pdfDoc, setPdfDoc] = useState(null);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfError, setPdfError] = useState('');
+  const [pdfPageIndex, setPdfPageIndex] = useState(0);
+  const [pdfPageCache, setPdfPageCache] = useState(() => new Map());
+  const [pdfAutoCollapse, setPdfAutoCollapse] = useState(false);
+  const [pdfWidth, setPdfWidth] = useState(430);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [mathMode, setMathMode] = useState(false);
@@ -306,6 +339,11 @@ function Worksheet({ bridge, initial }) {
     inlineMathRef = useRef(null),
     mathModeRef = useRef(false),
     magicModeRef = useRef(false),
+    pinModeRef = useRef(false),
+    quickJumpRef = useRef(false),
+    markersRef = useRef(markers),
+    flashTimerRef = useRef(null),
+    pdfRequestedRef = useRef(new Map()),
     paper = useRef(null),
     bgCanvas = useRef(null),
     saving = useRef(false),
@@ -319,10 +357,19 @@ function Worksheet({ bridge, initial }) {
   inlineMathRef.current = inlineMath;
   mathModeRef.current = mathMode;
   magicModeRef.current = magicMode;
+  pinModeRef.current = pinMode;
+  quickJumpRef.current = quickJumpOpen;
+  markersRef.current = markers;
   paperStyleRef.current = paperStyle;
 
+  const markerTree = useMemo(() => buildMarkerTree(markers), [markers]);
+  const activeMarkerId = useMemo(() => findActiveMarkerId(markers, view.scrollY), [markers, view.scrollY]);
+
+  const makeSignature = (t, paperKind, els, mks) =>
+    t + ':' + paperKind + ':' + hashElementsVersion(els) + ':' + JSON.stringify(mks);
+
   const original = useRef(
-    initial.title + ':' + (initial.scene.paper || 'dots') + ':' + hashElementsVersion(initial.scene.elements),
+    makeSignature(initial.title, initial.scene.paper || 'dots', initial.scene.elements, initialMarkers),
   );
   const lastMath = useRef(null);
   const previewCache = useRef(new Map());
@@ -595,7 +642,13 @@ function Worksheet({ bridge, initial }) {
   async function pack(elements) {
     const used = new Set(elements.filter((el) => el.type === 'image').map((el) => el.fileId));
     const files = Object.fromEntries(Object.entries(api.getFiles()).filter(([id]) => used.has(id)));
-    const scene = { version: 1, paper: paperStyleRef.current, elements, files };
+    const scene = {
+      version: 1,
+      paper: paperStyleRef.current,
+      markers: markersRef.current,
+      elements,
+      files,
+    };
     const remaining = initial.byteLimit - new Blob([JSON.stringify(scene)]).size;
     if (remaining <= 0) throw Error('Kartka przekracza limit miejsca w notatniku.');
     const pages = await previews(elements, files, remaining, previewCache.current, paperStyleRef.current);
@@ -605,7 +658,7 @@ function Worksheet({ bridge, initial }) {
   checkpointRef.current = async () => {
     if (readOnly || !api || busy || mathBusy || saving.current || packing.current || job.current) return;
     const elements = activeScene(api);
-    const signature = title + ':' + paperStyleRef.current + ':' + hashElementsVersion(elements);
+    const signature = makeSignature(title, paperStyleRef.current, elements, markersRef.current);
     if (packed.current === signature) return;
     try {
       packing.current = pack(structuredClone(elements));
@@ -633,7 +686,7 @@ function Worksheet({ bridge, initial }) {
       (!initial.isNew &&
         !didCheckpoint.current &&
         initialData.files === initial.scene.files &&
-        title + ':' + paperStyleRef.current + ':' + hashElementsVersion(activeScene(api)) === original.current)
+        makeSignature(title, paperStyleRef.current, activeScene(api), markersRef.current) === original.current)
     ) {
       bridge.finish('', lock);
       return;
@@ -654,6 +707,344 @@ function Worksheet({ bridge, initial }) {
   }
   const finishRef = useRef(null);
   finishRef.current = finish;
+
+  const scrollToSceneY = useCallback(
+    (sceneY) => {
+      if (!api || !paper.current) return;
+      const st = api.getAppState();
+      const targetScrollY = Math.min(0, -(Math.max(0, Number(sceneY) || 0) - 52));
+      api.updateScene({
+        appState: { scrollY: targetScrollY },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      paintPaperBg.current(st.scrollX, targetScrollY, st.zoom.value);
+      setView({
+        scrollX: st.scrollX,
+        scrollY: targetScrollY,
+        zoom: st.zoom.value,
+        page: Math.max(1, Math.floor(-targetScrollY / PAGE) + 1),
+      });
+    },
+    [api],
+  );
+
+  const flashMarker = useCallback((id) => {
+    setFlashMarkerId(id);
+    clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = setTimeout(() => setFlashMarkerId(null), 1500);
+  }, []);
+
+  const jumpToMarker = useCallback(
+    (id) => {
+      const m = markersRef.current.find((item) => item.id === id);
+      if (!m) return;
+      const anc = ancestorIds(markersRef.current, id);
+      if (anc.size) {
+        setCollapsedIds((prev) => {
+          const next = new Set(prev);
+          let changed = false;
+          for (const a of anc) {
+            if (next.delete(a)) changed = true;
+          }
+          return changed ? next : prev;
+        });
+      }
+      scrollToSceneY(m.y);
+      flashMarker(id);
+    },
+    [scrollToSceneY, flashMarker],
+  );
+
+  const addMarkerAt = useCallback(
+    (parentId = null, suggestedTitle = '', coords = null) => {
+      if (readOnly) return null;
+      const st = api?.getAppState();
+      const y =
+        coords && Number.isFinite(coords.y)
+          ? Math.max(0, coords.y)
+          : Math.max(24, -(st?.scrollY || 0) + 64);
+      const x = coords && Number.isFinite(coords.x) ? coords.x : 24;
+      const parent = parentId ? markersRef.current.find((m) => m.id === parentId) : null;
+      const fallbackTitle =
+        suggestedTitle ||
+        (parent
+          ? `Zadanie ${markersRef.current.filter((m) => m.parentId === parent.id).length + 1}`
+          : `Dział ${markersRef.current.filter((m) => !m.parentId).length + 1}`);
+      const color = parent ? null : MARKER_COLORS[markersRef.current.length % MARKER_COLORS.length][0];
+      const { marker, markers: next } = createMarker(markersRef.current, {
+        title: fallbackTitle,
+        parentId,
+        y,
+        x,
+        color,
+      });
+      setMarkers(next);
+      setTocOpen(true);
+      if (parentId) {
+        setCollapsedIds((prev) => {
+          if (!prev.has(parentId)) return prev;
+          const copy = new Set(prev);
+          copy.delete(parentId);
+          return copy;
+        });
+      }
+      setEditingMarkerId(marker.id);
+      setPinMode(false);
+      flashMarker(marker.id);
+      return marker;
+    },
+    [api, readOnly, flashMarker],
+  );
+  const addMarkerAtRef = useRef(addMarkerAt);
+  addMarkerAtRef.current = addMarkerAt;
+
+  const handleToggleCollapse = useCallback((id) => {
+    setCollapsedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleRenameMarker = useCallback((id, nextTitle) => {
+    setMarkers((cur) => updateMarker(cur, id, { title: nextTitle }));
+  }, []);
+
+  const handleDeleteMarker = useCallback((id) => {
+    setMarkers((cur) => deleteMarker(cur, id, true));
+    setEditingMarkerId((cur) => (cur === id ? null : cur));
+  }, []);
+
+  const handleIndentMarker = useCallback((id) => {
+    setMarkers((cur) => indentMarker(cur, id));
+  }, []);
+
+  const handleOutdentMarker = useCallback((id) => {
+    setMarkers((cur) => outdentMarker(cur, id));
+  }, []);
+
+  const handleCycleColor = useCallback((id) => {
+    setMarkers((cur) => {
+      const target = cur.find((m) => m.id === id);
+      if (!target) return cur;
+      const idx = MARKER_COLORS.findIndex(([hex]) => hex === target.color);
+      const nextColor = MARKER_COLORS[(idx + 1) % MARKER_COLORS.length][0];
+      return updateMarker(cur, id, { color: nextColor });
+    });
+  }, []);
+
+  const handleToggleDone = useCallback((id) => {
+    setMarkers((cur) => {
+      const target = cur.find((m) => m.id === id);
+      if (!target) return cur;
+      return updateMarker(cur, id, { done: !target.done });
+    });
+  }, []);
+
+  const handleDragMarkerY = useCallback((id, nextY) => {
+    setMarkers((cur) => updateMarker(cur, id, { y: nextY }));
+  }, []);
+
+  const handleMoveMarkerRelative = useCallback((draggedId, targetId, pos) => {
+    setMarkers((cur) => moveMarkerRelative(cur, draggedId, targetId, pos));
+    if (pos === 'inside') {
+      setCollapsedIds((prev) => {
+        if (!prev.has(targetId)) return prev;
+        const copy = new Set(prev);
+        copy.delete(targetId);
+        return copy;
+      });
+    }
+  }, []);
+
+  // PDF Exercise Drawer bridge handlers
+  useEffect(() => {
+    if (!bridge?.pdfLoaded || !bridge?.pdfPageRendered) return;
+    const onLoaded = (raw) => {
+      setPdfBusy(false);
+      try {
+        const res = JSON.parse(raw);
+        if (res.cancelled) return;
+        if (!res.ok) {
+          setPdfError(res.error || 'Nie udało się wczytać pliku PDF.');
+          return;
+        }
+        setPdfError('');
+        setPdfDoc({ title: res.title, pageCount: res.pageCount, pages: res.pages || [] });
+        setPdfPageIndex(0);
+        setPdfPageCache(new Map());
+        pdfRequestedRef.current.clear();
+      } catch (err) {
+        setPdfError(err.message);
+      }
+    };
+    const onRendered = (raw) => {
+      try {
+        const res = JSON.parse(raw);
+        if (!res.ok) {
+          setPdfError(res.error || 'Błąd renderowania strony PDF.');
+          return;
+        }
+        setPdfPageCache((prev) => {
+          const next = new Map(prev);
+          next.set(res.pageIndex, {
+            dataURL: res.dataURL,
+            width: res.width,
+            height: res.height,
+          });
+          if (next.size > 14) {
+            const firstKey = next.keys().next().value;
+            if (firstKey !== res.pageIndex) next.delete(firstKey);
+          }
+          return next;
+        });
+      } catch {
+        // ignore malformed page packet
+      }
+    };
+    bridge.pdfLoaded.connect(onLoaded);
+    bridge.pdfPageRendered.connect(onRendered);
+    return () => {
+      bridge.pdfLoaded.disconnect(onLoaded);
+      bridge.pdfPageRendered.disconnect(onRendered);
+    };
+  }, [bridge]);
+
+  const requestPdfPage = useCallback(
+    (idx, targetW) => {
+      if (!bridge?.pdfRenderPage) return;
+      const bucket = Math.round(targetW / 120) * 120;
+      if (pdfRequestedRef.current.get(idx) === bucket) return;
+      pdfRequestedRef.current.set(idx, bucket);
+      bridge.pdfRenderPage(idx, bucket);
+    },
+    [bridge],
+  );
+
+  const openPdfDialog = useCallback(() => {
+    if (!bridge?.pdfOpenDialog) return;
+    setPdfError('');
+    setPdfBusy(true);
+    bridge.pdfOpenDialog();
+  }, [bridge]);
+
+  const openNotePdf = useCallback(
+    (mediaId) => {
+      if (!bridge?.pdfOpenNoteAttachment) return;
+      setPdfError('');
+      setPdfBusy(true);
+      bridge.pdfOpenNoteAttachment(mediaId);
+    },
+    [bridge],
+  );
+
+  const loadDroppedPdfFile = useCallback(
+    (file) => {
+      if (!bridge?.pdfLoadBase64) return;
+      setPdfError('');
+      setPdfBusy(true);
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        const b64 = result.includes(',') ? result.split(',')[1] : '';
+        if (!b64) {
+          setPdfBusy(false);
+          setPdfError('Nie udało się odczytać pliku PDF.');
+          return;
+        }
+        bridge.pdfLoadBase64(file.name, b64);
+      };
+      reader.onerror = () => {
+        setPdfBusy(false);
+        setPdfError('Nie udało się odczytać pliku PDF.');
+      };
+      reader.readAsDataURL(file);
+    },
+    [bridge],
+  );
+
+  const clearPdf = useCallback(() => {
+    bridge?.pdfClose?.();
+    setPdfDoc(null);
+    setPdfError('');
+    setPdfPageIndex(0);
+    setPdfPageCache(new Map());
+    pdfRequestedRef.current.clear();
+  }, [bridge]);
+
+  const pastePdfCrop = useCallback(
+    (res, meta) => {
+      if (!api || readOnly || !res?.dataURL) return;
+      const b64 = res.dataURL.split(',')[1] || '';
+      const approxBytes = (b64.length * 3) / 4;
+      if (approxBytes > initial.byteLimit) {
+        setMessage('Wycinek PDF przekracza limit miejsca w notatniku.');
+        return;
+      }
+      const st = api.getAppState();
+      const viewTop = Math.max(0, -st.scrollY);
+      const viewBottom = viewTop + (paper.current?.clientHeight || 800) / (st.zoom.value || 1);
+      const active = activeScene(api);
+      const visible = active.filter((el) => el.y + el.height >= viewTop && el.y <= viewBottom);
+      const placeY = visible.length
+        ? Math.max(
+            viewTop + 28,
+            Math.min(
+              viewBottom - 120,
+              visible.reduce((maxB, el) => Math.max(maxB, el.y + el.height), viewTop) + 20,
+            ),
+          )
+        : Math.max(36, viewTop + 48);
+
+      // Display cleanly at 1/2.2 of crisp rendered pixel size, bounded to A4 width
+      const maxDisplayW = WIDTH - 72;
+      const naturalW = Math.max(40, res.width / 2.2);
+      const naturalH = Math.max(24, res.height / 2.2);
+      const fit = Math.min(1, maxDisplayW / naturalW, 560 / naturalH);
+      const w = Math.round(naturalW * fit);
+      const h = Math.round(naturalH * fit);
+      const fileId = crypto.randomUUID();
+
+      api.addFiles([
+        {
+          id: fileId,
+          dataURL: res.dataURL,
+          mimeType: res.mimeType || 'image/png',
+          created: Date.now(),
+        },
+      ]);
+      const [element] = convertToExcalidrawElements([
+        {
+          type: 'image',
+          fileId,
+          x: 36,
+          y: Math.round(placeY),
+          width: w,
+          height: h,
+          status: 'saved',
+        },
+      ]);
+      api.updateScene({
+        elements: [...api.getSceneElementsIncludingDeleted(), element],
+        appState: {
+          selectedElementIds: { [element.id]: true },
+        },
+        captureUpdate: atomic,
+      });
+      api.setActiveTool({ type: 'selection' });
+
+      if (meta?.withMarker) {
+        const activeM = activeMarkerId
+          ? markersRef.current.find((m) => m.id === activeMarkerId)
+          : null;
+        const targetParent = activeM ? activeM.parentId || activeM.id : null;
+        const siblingCount = markersRef.current.filter((m) => (m.parentId || null) === targetParent).length;
+        addMarkerAt(targetParent, `Zadanie ${siblingCount + 1}`, { x: 24, y: Math.max(0, placeY - 10) });
+      }
+    },
+    [api, readOnly, initial.byteLimit, activeMarkerId, addMarkerAt],
+  );
 
   function setZoomLevel(nextZoom) {
     if (!api || !paper.current) return;
@@ -704,17 +1095,42 @@ function Worksheet({ bridge, initial }) {
           onStrokeEnd: (el) => ocrController?.onStrokeEnd(el),
         });
     const fitZoom = Math.min(1, paper.current.clientWidth / WIDTH);
+    const focusMarker = initial.focusMarkerId
+      ? markersRef.current.find((m) => m.id === initial.focusMarkerId)
+      : null;
+    const startY = focusMarker
+      ? focusMarker.y
+      : Number.isFinite(initial.focusY)
+        ? initial.focusY
+        : 0;
+    const initialScrollY = startY > 0 ? Math.min(0, -(startY - 52)) : 0;
     api.updateScene({
       appState: {
         viewBackgroundColor: 'transparent',
         zoom: { value: fitZoom },
         scrollX: 0,
-        scrollY: 0,
+        scrollY: initialScrollY,
       },
       captureUpdate: CaptureUpdateAction.NEVER,
     });
-    paintPaperBg.current(0, 0, fitZoom);
-    setView({ scrollX: 0, scrollY: 0, zoom: fitZoom, page: 1 });
+    paintPaperBg.current(0, initialScrollY, fitZoom);
+    setView({
+      scrollX: 0,
+      scrollY: initialScrollY,
+      zoom: fitZoom,
+      page: Math.max(1, Math.floor(-initialScrollY / PAGE) + 1),
+    });
+    if (focusMarker) {
+      const anc = ancestorIds(markersRef.current, focusMarker.id);
+      if (anc.size) {
+        setCollapsedIds((prev) => {
+          const copy = new Set(prev);
+          for (const a of anc) copy.delete(a);
+          return copy;
+        });
+      }
+      flashMarker(focusMarker.id);
+    }
     if (!readOnly) api.setActiveTool({ type: 'freedraw' });
     focusCanvas();
 
@@ -732,8 +1148,27 @@ function Worksheet({ bridge, initial }) {
         finishRef.current(false);
         return;
       }
+      if (mod && lower === 'k') {
+        e.preventDefault();
+        e.stopPropagation();
+        setQuickJumpOpen((v) => !v);
+        return;
+      }
+      if (mod && (lower === 'b' || e.key === '\\')) {
+        e.preventDefault();
+        e.stopPropagation();
+        setTocOpen((v) => !v);
+        return;
+      }
+      if (mod && e.shiftKey && lower === 'p') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPdfOpen((v) => !v);
+        return;
+      }
       if (readOnly) return;
       if (
+        quickJumpRef.current ||
         inlineMathRef.current ||
         e.target?.closest?.('input, textarea, select, [contenteditable=true]') ||
         e.target?.dataset?.type === 'wysiwyg'
@@ -775,30 +1210,41 @@ function Worksheet({ bridge, initial }) {
           e.preventDefault();
           setMathMode(false);
           setMagicMode(false);
+          setPinMode(false);
           api.setActiveTool({ type: 'selection' });
         } else if (lower === 'p') {
           e.preventDefault();
           setMathMode(false);
           setMagicMode(false);
+          setPinMode(false);
           api.setActiveTool({ type: 'freedraw' });
         } else if (lower === 'k' && ocrController) {
           e.preventDefault();
           setMathMode(false);
+          setPinMode(false);
           setMagicMode(true);
           api.setActiveTool({ type: 'freedraw' });
         } else if (lower === 'e') {
           e.preventDefault();
           setMathMode(false);
           setMagicMode(false);
+          setPinMode(false);
           api.setActiveTool({ type: 'eraser' });
         } else if (lower === 'h') {
           e.preventDefault();
           setMathMode(false);
           setMagicMode(false);
+          setPinMode(false);
           api.setActiveTool({ type: 'hand' });
+        } else if (lower === 'b') {
+          e.preventDefault();
+          setMathMode(false);
+          setMagicMode(false);
+          setPinMode((v) => !v);
         } else if (lower === 'm' || e.key === '=') {
           e.preventDefault();
           setMagicMode(false);
+          setPinMode(false);
           openInlineMathRef.current();
         } else if (e.key === 'Enter') {
           const selIds = Object.keys(api.getAppState().selectedElementIds || {});
@@ -813,7 +1259,11 @@ function Worksheet({ bridge, initial }) {
         } else if (e.key === 'Escape') {
           // Let an open tool palette consume Esc first (close the popover);
           // otherwise Esc interrupts recognition, the pending pause or a morph.
-          if (ocrController?.isActive() && !document.querySelector('.palette')) {
+          if (pinModeRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+            setPinMode(false);
+          } else if (ocrController?.isActive() && !document.querySelector('.palette')) {
             e.preventDefault();
             e.stopPropagation();
             ocrController.cancelAll();
@@ -849,6 +1299,14 @@ function Worksheet({ bridge, initial }) {
     const host = paper.current;
     function canvasPointerDown(e) {
       if (readOnly) return;
+      // In Pin placement mode (`B`), clicking anywhere on the paper drops a new marker there!
+      if (pinModeRef.current && e.target.matches('canvas') && e.button === 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const p = viewportCoordsToSceneCoords({ clientX: e.clientX, clientY: e.clientY }, api.getAppState());
+        addMarkerAtRef.current(null, '', { x: Math.max(12, p.x), y: Math.max(0, p.y) });
+        return;
+      }
       // Clicking outside the inline editor:
       // - if empty and clicked on canvas while in mathMode, relocate inline editor right to clicked spot!
       // - if non-empty, auto-commit cleanly!
@@ -1034,8 +1492,24 @@ function Worksheet({ bridge, initial }) {
   }, [inlineMath?.x, inlineMath?.y, view.scrollX, view.scrollY, view.zoom]);
 
   return (
-    <main>
+    <main className="sheet-shell">
       <header>
+        <button
+          type="button"
+          className={`header-tool-btn${tocOpen ? ' active' : ''}`}
+          title="Spis treści i znaczniki (Ctrl+B)"
+          aria-label="Spis treści"
+          aria-pressed={tocOpen}
+          onClick={() => setTocOpen((v) => !v)}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="2.5" />
+            <line x1="9" y1="4" x2="9" y2="20" />
+          </svg>
+          <span className="header-tool-label">Spis</span>
+          {markers.length > 0 && <span className="header-badge">{markers.length}</span>}
+        </button>
+
         <input
           aria-label="Nazwa kartki"
           value={title}
@@ -1043,6 +1517,21 @@ function Worksheet({ bridge, initial }) {
           maxLength={100}
           onChange={(e) => setTitle(e.target.value)}
         />
+
+        <button
+          type="button"
+          className="header-search-btn"
+          title="Szukaj znaczników i wzorów (Ctrl+K)"
+          aria-label="Szukaj na kartce"
+          onClick={() => setQuickJumpOpen(true)}
+        >
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+          </svg>
+          <span>Ctrl+K</span>
+        </button>
+
         <div className="meta-controls" aria-label="Nawigacja strony i powiększenie">
           {view.page > 1 && <span className="page-pill">Str. {view.page}</span>}
           <div className="zoom-pill">
@@ -1072,6 +1561,22 @@ function Worksheet({ bridge, initial }) {
             </button>
           </div>
         </div>
+
+        <button
+          type="button"
+          className={`header-tool-btn${pdfOpen ? ' active' : ''}${pdfDoc ? ' has-pdf' : ''}`}
+          title="Lista zadań PDF — rozwiń, wytnij zadanie i wklej na kartkę (Ctrl+Shift+P)"
+          aria-label="Lista zadań PDF"
+          aria-pressed={pdfOpen}
+          onClick={() => setPdfOpen((v) => !v)}
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+          </svg>
+          <span className="header-tool-label">PDF</span>
+        </button>
+
         {message && (
           <span role="alert" className="status">
             {message}
@@ -1082,209 +1587,333 @@ function Worksheet({ bridge, initial }) {
         </button>
       </header>
 
-      <div className={advanced ? 'paper' : 'paper compact'} ref={paper} inert={busy ? '' : undefined}>
-        <canvas className="paper-bg" ref={bgCanvas} aria-hidden="true" />
-        <Excalidraw
-          theme="light"
-          initialData={initialData}
-          excalidrawAPI={setApi}
-          langCode={initial.language === 'en' ? 'en' : 'pl-PL'}
-          viewModeEnabled={readOnly}
-          handleKeyboardGlobally={false}
-          onScrollChange={constrain}
-          validateEmbeddable={rejectEmbeddable}
-          onLinkOpen={blockLinkOpen}
-          UIOptions={{
-            canvasActions: { loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false },
-          }}
-        >
-          <MainMenu>
-            {menuItems}
-          </MainMenu>
-        </Excalidraw>
-
-        {mathMode && !inlineMath && !readOnly && (
-          <div className="math-banner" role="status">
-            Kliknij w dowolne miejsce na kartce, aby wpisać wzór · Esc anuluje
-          </div>
-        )}
-
-        {inlineMath && inlinePos && !readOnly && (
-          <div
-            ref={inlineRef}
-            className="inline-math"
-            style={{ left: inlinePos.left, top: inlinePos.top, width: inlinePos.width }}
-            onPointerDown={(e) => e.stopPropagation()}
-          >
-            <div className="inline-math-row">
-              <span className="inline-fx" aria-hidden="true">
-                ƒ
-              </span>
-              <input
-                ref={inlineInputRef}
-                aria-label="Wyrażenie matematyczne"
-                value={inlineMath.source}
-                maxLength={2048}
-                disabled={mathBusy}
-                placeholder="R = 4 kOhm  ·  x^2 - 4 = 0  ·  12V / 4kOhm  ·  int_0^3 x^2 dx"
-                onChange={(e) =>
-                  setInlineMath((cur) => (cur ? { ...cur, source: e.target.value, error: '' } : null))
-                }
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    commitInlineMath(e.shiftKey);
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    closeInlineMath();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="inline-icon"
-                title="Przykłady i podpowiedzi"
-                aria-label="Przykłady"
-                aria-expanded={inlineMath.showTips}
-                onClick={() => setInlineMath((cur) => (cur ? { ...cur, showTips: !cur.showTips } : null))}
-              >
-                ?
-              </button>
-              <button
-                type="button"
-                className="inline-go"
-                title="Oblicz (Enter · Shift+Enter dodaje kolejny wiersz)"
-                aria-label="Oblicz"
-                disabled={mathBusy}
-                onClick={() => commitInlineMath(false)}
-              >
-                {mathBusy ? '…' : '↵'}
-              </button>
-            </div>
-
-            {inlinePreview && (
-              <div
-                className="inline-preview"
-                aria-label="Podgląd wzoru"
-                dangerouslySetInnerHTML={{ __html: inlinePreview }}
-              />
-            )}
-
-            {inlineMath.error && (
-              <div className="inline-error" role="alert">
-                {inlineMath.error}
-              </div>
-            )}
-
-            {inlineHintText && !inlineMath.error && (
-              <div className="inline-hint" role="status">
-                {inlineHintText}
-              </div>
-            )}
-
-            {inlineMath.defs?.length > 0 && (
-              <div className="inline-defs">
-                <span>Dostępne:</span>
-                {inlineMath.defs.map((d) => (
-                  <button
-                    key={d}
-                    type="button"
-                    onClick={() => {
-                      setInlineMath((cur) =>
-                        cur ? { ...cur, source: (cur.source ? cur.source + ' ' : '') + d } : null,
-                      );
-                      inlineInputRef.current?.focus();
-                    }}
-                  >
-                    {d}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {inlineMath.showTips && (
-              <div className="inline-tips">
-                {STARTER_EXAMPLES.map(([label, expr]) => (
-                  <button
-                    key={label}
-                    type="button"
-                    onClick={() => {
-                      setInlineMath((cur) => (cur ? { ...cur, source: expr, error: '', showTips: false } : null));
-                      inlineInputRef.current?.focus();
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
-                <small>
-                  Enter liczy · Shift+Enter kolejny wiersz · <code>R = 4 kOhm</code> zmienna ·{' '}
-                  <code>x^2 - 4 = 0</code> równanie · <code>… in mA</code> jednostki
-                </small>
-              </div>
-            )}
-          </div>
-        )}
-
-        {api && !readOnly && (
-          <Tools
-            api={api}
-            advanced={advanced}
-            setAdvanced={setAdvanced}
-            mathMode={mathMode}
-            setMathMode={setMathMode}
-            magicMode={magicMode}
-            setMagicMode={setMagicMode}
-            onMath={() => openInlineMath(selectedMath)}
-            paperStyle={paperStyle}
-            setPaperStyle={setPaperStyle}
-            ocrUi={ocrUi}
-            ocrActions={ocrActions}
+      <div className="workspace" inert={busy ? '' : undefined}>
+        {tocOpen && (
+          <TocSidebar
+            tree={markerTree}
+            markers={markers}
+            activeMarkerId={activeMarkerId}
+            collapsedIds={collapsedIds}
+            onToggleCollapse={handleToggleCollapse}
+            editingId={editingMarkerId}
+            setEditingId={setEditingMarkerId}
+            readOnly={readOnly}
+            pinMode={pinMode}
+            onTogglePinMode={() => {
+              setMathMode(false);
+              setMagicMode(false);
+              setPinMode((v) => !v);
+            }}
+            onAddMarker={(parentId, suggestedTitle) => addMarkerAt(parentId, suggestedTitle)}
+            onJumpMarker={jumpToMarker}
+            onRenameMarker={handleRenameMarker}
+            onDeleteMarker={handleDeleteMarker}
+            onIndentMarker={handleIndentMarker}
+            onOutdentMarker={handleOutdentMarker}
+            onCycleColor={handleCycleColor}
+            onToggleDone={handleToggleDone}
+            onMoveRelative={handleMoveMarkerRelative}
+            onOpenQuickJump={() => setQuickJumpOpen(true)}
+            onClose={() => setTocOpen(false)}
           />
         )}
 
-        {magicMode &&
-          !readOnly &&
-          ocrUi &&
-          (ocrUi.backend.status === 'downloading' ||
-            ocrUi.backend.status === 'loading' ||
-            ocrUi.backend.status === 'error') && (
-            <div className="magic-status-pill" role="status">
-              <span className={`magic-status-dot status-${ocrUi.backend.status}`} aria-hidden="true" />
-              <span className="magic-status-text">
-                {ocrUi.backend.status === 'downloading'
-                  ? `Przygotowywanie magicznego ołówka · ${ocrUi.backend.progress}%`
-                  : ocrUi.backend.status === 'loading'
-                    ? 'Uruchamianie magicznego ołówka…'
-                    : ocrUi.backend.error || 'Nie udało się uruchomić magicznego ołówka'}
-              </span>
-              {ocrUi.backend.status === 'downloading' && (
-                <span className="magic-status-rail" aria-hidden="true">
-                  <span style={{ width: `${Math.max(5, ocrUi.backend.progress)}%` }} />
-                </span>
-              )}
-            </div>
-          )}
+        <div className="paper-stage">
+          <div
+            className={
+              (advanced ? 'paper' : 'paper compact') +
+              (pinMode ? ' pin-mode' : '')
+            }
+            ref={paper}
+          >
+            <canvas className="paper-bg" ref={bgCanvas} aria-hidden="true" />
+            <Excalidraw
+              theme="light"
+              initialData={initialData}
+              excalidrawAPI={setApi}
+              langCode={initial.language === 'en' ? 'en' : 'pl-PL'}
+              viewModeEnabled={readOnly}
+              handleKeyboardGlobally={false}
+              onScrollChange={constrain}
+              validateEmbeddable={rejectEmbeddable}
+              onLinkOpen={blockLinkOpen}
+              UIOptions={{
+                canvasActions: { loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false },
+              }}
+            >
+              <MainMenu>
+                {menuItems}
+              </MainMenu>
+            </Excalidraw>
 
-        {ocrUi?.recentConversion && !readOnly && (
-          <div className="ocr-toast" role="status">
-            <span className="ocr-toast-label">{ocrUi.recentConversion.label}</span>
-            {ocrUi.recentConversion.summary && (
-              <span className="ocr-toast-summary">{ocrUi.recentConversion.summary}</span>
+            <CanvasMarkerPins
+              tree={markerTree}
+              view={view}
+              hostHeight={paper.current?.clientHeight || 1200}
+              activeMarkerId={activeMarkerId}
+              flashMarkerId={flashMarkerId}
+              readOnly={readOnly}
+              onSelectMarker={(id) => {
+                setTocOpen(true);
+                jumpToMarker(id);
+              }}
+              onRenameStart={(id) => {
+                setTocOpen(true);
+                setEditingMarkerId(id);
+              }}
+              onDragY={handleDragMarkerY}
+            />
+
+            {pinMode && !readOnly && (
+              <div className="math-banner" role="status">
+                Kliknij w wybrane miejsce na kartce, aby przypiąć znacznik · Esc anuluje
+              </div>
             )}
-            {ocrUi.recentConversion.canUndo && (
-              <button
-                type="button"
-                onClick={() => {
-                  ocrActions.dismissRecent();
-                  triggerUndo();
-                }}
+
+            {mathMode && !inlineMath && !pinMode && !readOnly && (
+              <div className="math-banner" role="status">
+                Kliknij w dowolne miejsce na kartce, aby wpisać wzór · Esc anuluje
+              </div>
+            )}
+
+            {inlineMath && inlinePos && !readOnly && (
+              <div
+                ref={inlineRef}
+                className="inline-math"
+                style={{ left: inlinePos.left, top: inlinePos.top, width: inlinePos.width }}
+                onPointerDown={(e) => e.stopPropagation()}
               >
-                Cofnij
-              </button>
+                <div className="inline-math-row">
+                  <span className="inline-fx" aria-hidden="true">
+                    ƒ
+                  </span>
+                  <input
+                    ref={inlineInputRef}
+                    aria-label="Wyrażenie matematyczne"
+                    value={inlineMath.source}
+                    maxLength={2048}
+                    disabled={mathBusy}
+                    placeholder="R = 4 kOhm  ·  x^2 - 4 = 0  ·  12V / 4kOhm  ·  int_0^3 x^2 dx"
+                    onChange={(e) =>
+                      setInlineMath((cur) => (cur ? { ...cur, source: e.target.value, error: '' } : null))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitInlineMath(e.shiftKey);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        closeInlineMath();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="inline-icon"
+                    title="Przykłady i podpowiedzi"
+                    aria-label="Przykłady"
+                    aria-expanded={inlineMath.showTips}
+                    onClick={() => setInlineMath((cur) => (cur ? { ...cur, showTips: !cur.showTips } : null))}
+                  >
+                    ?
+                  </button>
+                  <button
+                    type="button"
+                    className="inline-go"
+                    title="Oblicz (Enter · Shift+Enter dodaje kolejny wiersz)"
+                    aria-label="Oblicz"
+                    disabled={mathBusy}
+                    onClick={() => commitInlineMath(false)}
+                  >
+                    {mathBusy ? '…' : '↵'}
+                  </button>
+                </div>
+
+                {inlinePreview && (
+                  <div
+                    className="inline-preview"
+                    aria-label="Podgląd wzoru"
+                    dangerouslySetInnerHTML={{ __html: inlinePreview }}
+                  />
+                )}
+
+                {inlineMath.error && (
+                  <div className="inline-error" role="alert">
+                    {inlineMath.error}
+                  </div>
+                )}
+
+                {inlineHintText && !inlineMath.error && (
+                  <div className="inline-hint" role="status">
+                    {inlineHintText}
+                  </div>
+                )}
+
+                {inlineMath.defs?.length > 0 && (
+                  <div className="inline-defs">
+                    <span>Dostępne:</span>
+                    {inlineMath.defs.map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => {
+                          setInlineMath((cur) =>
+                            cur ? { ...cur, source: (cur.source ? cur.source + ' ' : '') + d } : null,
+                          );
+                          inlineInputRef.current?.focus();
+                        }}
+                      >
+                        {d}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {inlineMath.showTips && (
+                  <div className="inline-tips">
+                    {STARTER_EXAMPLES.map(([label, expr]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        onClick={() => {
+                          setInlineMath((cur) => (cur ? { ...cur, source: expr, error: '', showTips: false } : null));
+                          inlineInputRef.current?.focus();
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                    <small>
+                      Enter liczy · Shift+Enter kolejny wiersz · <code>R = 4 kOhm</code> zmienna ·{' '}
+                      <code>x^2 - 4 = 0</code> równanie · <code>… in mA</code> jednostki
+                    </small>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {api && !readOnly && (
+              <Tools
+                api={api}
+                advanced={advanced}
+                setAdvanced={setAdvanced}
+                mathMode={mathMode}
+                setMathMode={setMathMode}
+                magicMode={magicMode}
+                setMagicMode={setMagicMode}
+                onMath={() => openInlineMath(selectedMath)}
+                onAddMarker={() => {
+                  setMathMode(false);
+                  setMagicMode(false);
+                  setPinMode(true);
+                }}
+                paperStyle={paperStyle}
+                setPaperStyle={setPaperStyle}
+                ocrUi={ocrUi}
+                ocrActions={ocrActions}
+              />
+            )}
+
+            {magicMode &&
+              !readOnly &&
+              ocrUi &&
+              (ocrUi.backend.status === 'downloading' ||
+                ocrUi.backend.status === 'loading' ||
+                ocrUi.backend.status === 'error') && (
+                <div className="magic-status-pill" role="status">
+                  <span className={`magic-status-dot status-${ocrUi.backend.status}`} aria-hidden="true" />
+                  <span className="magic-status-text">
+                    {ocrUi.backend.status === 'downloading'
+                      ? `Przygotowywanie magicznego ołówka · ${ocrUi.backend.progress}%`
+                      : ocrUi.backend.status === 'loading'
+                        ? 'Uruchamianie magicznego ołówka…'
+                        : ocrUi.backend.error || 'Nie udało się uruchomić magicznego ołówka'}
+                  </span>
+                  {ocrUi.backend.status === 'downloading' && (
+                    <span className="magic-status-rail" aria-hidden="true">
+                      <span style={{ width: `${Math.max(5, ocrUi.backend.progress)}%` }} />
+                    </span>
+                  )}
+                </div>
+              )}
+
+            {ocrUi?.recentConversion && !readOnly && (
+              <div className="ocr-toast" role="status">
+                <span className="ocr-toast-label">{ocrUi.recentConversion.label}</span>
+                {ocrUi.recentConversion.summary && (
+                  <span className="ocr-toast-summary">{ocrUi.recentConversion.summary}</span>
+                )}
+                {ocrUi.recentConversion.canUndo && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      ocrActions.dismissRecent();
+                      triggerUndo();
+                    }}
+                  >
+                    Cofnij
+                  </button>
+                )}
+              </div>
             )}
           </div>
+        </div>
+
+        {pdfOpen && (
+          <PdfDrawer
+            bridge={bridge}
+            notePdfs={initial.notePdfs || []}
+            pdfDoc={pdfDoc}
+            pdfBusy={pdfBusy}
+            pdfError={pdfError}
+            pageIndex={pdfPageIndex}
+            setPageIndex={setPdfPageIndex}
+            pageCache={pdfPageCache}
+            onRequestPage={requestPdfPage}
+            onOpenDialog={openPdfDialog}
+            onOpenNotePdf={openNotePdf}
+            onLoadFile={loadDroppedPdfFile}
+            onClearPdf={clearPdf}
+            onCropToCanvas={pastePdfCrop}
+            onClose={() => setPdfOpen(false)}
+            readOnly={readOnly}
+            autoCollapse={pdfAutoCollapse}
+            setAutoCollapse={setPdfAutoCollapse}
+            width={pdfWidth}
+            setWidth={setPdfWidth}
+          />
+        )}
+
+        {!pdfOpen && pdfDoc && (
+          <button
+            type="button"
+            className="pdf-edge-tab"
+            title={`Rozwiń PDF: ${pdfDoc.title} (Ctrl+Shift+P)`}
+            onClick={() => setPdfOpen(true)}
+          >
+            <span>PDF</span>
+            <small>{pdfPageIndex + 1}/{pdfDoc.pageCount}</small>
+          </button>
         )}
       </div>
+
+      {quickJumpOpen && (
+        <MarkerQuickJump
+          tree={markerTree}
+          elements={api ? activeScene(api) : initial.scene.elements}
+          readOnly={readOnly}
+          onJumpMarker={(id) => {
+            setTocOpen(true);
+            jumpToMarker(id);
+          }}
+          onJumpElement={(y) => scrollToSceneY(y)}
+          onCreateMarker={(name) => addMarkerAt(null, name)}
+          onClose={() => {
+            setQuickJumpOpen(false);
+            focusCanvas();
+          }}
+        />
+      )}
     </main>
   );
 }

@@ -19,8 +19,7 @@ gpui-kit-assets = "=0.11.0"
 hayro = "0.10"
 shine-rs = "0.1.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-pulldown-cmark = "0.13"
-regex = "1"
+raw-window-handle = "0.6"
 ropey = { version = "=2.0.0-beta.1", default-features = false, features = ["metric_lines_lf"] }
 rodio = { version = "0.21.1", features = ["symphonia-mkv"] }
 serde = { version = "1", features = ["derive", "rc"] }

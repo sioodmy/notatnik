@@ -17,6 +17,7 @@ const COLORS: [&str; 8] = [
 
 impl Notebook {
     pub fn dismiss(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.emoji_picker.close();
         self.pending_files = None;
         if self.panel == Panel::Voice {
             self.sound(audio::Action::Stop);
@@ -47,6 +48,7 @@ impl Notebook {
     }
 
     pub fn show(&mut self, panel: Panel, w: &mut Window, cx: &mut Cx) {
+        self.emoji_picker.close();
         self.panel = panel;
         self.message = None;
         self.focus.focus(w, cx);
@@ -215,10 +217,27 @@ impl Notebook {
                 continue;
             };
             let hit = hit.clone();
-            let hit_preview = if hit.line == 0 {
+            let is_marker = hit.marker_id.is_some();
+            let hit_preview = if is_marker || hit.line == 0 {
                 hit.text.clone()
             } else {
                 plain_snippet(&hit.text, &self.db.settings.language, false)
+            };
+            let subtitle = if is_marker {
+                row()
+                    .gap_1()
+                    .text_size(px(13.))
+                    .text_color(c.red)
+                    .child(icon(I::Bookmark).size(px(13.)).text_color(c.red))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(hit_preview.trim_start_matches("§ ").to_owned()),
+                    )
+            } else {
+                self.caption(hit_preview).truncate()
             };
             let content = col()
                 .w_full()
@@ -228,7 +247,7 @@ impl Notebook {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("{} {}", note.emoji, note.title)),
                 )
-                .child(self.caption(hit_preview).truncate());
+                .child(subtitle);
             list = list.child(
                 btn(cx, ("hit", i), content, move |s, w, cx| s.jump(&hit, w, cx))
                     .h(px(56.))
@@ -247,42 +266,77 @@ impl Notebook {
             && let Some(note) = self.note(&hit.id)
         {
             let book = self.book(&note.book_id).map_or("", |b| b.name.as_str());
-            detail = detail.child(
-                self.caption(format!(
-                    "{}   /   {}   ·   {} {}",
-                    book,
-                    note.title,
-                    self.t("wiersz", "line"),
-                    hit.line
-                ))
-                .truncate(),
-            );
-            let start = hit.line.saturating_sub(1);
-            for (i, line) in std::iter::once(note.title.as_str())
-                .chain(note.body.lines())
-                .enumerate()
-                .skip(start)
-                .take(3)
-            {
-                let clean = if i == 0 {
-                    line.to_owned()
-                } else if let Some(id) = rich_doc::media_id_from_line(line) {
-                    note.media
-                        .iter()
-                        .find(|m| m.id == id)
-                        .map(|m| m.title.clone())
-                        .unwrap_or_default()
-                } else {
-                    plain_snippet(line, &self.db.settings.language, false)
-                };
+            if hit.marker_id.is_some() {
+                detail = detail
+                    .child(
+                        self.caption(format!(
+                            "{}   /   {}   ·   {}",
+                            book,
+                            note.title,
+                            self.t("Znacznik na kartce", "Sheet marker")
+                        ))
+                        .truncate(),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .mt_1()
+                            .text_color(c.red)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(icon(I::Bookmark).size(px(15.)).text_color(c.red))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(hit.text.trim_start_matches("§ ").to_owned()),
+                            ),
+                    )
+                    .child(
+                        self.caption(self.t(
+                            "Enter otworzy kartkę bezpośrednio przy tym znaczniku.",
+                            "Press Enter to open the sheet right at this marker.",
+                        ))
+                        .mt_1(),
+                    );
+            } else {
                 detail = detail.child(
-                    div()
-                        .truncate()
-                        .when(i == hit.line, |l| {
-                            l.text_color(c.red).font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .child(clean),
+                    self.caption(format!(
+                        "{}   /   {}   ·   {} {}",
+                        book,
+                        note.title,
+                        self.t("wiersz", "line"),
+                        hit.line
+                    ))
+                    .truncate(),
                 );
+                let start = hit.line.saturating_sub(1);
+                for (i, line) in std::iter::once(note.title.as_str())
+                    .chain(note.body.lines())
+                    .enumerate()
+                    .skip(start)
+                    .take(3)
+                {
+                    let clean = if i == 0 {
+                        line.to_owned()
+                    } else if let Some(id) = rich_doc::media_id_from_line(line) {
+                        note.media
+                            .iter()
+                            .find(|m| m.id == id)
+                            .map(|m| m.title.clone())
+                            .unwrap_or_default()
+                    } else {
+                        plain_snippet(line, &self.db.settings.language, false)
+                    };
+                    detail = detail.child(
+                        div()
+                            .truncate()
+                            .when(i == hit.line, |l| {
+                                l.text_color(c.red).font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .child(clean),
+                    );
+                }
             }
         } else if self.query.read(cx).value().trim().is_empty() {
             list = list.child(
@@ -572,6 +626,8 @@ impl Notebook {
         let mut themes = row().gap_2();
         let mut languages = row().gap_2();
         let mut sleep = row().gap_1().flex_wrap();
+        let mut audio_days = row().gap_1().flex_wrap();
+        let mut audio_min = row().gap_1().flex_wrap();
         let settings = &self.db.settings;
         for (theme, name) in [
             ("light", self.t("Jasny", "Light")),
@@ -606,16 +662,99 @@ impl Notebook {
                 move |s, _, cx| s.setting("sleepDays", json!(days), cx),
             ));
         }
-        col().gap_3()
-            .child(self.caption(self.t("Motyw","Appearance"))).child(themes)
-            .child(self.caption(self.t("Język","Language"))).child(languages)
-            .child(self.caption(self.t("Lokalna, bezstratna kompresja notatek z mediami po dniach bezczynności:",
-                "Losslessly compress notes with media locally after this many idle days:"))).child(sleep)
-            .child(self.caption(self.t("Kopia JSON zawiera zwykłe notatki i multimedia w postaci jawnej. Sejf pozostaje zaszyfrowany. Import dodaje oddzielne notatniki.",
-                "JSON backups include ordinary notes and media in plain text. Vaults remain encrypted. Import adds separate notebooks.")))
-            .child(row().gap_2()
-                .child(self.strong(btn(cx,"export",self.t("Eksportuj JSON","Export JSON"),|s,w,cx| s.pick_file(Effect::Export,w,cx))))
-                .child(btn(cx,"import",self.t("Importuj JSON","Import JSON"),|s,w,cx| s.pick_file(Effect::Import,w,cx)).bg(self.colors().wash)))
+        for (days, id, name) in [
+            (0, "ac-0", self.t("Nigdy", "Never")),
+            (7, "ac-7", "7"),
+            (14, "ac-14", "14"),
+            (30, "ac-30", "30"),
+            (90, "ac-90", "90"),
+        ] {
+            let on = settings.audio_cleanup_days == days;
+            let c = self.colors();
+            audio_days = audio_days.child(
+                btn(cx, id, name, move |s, _, cx| {
+                    s.setting("audioCleanupDays", json!(days), cx)
+                })
+                .text_size(px(13.))
+                .rounded(px(9.))
+                .bg(c.wash)
+                .when(on, |b| {
+                    b.bg(c.peach)
+                        .text_color(c.red)
+                        .font_weight(FontWeight::SEMIBOLD)
+                }),
+            );
+        }
+        for (mb, id, name) in [
+            (0, "amb-0", self.t("Wszystkie", "All")),
+            (1, "amb-1", "1 MB"),
+            (2, "amb-2", "2 MB"),
+            (5, "amb-5", "5 MB"),
+            (10, "amb-10", "10 MB"),
+        ] {
+            let on = settings.audio_cleanup_min_mb == mb;
+            let c = self.colors();
+            audio_min = audio_min.child(
+                btn(cx, id, name, move |s, _, cx| {
+                    s.setting("audioCleanupMinMb", json!(mb), cx)
+                })
+                .text_size(px(13.))
+                .rounded(px(9.))
+                .bg(c.wash)
+                .when(on, |b| {
+                    b.bg(c.peach)
+                        .text_color(c.red)
+                        .font_weight(FontWeight::SEMIBOLD)
+                }),
+            );
+        }
+        let mut pane = col()
+            .gap_3()
+            .child(self.caption(self.t("Motyw", "Appearance")))
+            .child(themes)
+            .child(self.caption(self.t("Język", "Language")))
+            .child(languages)
+            .child(self.caption(self.t(
+                "Lokalna, bezstratna kompresja notatek z mediami po dniach bezczynności:",
+                "Losslessly compress notes with media locally after this many idle days:",
+            )))
+            .child(sleep)
+            .child(self.caption(self.t(
+                "Automatycznie zamieniaj duże głosówki (z gotową transkrypcją) na zwijany blok tekstu po dniach:",
+                "Auto-convert large transcribed voice notes into a collapsible text block after days:",
+            )))
+            .child(audio_days);
+        if settings.audio_cleanup_days > 0 {
+            pane = pane
+                .child(self.caption(self.t(
+                    "Minimalny rozmiar pliku audio do auto-zamiany:",
+                    "Minimum audio file size for auto-convert:",
+                )))
+                .child(audio_min);
+        }
+        pane.child(self.caption(self.t(
+            "Kopia JSON zawiera zwykłe notatki i multimedia w postaci jawnej. Sejf pozostaje zaszyfrowany. Import dodaje oddzielne notatniki.",
+            "JSON backups include ordinary notes and media in plain text. Vaults remain encrypted. Import adds separate notebooks.",
+        )))
+        .child(
+            row()
+                .gap_2()
+                .child(self.strong(btn(
+                    cx,
+                    "export",
+                    self.t("Eksportuj JSON", "Export JSON"),
+                    |s, w, cx| s.pick_file(Effect::Export, w, cx),
+                )))
+                .child(
+                    btn(
+                        cx,
+                        "import",
+                        self.t("Importuj JSON", "Import JSON"),
+                        |s, w, cx| s.pick_file(Effect::Import, w, cx),
+                    )
+                    .bg(self.colors().wash),
+                ),
+        )
     }
 
     fn setting(&mut self, key: &str, value: Value, cx: &mut Cx) {

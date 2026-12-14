@@ -434,6 +434,95 @@ await windowTest(null, false, async ({ evaluate, send }) => {
   assert.equal(await evaluate("!!document.querySelector('.magic-btn.busy')"), false);
 });
 
+// Nested markers TOC sidebar, Ctrl+K quick jump, persistence, and PDF drawer snip-to-canvas
+const samplePdfB64 = Buffer.from(
+  `%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R >> endobj
+4 0 obj << /Length 28 >> stream
+0 0 1 rg 20 50 160 200 re f
+endstream endobj
+xref
+0 5
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000202 00000 n 
+trailer << /Size 5 /Root 1 0 R >>
+startxref
+280
+%%EOF`,
+).toString('base64');
+
+const markersSaved = await windowTest(null, false, async ({ evaluate, send }) => {
+  // Open TOC sidebar and add root + nested marker
+  await click(evaluate, 'Spis treści');
+  await until(() => evaluate("!!document.querySelector('.toc-sidebar')"), 'TOC sidebar open');
+  await evaluate("document.querySelector('.toc-add-root').click()");
+  await until(() => evaluate("!!document.querySelector('.toc-edit-input')"), 'marker rename input');
+  await send('Input.insertText', { text: 'Dział 1: Mechanika' });
+  await pressKey(send, 'Enter', 'Enter', 0, 13);
+  await until(() => evaluate("!document.querySelector('.toc-edit-input')"), 'marker committed');
+
+  // Add nested child marker
+  await evaluate("document.querySelector('.toc-row-actions button[aria-label^=\"Dodaj podznacznik\"]').click()");
+  await until(() => evaluate("!!document.querySelector('.toc-edit-input')"), 'child rename input');
+  await send('Input.insertText', { text: 'Zadanie 4' });
+  await pressKey(send, 'Enter', 'Enter', 0, 13);
+  await until(() => evaluate("!document.querySelector('.toc-edit-input')"), 'child committed');
+
+  // Test Ctrl+K quick jump inside canvas
+  await pressKey(send, 'k', 'KeyK', 2);
+  await until(() => evaluate("!!document.querySelector('.quick-jump input')"), 'quick jump open');
+  await send('Input.insertText', { text: 'Zadanie 4' });
+  await delay(80);
+  assert.equal(
+    await evaluate("document.querySelector('.quick-jump-item')?.textContent.includes('Dział 1: Mechanika › Zadanie 4')"),
+    true,
+    'quick jump should show nested breadcrumb',
+  );
+  await pressKey(send, 'Enter', 'Enter', 0, 13);
+  await until(() => evaluate("!document.querySelector('.quick-jump')"), 'quick jump closed');
+
+  // Open PDF drawer, load in-memory PDF, select crop box, and paste onto canvas
+  await click(evaluate, 'Lista zadań PDF');
+  await until(() => evaluate("!!document.querySelector('.pdf-drawer')"), 'PDF drawer open');
+  await evaluate(`(() => {
+    const dt = new DataTransfer();
+    const bin = Uint8Array.from(atob(${JSON.stringify(samplePdfB64)}), c => c.charCodeAt(0));
+    dt.items.add(new File([bin], 'lista_zadan.pdf', { type: 'application/pdf' }));
+    const ev = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+    document.querySelector('.pdf-drawer').dispatchEvent(ev);
+  })()`);
+  await until(() => evaluate("!!document.querySelector('.pdf-page-frame img')"), 'PDF page rendered', 10000);
+  const frame = await evaluate("document.querySelector('.pdf-page-frame').getBoundingClientRect().toJSON()");
+  await drawPenStroke(
+    send,
+    frame.x + frame.width * 0.15,
+    frame.y + frame.height * 0.15,
+    frame.x + frame.width * 0.8,
+    frame.y + frame.height * 0.55,
+    { steps: 6 },
+  );
+  await until(() => evaluate("!!document.querySelector('.pdf-snip-actions')"), 'PDF snip action bar');
+  await click(evaluate, 'Wklej na kartkę');
+  await until(
+    () => evaluate("window.__sheetApi.getSceneElements().filter(e => !e.isDeleted && e.type === 'image').length === 1"),
+    'pasted cropped PDF image onto canvas',
+    8000,
+  );
+});
+const markersScene = JSON.parse(Buffer.from(markersSaved.files[0].data, 'base64'));
+assert.equal(markersScene.markers.length, 2, 'expected 2 persisted markers');
+assert.equal(markersScene.markers[1].parentId, markersScene.markers[0].id, 'child marker should be nested under parent');
+assert.equal(
+  markersScene.elements.filter((el) => !el.isDeleted && el.type === 'image').length,
+  1,
+  'expected cropped PDF exercise image persisted on canvas',
+);
+
 console.log(
-  'Inline zero-popup math, WolframAlpha syntax, equation solving, precision split eraser, barrel eraser, undo/redo, pasted image, pen samples, checkpoints, page previews, read-only reopen and Magic Pencil live conversion passed.',
+  'Inline zero-popup math, WolframAlpha syntax, equation solving, precision split eraser, barrel eraser, undo/redo, pasted image, pen samples, checkpoints, page previews, read-only reopen, Magic Pencil live conversion, nested markers TOC, Ctrl+K quick jump, and PDF snip-to-canvas passed.',
 );

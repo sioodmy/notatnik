@@ -3,7 +3,7 @@ import { memo, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import type { Tag } from './dates';
 import { MediaBlock, type ShowStory } from './Media';
-import type { Book, Note } from './model';
+import type { AudioPolicy, Book, Media, Note } from './model';
 import { formatDatePill, parseBlockLine, projectBlock } from './richText';
 import { mediaPattern, type Range } from './text';
 import { Action, Icon, Txt, styles, useUI } from './ui';
@@ -56,8 +56,16 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag }:
   </View>;
 }
 
-export const Preview = memo(function Preview({ note, book, showBook, open, menu, toggle, showStory }: {
-  note: Note; book: Book; showBook: boolean; open: () => void; menu: () => void; toggle: (line: number) => void; showStory: ShowStory;
+export const Preview = memo(function Preview({ note, book, showBook, open, menu, toggle, showStory, onConvertAudioToText, onSetAudioPolicy }: {
+  note: Note;
+  book: Book;
+  showBook: boolean;
+  open: () => void;
+  menu: () => void;
+  toggle: (line: number) => void;
+  showStory: ShowStory;
+  onConvertAudioToText?: (media: Media) => void;
+  onSetAudioPolicy?: (media: Media, policy: AudioPolicy | null) => void;
 }) {
   const { c, t } = useUI();
   const [overflow, setOverflow] = useState(false);
@@ -86,7 +94,16 @@ export const Preview = memo(function Preview({ note, book, showBook, open, menu,
           const mediaId = mediaPattern.exec(line)?.[1];
           const media = mediaId && note.media.find(m => m.id === mediaId);
           return media
-            ? <MediaBlock key={`${media.id}:${i}`} compact block={media} showStory={showStory} note={note} />
+            ? <MediaBlock
+                key={`${media.id}:${i}`}
+                compact
+                block={media}
+                showStory={showStory}
+                note={note}
+                writable={!book.readOnly}
+                onConvertAudioToText={!book.readOnly && onConvertAudioToText ? () => onConvertAudioToText(media) : undefined}
+                onSetAudioPolicy={!book.readOnly && onSetAudioPolicy ? policy => onSetAudioPolicy(media, policy) : undefined}
+              />
             : <Paragraph compact key={i} line={line} press={open} toggle={book.readOnly ? undefined : () => toggle(i)} />;
         })}
       </View>

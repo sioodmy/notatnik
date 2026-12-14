@@ -592,7 +592,7 @@ fn minimal_two_page_pdf(page1: &str, page2: &str) -> Vec<u8> {
 }
 
 #[test]
-fn pdf_extraction_indexing_and_agent_tools_respect_vault() -> Result<()> {
+fn pdf_extraction_indexing_and_transcript_search() -> Result<()> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let dir = tempfile::tempdir()?;
     let mut engine = Engine::open(dir.path())?;
@@ -632,104 +632,7 @@ fn pdf_extraction_indexing_and_agent_tools_respect_vault() -> Result<()> {
             .any(|h| h["id"] == pdf_note_id && h["text"].as_str().unwrap().contains("str. 2"))
     );
 
-    // 3. Save a note with a photo album whose own title is generic ("Album")
-    let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xd9]);
-    let save_trip = run(
-        &mut engine,
-        json!({
-            "op":"saveNote","bookId":book,"title":"Wycieczka do Krakowa","emoji":"🗺️",
-            "body":"Wawel i Kazimierz z ekipą\n!{trip}",
-            "media":[{"id":"trip","kind":"album","title":"Album","files":[{"mime":"image/jpeg","data":jpeg}]}]
-        }),
-    );
-    let trip_id = save_trip["createdId"].as_str().unwrap().to_owned();
-
-    // 4. Save a private hidden note and lock the vault — AI agent must NEVER see it!
-    run(
-        &mut engine,
-        json!({"op":"unlock","bookId":book,"password":"secret-password"}),
-    );
-    let priv_snap = run(
-        &mut engine,
-        json!({
-            "op":"saveNote","bookId":book,"title":"Tajny dziennik","emoji":"🔒",
-            "body":"Hasło do sejfu bankowego 998877","media":[]
-        }),
-    );
-    let priv_id = priv_snap["createdId"].as_str().unwrap().to_owned();
-    let priv_rev = priv_snap["notes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|n| n["id"] == priv_id)
-        .unwrap()["revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    run(
-        &mut engine,
-        json!({"op":"protect","id":priv_id,"revision":priv_rev,"hidden":true}),
-    );
-
-    // 5. Agent find_media locates the Krakow photo album via parent note inflection ("wycieczki")
-    let media_res = run(
-        &mut engine,
-        json!({
-            "op":"agentTool","name":"find_media",
-            "args":{"query":"wycieczki do krakowa","kind":"album"},
-            "today":"2026-12-14"
-        }),
-    );
-    assert_eq!(media_res["result"]["items"][0]["noteId"], trip_id);
-    assert_eq!(media_res["widgets"][0]["kind"], "album");
-    assert_eq!(media_res["widgets"][0]["mediaId"], "trip");
-
-    // 6. Agent search_pdf returns exact page 2 + PDF widget
-    let pdf_res = run(
-        &mut engine,
-        json!({
-            "op":"agentTool","name":"search_pdf",
-            "args":{"query":"zaliczenie"},
-            "today":"2026-12-14"
-        }),
-    );
-    assert_eq!(pdf_res["result"]["documents"][0]["matches"][0]["page"], 2);
-    assert_eq!(pdf_res["widgets"][0]["kind"], "pdf");
-    assert_eq!(pdf_res["widgets"][0]["page"], 2);
-
-    // 7. Agent get_calendar_events finds Thursday 2026-12-17 task + calendar widget
-    let cal_res = run(
-        &mut engine,
-        json!({
-            "op":"agentTool","name":"get_calendar_events",
-            "args":{"from_date":"2026-12-17","to_date":"2026-12-17"},
-            "today":"2026-12-14"
-        }),
-    );
-    assert_eq!(cal_res["result"]["events"].as_array().unwrap().len(), 1);
-    assert_eq!(cal_res["widgets"][0]["kind"], "calendar");
-
-    // 8. Locked vault isolation: agent search & read_note CANNOT access hidden note!
-    let leak_search = run(
-        &mut engine,
-        json!({
-            "op":"agentTool","name":"search_notes",
-            "args":{"query":"998877"},
-            "today":"2026-12-14"
-        }),
-    );
-    assert!(leak_search["result"]["hits"].as_array().unwrap().is_empty());
-    assert!(
-        engine
-            .execute(json!({
-                "op":"agentTool","name":"read_note",
-                "args":{"note_id":priv_id},
-                "today":"2026-12-14"
-            }))
-            .is_err()
-    );
-
-    // 9. Reject fake PDF payload
+    // 3. Reject fake PDF payload
     assert!(
         engine
             .execute(json!({
@@ -739,7 +642,7 @@ fn pdf_extraction_indexing_and_agent_tools_respect_vault() -> Result<()> {
             .is_err()
     );
 
-    // 10. Voice transcript caching (SetTranscript) + search + AI mutation tools (toggle_todo, edit_note, create_note)
+    // 4. Voice transcript caching (SetTranscript) + search indexing
     let voice_snap = run(
         &mut engine,
         json!({
@@ -762,48 +665,265 @@ fn pdf_extraction_indexing_and_agent_tools_respect_vault() -> Result<()> {
             .unwrap()["media"][0]["transcript"],
         "Pamiętaj odebrać paczkę z paczkomatu przed osiemnastą"
     );
-    let tr_search = run(
-        &mut engine,
-        json!({"op":"agentTool","name":"search_notes","args":{"query":"paczkomat"}}),
+    let tr_search = run(&mut engine, json!({"op":"search","query":"paczkomat"}));
+    assert!(
+        tr_search
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == voice_note_id)
     );
-    assert_eq!(tr_search["result"]["hits"][0]["noteId"], voice_note_id);
+    Ok(())
+}
 
-    // Toggle todo by Polish text match
-    let toggled = run(
-        &mut engine,
-        json!({"op":"agentTool","name":"toggle_todo","args":{"note_id":voice_note_id,"task_text":"mleko","checked":true}}),
-    );
-    assert_eq!(toggled["mutated"], true);
-    assert_eq!(toggled["result"]["checked"], true);
+#[test]
+fn audio_to_text_block_conversion_and_retention_cleanup() -> Result<()> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
 
-    // Append text to note via edit_note
-    let edited = run(
-        &mut engine,
-        json!({"op":"agentTool","name":"edit_note","args":{"note_id":voice_note_id,"mode":"append","content":"- [ ] Chleb razowy"}}),
-    );
-    assert_eq!(edited["mutated"], true);
-    let read_back = run(
-        &mut engine,
-        json!({"op":"agentTool","name":"read_note","args":{"note_id":voice_note_id}}),
-    );
-    let body = read_back["result"]["body"].as_str().unwrap();
-    assert!(body.contains("- [x] Kupić mleko"));
-    assert!(body.contains("- [ ] Chleb razowy"));
-    assert!(body.contains("paczkomatu"));
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
 
-    // Create a new note via create_note
-    let created = run(
-        &mut engine,
-        json!({"op":"agentTool","name":"create_note","args":{"title":"Plan piątkowy","emoji":"✨","body":"- [ ] Siłownia"}}),
-    );
-    assert_eq!(created["mutated"], true);
-    assert_eq!(created["result"]["created"], true);
+    let big_payload = STANDARD.encode(vec![0x55u8; 2 * 1024 * 1024]); // 2 MiB audio
+    let small_payload = STANDARD.encode(vec![0x44u8; 32 * 1024]); // 32 KiB audio
+    let old_ts = 1_700_000_000_000u64;
 
-    // Locked private note CANNOT be modified by edit_note or toggle_todo
+    let snap = run(
+        &mut engine,
+        json!({
+            "op":"saveNote","bookId":book,"title":"Wykłady","emoji":"🎓",
+            "body":"!{a_big}\n!{a_small}\n!{a_keep}\n!{a_notr}\n!{a_manual}",
+            "media":[
+                {"id":"a_big","kind":"audio","title":"Wykład 1","durationSecs":3600,"recordedAt":old_ts,"transcript":"[00:00] Algorytmy grafowe i drzewa rozpinające.","files":[{"mime":"audio/mpeg","data":big_payload}]},
+                {"id":"a_small","kind":"audio","title":"Krótka","durationSecs":20,"recordedAt":old_ts,"transcript":"Krótka notatka.","files":[{"mime":"audio/mpeg","data":small_payload}]},
+                {"id":"a_keep","kind":"audio","title":"Ważny wywiad","durationSecs":3600,"recordedAt":old_ts,"audioPolicy":"keep","transcript":"Wywiad zachowany na zawsze.","files":[{"mime":"audio/mpeg","data":big_payload}]},
+                {"id":"a_notr","kind":"audio","title":"Bez transkrypcji","durationSecs":1800,"recordedAt":old_ts,"audioPolicy":"auto7","files":[{"mime":"audio/mpeg","data":big_payload}]},
+                {"id":"a_manual","kind":"audio","title":"Wykład 2","durationSecs":2700,"recordedAt":old_ts,"transcript":"[00:00] Sieci neuronowe i propagacja wsteczna.","files":[{"mime":"audio/mpeg","data":small_payload}]}
+            ]
+        }),
+    );
+    let note_id = snap["createdId"].as_str().unwrap().to_owned();
+
+    // Cannot convert untranscribed audio to text block
     assert!(
         engine
-            .execute(json!({"op":"agentTool","name":"edit_note","args":{"note_id":priv_id,"mode":"append","content":"hack"}}))
+            .execute(json!({"op":"convertAudioToText","noteId":note_id,"mediaId":"a_notr"}))
             .is_err()
+    );
+
+    // Manual conversion strips audio, keeps duration & transcript, remains searchable
+    let after_manual = run(
+        &mut engine,
+        json!({"op":"convertAudioToText","noteId":note_id,"mediaId":"a_manual"}),
+    );
+    let note = after_manual["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == note_id)
+        .unwrap();
+    let converted = note["media"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "a_manual")
+        .unwrap();
+    assert_eq!(converted["kind"], "transcript");
+    assert_eq!(converted["files"].as_array().unwrap().len(), 0);
+    assert_eq!(converted["durationSecs"], 2700);
+    assert!(
+        run(&mut engine, json!({"op":"search","query":"propagacja"}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == note_id && h["text"].as_str().unwrap().contains("Wykład 2"))
+    );
+
+    // Enable global 30-day auto-cleanup for audio >= 1 MB
+    run(
+        &mut engine,
+        json!({"op":"settings","language":"pl","theme":"light","sleepDays":30,"audioCleanupDays":30,"audioCleanupMinMb":1}),
+    );
+    // Sweep at +31 days
+    let swept = run(
+        &mut engine,
+        json!({"op":"sweepAudioCleanup","nowMs": old_ts + 31 * 86_400_000}),
+    );
+    let media = swept["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == note_id)
+        .unwrap()["media"]
+        .as_array()
+        .unwrap();
+    let kind_of = |id: &str| {
+        media.iter().find(|m| m["id"] == id).unwrap()["kind"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(kind_of("a_big"), "transcript"); // >= 1 MB & > 30d & transcribed -> converted!
+    assert_eq!(kind_of("a_small"), "audio"); // < 1 MB -> kept!
+    assert_eq!(kind_of("a_keep"), "audio"); // pinned "keep" -> kept!
+    assert_eq!(kind_of("a_notr"), "audio"); // no transcript -> NEVER stripped!
+
+    // Per-clip policy overrides global size threshold
+    run(
+        &mut engine,
+        json!({"op":"setAudioPolicy","noteId":note_id,"mediaId":"a_small","policy":"auto7"}),
+    );
+    let swept2 = run(
+        &mut engine,
+        json!({"op":"sweepAudioCleanup","nowMs": old_ts + 10 * 86_400_000}),
+    );
+    let media2 = swept2["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == note_id)
+        .unwrap()["media"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        media2.iter().find(|m| m["id"] == "a_small").unwrap()["kind"],
+        "transcript"
+    );
+
+    // Spoken date extraction in voice transcripts feeds directly into Calendar!
+    // 2026-12-14 12:00:00 UTC (Monday) = 1797249600000 ms
+    let mon_ms = 1_797_249_600_000u64;
+    let reminder_snap = run(
+        &mut engine,
+        json!({
+            "op":"saveNote","bookId":book,"title":"Sprawy","emoji":"🐱",
+            "body":"!{v_date}",
+            "media":[{"id":"v_date","kind":"audio","title":"Przypomnienie","recordedAt":mon_ms,"files":[{"mime":"audio/mpeg","data":small_payload}]}]
+        }),
+    );
+    let rem_id = reminder_snap["createdId"].as_str().unwrap().to_owned();
+    let after_spoken = run(
+        &mut engine,
+        json!({
+            "op":"setTranscript","noteId":rem_id,"mediaId":"v_date",
+            "transcript":"Jutro trzeba kupić masło, a w czwartek jechać z kotem do weterynarza."
+        }),
+    );
+    let saved_tr = after_spoken["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == rem_id)
+        .unwrap()["media"][0]["transcript"]
+        .as_str()
+        .unwrap();
+    assert!(saved_tr.contains("@{2026-12-15}"), "got: {saved_tr}");
+    assert!(saved_tr.contains("@{2026-12-17}"), "got: {saved_tr}");
+
+    let dec = run(&mut engine, json!({"op":"calendar","month":"2026-12"}));
+    let dec_arr = dec.as_array().unwrap();
+    assert!(
+        dec_arr
+            .iter()
+            .any(|ev| ev["id"] == rem_id && ev["date"] == "2026-12-15")
+    );
+    assert!(
+        dec_arr
+            .iter()
+            .any(|ev| ev["id"] == rem_id && ev["date"] == "2026-12-17")
+    );
+
+    // ParseDates command works directly for dictation too
+    let parsed = run(
+        &mut engine,
+        json!({"op":"parseDates","text":"jutro trzeba kupić masło","anchorMs":mon_ms}),
+    );
+    assert_eq!(parsed["text"], "@{2026-12-15} trzeba kupić masło");
+    Ok(())
+}
+
+#[test]
+fn sheet_markers_are_indexed_with_nested_breadcrumbs_and_searchable() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let scene = json!({
+        "version": 1,
+        "paper": "dots",
+        "elements": [],
+        "files": {},
+        "markers": [
+            {"id": "ch1", "title": "Dział 1: Elektrostatyka", "parentId": null, "order": 0, "y": 80.0},
+            {"id": "t1", "title": "Prawo Gaussa", "parentId": "ch1", "order": 0, "y": 240.0},
+            {"id": "z3", "title": "Zadanie 3 (kula)", "parentId": "t1", "order": 0, "y": 1450.5},
+            {"id": "cycA", "title": "Pętla A", "parentId": "cycB", "order": 1, "y": 10.0},
+            {"id": "cycB", "title": "Pętla B", "parentId": "cycA", "order": 2, "y": 20.0}
+        ]
+    });
+    let scene_b64 = STANDARD.encode(serde_json::to_vec(&scene)?);
+    let jpeg_b64 = STANDARD.encode([0xffu8, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    let saved = run(
+        &mut engine,
+        json!({
+            "op": "saveNote",
+            "bookId": book,
+            "title": "Fizyka lista 2",
+            "emoji": "⚡",
+            "body": "Wstęp\n!{sheet1}",
+            "media": [{
+                "id": "sheet1",
+                "kind": "sheet",
+                "title": "Rozwiązania",
+                "files": [
+                    {"mime": "application/vnd.notatnik.sheet+json", "data": scene_b64},
+                    {"mime": "image/jpeg", "page": 0, "data": jpeg_b64}
+                ]
+            }]
+        }),
+    );
+    let note_id = saved["createdId"].as_str().unwrap().to_owned();
+
+    // Direct title search (diacritic-insensitive)
+    let hits = run(&mut engine, json!({"op": "search", "query": "zadanie 3"}));
+    let hit = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["markerId"] == "z3")
+        .expect("marker hit should be present");
+    assert_eq!(hit["id"], note_id);
+    assert_eq!(hit["mediaId"], "sheet1");
+    assert_eq!(hit["markerY"], 1450.5);
+    assert_eq!(hit["line"], 2);
+    assert!(
+        hit["text"]
+            .as_str()
+            .unwrap()
+            .contains("Dział 1: Elektrostatyka › Prawo Gaussa › Zadanie 3 (kula)")
+    );
+
+    // Multi-token search across chapter + exercise title
+    let multi = run(&mut engine, json!({"op": "search", "query": "dzial kula"}));
+    assert!(
+        multi
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["markerId"] == "z3")
+    );
+
+    // Regex search on markers works and cyclic parentIds never hang
+    let re_hits = run(
+        &mut engine,
+        json!({"op": "search", "query": "re:Gaussa.*kula"}),
+    );
+    assert!(
+        re_hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["markerId"] == "z3")
     );
     Ok(())
 }

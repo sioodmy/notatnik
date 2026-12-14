@@ -3,6 +3,8 @@ import { Alert, Pressable, View } from 'react-native';
 import { pickBackup, shareBackup } from './files';
 import { execute } from './native';
 import type { Book, Mutate, Note, Settings, Snapshot } from './model';
+import { Paragraph } from './NoteView';
+import { mediaPattern } from './text';
 import { Action, Button, Field, Group, Icon, Row, Segments, Sheet, Txt, styles, useUI } from './ui';
 
 export type Panel =
@@ -89,8 +91,12 @@ export function NoteMenu({ original, book, note, mutate, close, navigate, open, 
   }
   return <Sheet title={note.title || t('Bez tytułu', 'Untitled')} close={close}>
     {original && [original,note].map((version, index) => <Group key={version.id} title={index ? t('Równoległa edycja','Concurrent edit') : t('Oryginał','Original')}>
-      <Txt>{version.emoji} {version.title}</Txt>
-      <Txt>{version.body}</Txt>
+      <Txt style={{ fontWeight: '600' }}>{version.emoji} {version.title}</Txt>
+      <View style={{ gap: 2 }}>
+        {version.body.split('\n').filter(line => !mediaPattern.test(line)).map((line, i) => (
+          <Paragraph key={i} compact line={line} />
+        ))}
+      </View>
       {version.media.map(m => <Txt key={m.id} muted>{m.title}</Txt>)}
       {!book.readOnly && <Button label={index ? t('Zachowaj tę wersję','Keep this version') : t('Zachowaj oryginał','Keep original')}
         disabled={busy} onPress={() => run({op:'resolveConflict',id,revision,originalRevision:original.revision,keepVariant:!!index})} />}

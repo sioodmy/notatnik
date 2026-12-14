@@ -1,4 +1,5 @@
 import { formatDate, parseTag, type Tag } from './dates';
+import { parseInlineRuns } from './richText';
 
 export type Range = { start: number; end: number };
 export const caret = (start: number): Range => ({ start, end: start });
@@ -46,11 +47,13 @@ export function spans(line: string): Span[] {
 }
 
 export function snippet(line: string, language: 'pl' | 'en', agenda = false) {
-  const text = line.slice(0, 600).replace(prefixPattern, '');
+  if (mediaPattern.test(line)) return '';
+  const text = line.slice(0, 600).replace(/^(?:#{1,3} |- \[[ xX]\](?: |$)|- )/, '');
   const task = taskPattern.exec(line);
   const prefix = task ? (task[1] === ' ' ? '○ ' : '✓ ') : '';
-  const parts = spans(text).map(({ tag, value }) => {
-    if (!tag) return value;
+  const parts = parseInlineRuns(text).map(run => {
+    if (run.type === 'text') return run.text;
+    const { tag } = run;
     const rhythm = tag.rhythm ? `↻ ${tag.rhythm.every}${tag.rhythm.unit}` : '';
     return agenda ? rhythm : `${formatDate(tag.date, language)} ${rhythm}`;
   });

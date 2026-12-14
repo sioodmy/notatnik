@@ -11,8 +11,8 @@ pub fn col() -> Div {
 pub fn space() -> Div {
     div().flex_1()
 }
-pub fn icon(name: I) -> Svg {
-    svg().path(name.path()).flex_none().size(px(17.))
+pub fn icon(name: I) -> gpui_component::Icon {
+    gpui_component::Icon::new(name).flex_none().size(px(17.))
 }
 pub fn label(name: I, text: &'static str) -> Div {
     row().gap_2().child(icon(name)).child(text)
@@ -165,7 +165,7 @@ impl Notebook {
         let mut books = col().gap_1();
         for book in std::iter::once(None).chain(self.db.books.iter().map(Some)) {
             let selected = book.map(|b| b.id.clone());
-            let current = selected == self.selected && !self.agenda;
+            let current = selected == self.selected && !self.agenda && !self.assistant;
             let mut item = row().gap_3().w_full();
             if let Some(book) = book {
                 item = item
@@ -194,19 +194,42 @@ impl Notebook {
                 }),
             );
             if book.is_none() {
-                books = books.child(
-                    row()
-                        .justify_between()
-                        .pl_2()
-                        .mt_3()
-                        .child(
-                            self.caption(self.t("Notatniki", "Notebooks"))
-                                .font_weight(FontWeight::SEMIBOLD),
+                books = books
+                    .child(
+                        btn(
+                            cx,
+                            "nav-assistant",
+                            row()
+                                .gap_3()
+                                .w_full()
+                                .child(icon(I::Sparkles).text_color(if self.assistant {
+                                    c.red
+                                } else {
+                                    c.ink
+                                }))
+                                .child(div().flex_1().child(self.t("Asystent", "Assistant")))
+                                .child(self.caption("Ctrl J").text_size(px(11.))),
+                            |s, w, cx| s.open_assistant(w, cx),
                         )
-                        .child(btn(cx, "add-book", icon(I::Plus), |s, w, cx| {
-                            s.show(Panel::Create, w, cx)
-                        })),
-                );
+                        .h(px(38.))
+                        .justify_start()
+                        .when(self.assistant, |b| {
+                            b.bg(c.paper).shadow_sm().font_weight(FontWeight::SEMIBOLD)
+                        }),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .pl_2()
+                            .mt_3()
+                            .child(
+                                self.caption(self.t("Notatniki", "Notebooks"))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(btn(cx, "add-book", icon(I::Plus), |s, w, cx| {
+                                s.show(Panel::Create, w, cx)
+                            })),
+                    );
             }
         }
         let footer = col()
@@ -265,7 +288,9 @@ impl Notebook {
     fn header(&self, cx: &Cx) -> Div {
         let c = self.colors();
         let book = self.active();
-        let name = if self.agenda {
+        let name = if self.assistant {
+            self.t("Asystent", "Assistant")
+        } else if self.agenda {
             self.t("Kalendarz", "Calendar")
         } else {
             book.map_or(self.t("Wszystkie", "All notes"), |b| b.name.as_str())
@@ -281,7 +306,7 @@ impl Notebook {
             })
             .text_color(c.dim),
         );
-        if let Some(book) = book.filter(|_| !self.agenda) {
+        if let Some(book) = book.filter(|_| !self.agenda && !self.assistant) {
             head = head.child(
                 btn(cx, "rename", title, |s, w, cx| {
                     if s.active().is_some_and(|b| !b.read_only) {
@@ -434,17 +459,35 @@ impl Render for Notebook {
             .line_height(px(21.))
             .on_mouse_move(cx.listener(|s, _, _, _| s.last_input = Instant::now()))
             .on_scroll(cx.listener(|s, _, _, _| s.last_input = Instant::now()));
+        if self.sheet.is_some() {
+            return root
+                .justify_center()
+                .items_center()
+                .child(self.caption(self.t(
+                    "Kartka jest otwarta w osobnym oknie.",
+                    "Sheet open in a separate window.",
+                )));
+        }
         if let Some(d) = &self.draft {
             root = root.child(self.editor(d, w, cx));
         } else {
             if !self.collapsed {
                 root = root.child(self.sidebar(cx));
             }
-            root = root.child(col().flex_1().child(self.header(cx)).child(if self.agenda {
+            let main_body = if self.assistant {
+                self.assistant_view(cx)
+            } else if self.agenda {
                 self.agenda_view(cx)
             } else {
                 self.list(cx)
-            }));
+            };
+            let hide_header = self.assistant && self.chat.voice_open;
+            root = root.child(
+                col()
+                    .flex_1()
+                    .when(!hide_header, |col_el| col_el.child(self.header(cx)))
+                    .child(main_body),
+            );
         }
         if self.panel != Panel::None {
             root = root.child(self.dialog(w, cx));

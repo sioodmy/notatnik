@@ -225,19 +225,27 @@ pub struct Content {
 #[serde(deny_unknown_fields)]
 pub struct Media {
     pub id: String,
-    title: String,
-    kind: String,
+    pub(crate) title: String,
+    pub(crate) kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    peaks: Vec<u8>,
-    files: Vec<Attachment>,
+    pub(crate) peaks: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pages: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) transcript: Option<Arc<str>>,
+    pub(crate) files: Vec<Attachment>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Attachment {
-    mime: String,
-    data: Arc<str>,
+pub(crate) struct Attachment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    preview: Option<Arc<str>>,
+    pub(crate) page: Option<u32>,
+    pub(crate) mime: String,
+    pub(crate) data: Arc<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preview: Option<Arc<str>>,
 }
 impl Content {
     pub fn validate(&self) -> Result<usize> {
@@ -259,17 +267,56 @@ impl Content {
                 "Invalid attachment ID or title"
             );
             let audio = m.kind == "audio";
+            let sheet = m.kind == "sheet";
+            let pdf = m.kind == "pdf";
             ensure!(
                 m.peaks.len() <= 64 && (audio || m.peaks.is_empty()),
                 "Invalid waveform"
             );
             ensure!(
+                pdf || (m.pages.is_none() && m.text.is_none()),
+                "Unexpected document metadata"
+            );
+            ensure!(
+                audio || m.transcript.is_none(),
+                "Unexpected audio transcript"
+            );
+            if let Some(text) = &m.text {
+                ensure!(text.len() <= 2 * MIB, "Extracted document text is too long");
+            }
+            if let Some(transcript) = &m.transcript {
+                ensure!(transcript.len() <= MIB, "Audio transcript is too long");
+            }
+            ensure!(
                 (audio && m.files.len() == 1)
-                    || (m.kind == "album" && (1..=100).contains(&m.files.len())),
+                    || (m.kind == "album" && (1..=100).contains(&m.files.len()))
+                    || (sheet && m.files.len() >= 2)
+                    || (pdf && m.files.len() == 1),
                 "Invalid media block"
             );
-            for f in &m.files {
-                let valid = if audio {
+            let mut last_page = None;
+            for (i, f) in m.files.iter().enumerate() {
+                if sheet && i > 0 {
+                    let page = f.page.unwrap_or((i - 1) as u32);
+                    ensure!(
+                        last_page.map_or(page == 0, |previous| page > previous),
+                        "Invalid sheet page order"
+                    );
+                    last_page = Some(page);
+                } else {
+                    ensure!(f.page.is_none(), "Unexpected sheet page");
+                }
+                let valid = if sheet {
+                    f.preview.is_none()
+                        && f.mime
+                            == if i == 0 {
+                                "application/vnd.notatnik.sheet+json"
+                            } else {
+                                "image/jpeg"
+                            }
+                } else if pdf {
+                    f.mime == "application/pdf"
+                } else if audio {
                     matches!(
                         f.mime.as_str(),
                         "audio/mpeg"
@@ -300,10 +347,32 @@ impl Content {
                     "Invalid file type or size"
                 );
                 if let Some(preview) = &f.preview {
-                    ensure!(!audio && preview.len() <= 32768, "Invalid album thumbnail");
+                    ensure!(
+                        !audio && !sheet && preview.len() <= 32768,
+                        "Invalid thumbnail"
+                    );
                     bytes += STANDARD.decode(preview.as_bytes())?.len();
                 }
-                bytes += STANDARD.decode(f.data.as_bytes())?.len();
+                let decoded = STANDARD.decode(f.data.as_bytes())?;
+                if sheet && i == 0 {
+                    let scene: serde_json::Value = serde_json::from_slice(&decoded)?;
+                    ensure!(
+                        scene["version"].as_u64() == Some(1)
+                            && scene["elements"].is_array()
+                            && scene["files"].is_object(),
+                        "Invalid sheet scene"
+                    );
+                }
+                if sheet && i > 0 {
+                    ensure!(
+                        decoded.starts_with(&[0xff, 0xd8, 0xff]),
+                        "Invalid sheet preview"
+                    );
+                }
+                if pdf {
+                    ensure!(crate::pdf::is_pdf_header(&decoded), "Invalid PDF document");
+                }
+                bytes += decoded.len();
                 ensure!(bytes <= 24 * MIB, "Media limit exceeded");
             }
         }

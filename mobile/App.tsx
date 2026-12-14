@@ -1,21 +1,26 @@
 import { StatusBar } from 'expo-status-bar';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, Keyboard, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { AiChat } from './src/AiChat';
+import { stopAiGeneration, unloadAiModel } from './src/aiRuntime';
 import { Playback } from './src/Audio';
 import { Calendar } from './src/Calendar';
 import { DevicesSheet, JoinSheet, UnlockSheet } from './src/Devices';
 import { Editor, type Session } from './src/Editor';
 import { BookSheet, Library, NoteMenu, SettingsSheet, type Panel } from './src/Library';
-import { Story } from './src/Media';
+import { SheetPreview, Story } from './src/Media';
 import { mediaBytes, notesIn, saveCommand, type Media, type Note, type Snapshot } from './src/model';
 import { Preview } from './src/NoteView';
+import { PdfViewer } from './src/PdfViewer';
+import { releasePiper } from './src/piperRuntime';
 import { Search } from './src/Search';
 import { toggleTask } from './src/text';
 import {
   Action, Button, Icon, Preferences, ReducedMotion, Reveal, Row, Sheet, Txt, defaults, styles, useMotionPreference, useUI, type IconName,
 } from './src/ui';
 import { useCore } from './src/useCore';
+import { enqueueLazyVoiceNotes, onWhisperTranscript, releaseWhisper } from './src/whisperRuntime';
 
 export default function App() {
   const reduced = useMotionPreference();
@@ -32,6 +37,10 @@ export default function App() {
     search(false);
     navigate(undefined);
     setStory(undefined);
+    stopAiGeneration();
+    void unloadAiModel();
+    void releasePiper();
+    void releaseWhisper();
     if (session?.original?.hidden) {
       // Never persist plaintext drafts. Reopen only after a fresh unlock.
       if (session.draft !== session.original) privateDraft.current = session;
@@ -79,7 +88,11 @@ export default function App() {
                   }
                 }}
                 showStory={(album, start) => { select(undefined); setStory({ album, start }); }} />
-              {story && <Story album={story.album} start={story.start} close={() => setStory(undefined)} />}
+              {story?.album.kind === 'sheet'
+                ? <SheetPreview sheet={story.album} close={() => setStory(undefined)} />
+                : story?.album.kind === 'pdf'
+                  ? <PdfViewer pdf={story.album} initialPage={story.start + 1} close={() => setStory(undefined)} />
+                  : story && <Story album={story.album} start={story.start} close={() => setStory(undefined)} />}
             </>}
             {covered && <View accessibilityViewIsModal style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: paper }]}>
               <Icon name="lock-closed-outline" size={42} />
@@ -108,29 +121,48 @@ type WorkspaceProps = {
 };
 
 function Workspace({ data, core, panel, close, navigate, searching, search, session, acknowledge, change, edit, resume, showStory }: WorkspaceProps) {
-  const { t, c } = useUI();
+  const { t, c, language } = useUI();
   const [selected, setSelected] = useState<string | null>(null);
-  const [calendar, setCalendar] = useState(false);
+  const [mode, setMode] = useState<'notes' | 'calendar' | 'assistant'>('notes');
   const [refreshing, setRefreshing] = useState(false);
   const list = useRef<FlatList<Note>>(null);
   const { mutate, lock, syncErrors } = core;
   const { books, notes } = data;
+  const calendar = mode === 'calendar';
+  const assistant = mode === 'assistant';
   const book = selected === null ? books[0] : books.find(b => b.id === selected);
   const shown = useMemo(() => notesIn(notes, book?.id), [notes, book?.id]);
   const writable = books.filter(b => !b.readOnly);
-  const section = calendar ? t('Kalendarz', 'Calendar') : book?.name ?? t('Wszystkie', 'All notes');
+  const section = assistant
+    ? t('Asystent', 'Assistant')
+    : calendar
+      ? t('Kalendarz', 'Calendar')
+      : book?.name ?? t('Wszystkie', 'All notes');
   const panelBook = panel && 'bookId' in panel ? books.find(b => b.id === panel.bookId) : undefined;
   const menuNote = panel?.kind === 'note' ? notes.find(n => n.id === panel.id) : undefined;
   const noteBook = books.find(b => b.id === menuNote?.bookId);
   const editingBook = books.find(b => b.id === session?.draft.bookId);
   const anyUnlocked = books.some(b => b.unlocked);
-  const locked = !book || calendar ? !anyUnlocked : !book.unlocked;
+  const locked = !book || calendar || assistant ? !anyUnlocked : !book.unlocked;
   const before = useMemo(() => notes.reduce((size, note) => note.bookId === editingBook?.id && note.id !== session?.draft.id
     ? size + mediaBytes(note.media) : size, 0), [notes, editingBook?.id, session?.draft.id]);
+
+  // Lazy background Whisper transcription for un-transcribed voice notes (once model cached)
+  useEffect(() => {
+    const writableIds = new Set(books.filter(b => !b.readOnly).map(b => b.id));
+    void enqueueLazyVoiceNotes(notes, writableIds, language);
+  }, [notes, books, language]);
+
+  useEffect(() => {
+    return onWhisperTranscript(() => {
+      void mutate({ op: 'snapshot' });
+    });
+  }, [mutate]);
+
   function select(id?: string) {
     close();
     setSelected(id ?? '');
-    setCalendar(false);
+    setMode('notes');
   }
   function open(note: Note, line?: number, column?: number) {
     edit(resume(note) ?? { draft: note, original: note, line, column });
@@ -139,7 +171,7 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
     edit({ draft: { bookId, title: '', body: '', emoji: '', media: [] } });
   }
   function add() {
-    if (book && !calendar && !book.readOnly) create(book.id);
+    if (book && !calendar && !assistant && !book.readOnly) create(book.id);
     else if (writable.length === 1) create(writable[0].id);
     else navigate({ kind: writable.length ? 'destination' : 'create' });
   }
@@ -157,21 +189,33 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
         <View style={[styles.row, { paddingHorizontal: 14, paddingTop: 6, gap: 2 }]}>
           <Button label={t('Biblioteka', 'Library')} icon="library-outline" onPress={() => navigate({ kind: 'library' })} />
           <View style={styles.grow} />
-          {book && !calendar && <Action icon={book.connected ? 'sync-circle-outline' : 'share-social-outline'}
+          {book && !calendar && !assistant && <Action icon={book.connected ? 'sync-circle-outline' : 'share-social-outline'}
             color={book.connected ? c.accent : c.dim} label={t('Urządzenia', 'Devices')} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />}
-          {(!locked || (book && !calendar && (!book.readOnly || book.protected))) && <Action
+          {(!locked || (book && !calendar && !assistant && (!book.readOnly || book.protected))) && <Action
             icon={locked ? 'lock-closed-outline' : 'lock-open'} color={locked ? c.dim : c.accent}
             label={locked ? t('Odblokuj prywatne', 'Unlock private notes') : t('Zablokuj prywatne', 'Lock private notes')}
             onPress={() => { if (!locked) lock(); else if (book) navigate({ kind: 'unlock', bookId: book.id }); }} />}
         </View>
-        <View style={[styles.row, { paddingHorizontal: 22, paddingTop: 8, paddingBottom: 10 }]}>
-          {!calendar && book && <View style={{ width: 6, height: 29, borderRadius: 3, backgroundColor: book.color }} />}
-          <Txt numberOfLines={2} style={[styles.title, styles.grow]}>{section}</Txt>
-          {book?.readOnly && !calendar && <Txt muted style={styles.small}>{t('Tylko odczyt', 'Read only')}</Txt>}
-        </View>
-        {book && syncErrors.includes(book.id) && !calendar && <Button icon="sync-outline" active
+        {!assistant && (
+          <View style={[styles.row, { paddingHorizontal: 22, paddingTop: 8, paddingBottom: 10 }]}>
+            {!calendar && book && <View style={{ width: 6, height: 29, borderRadius: 3, backgroundColor: book.color }} />}
+            <Txt numberOfLines={2} style={[styles.title, styles.grow]}>{section}</Txt>
+            {book?.readOnly && !calendar && <Txt muted style={styles.small}>{t('Tylko odczyt', 'Read only')}</Txt>}
+          </View>
+        )}
+        {book && syncErrors.includes(book.id) && !calendar && !assistant && <Button icon="sync-outline" active
           label={t('Brak połączenia · ponów', 'Offline · retry')} onPress={refresh} disabled={refreshing} style={{ marginHorizontal: 20 }} />}
-        {calendar ? <Reveal style={{ flex: 1 }}><Calendar notes={notes} open={open} /></Reveal>
+        {assistant ? (
+          <Reveal style={{ flex: 1 }}>
+            <AiChat
+              notes={notes}
+              book={book}
+              openNote={open}
+              showStory={showStory}
+              onMutated={async () => { await mutate({ op: 'snapshot' }); }}
+            />
+          </Reveal>
+        ) : calendar ? <Reveal style={{ flex: 1 }}><Calendar notes={notes} open={open} /></Reveal>
           : <Reveal key={book?.id ?? 'all'} style={{ flex: 1 }}>
             <FlatList ref={list} data={shown} keyExtractor={note => note.id} contentContainerStyle={{ paddingHorizontal: 22, flexGrow: 1, paddingBottom: 24 }}
               refreshing={refreshing} onRefresh={refresh} initialNumToRender={5} maxToRenderPerBatch={4} windowSize={5}
@@ -189,11 +233,12 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
                   toggle={index => void mutate(saveCommand({ ...item, body: toggleTask(item.body, index) }))} /> : null;
               }} />
           </Reveal>}
-        <View style={[styles.row, { paddingHorizontal: 20, paddingVertical: 8, justifyContent: 'space-between', borderTopWidth: StyleSheet.hairlineWidth, borderColor: c.line }]}>
-          <Tab label={t('Notatki', 'Notes')} icon="reader-outline" active={!calendar} onPress={() => calendar ? setCalendar(false) : list.current?.scrollToOffset({ offset: 0 })} />
-          <Tab label={t('Kalendarz', 'Calendar')} icon="calendar-outline" active={calendar} onPress={() => setCalendar(true)} />
+        <View style={[styles.row, { paddingHorizontal: 14, paddingVertical: 8, justifyContent: 'space-between', borderTopWidth: StyleSheet.hairlineWidth, borderColor: c.line }]}>
+          <Tab label={t('Notatki', 'Notes')} icon="reader-outline" active={mode === 'notes'} onPress={() => mode !== 'notes' ? setMode('notes') : list.current?.scrollToOffset({ offset: 0 })} />
+          <Tab label={t('Kalendarz', 'Calendar')} icon="calendar-outline" active={calendar} onPress={() => setMode('calendar')} />
+          <Tab label={t('Asystent', 'Assistant')} icon="sparkles-outline" active={assistant} onPress={() => setMode('assistant')} />
           <Tab label={t('Szukaj', 'Search')} icon="search-outline" onPress={() => search(true)} />
-          <Action icon="add" size={30} label={t('Nowa notatka', 'New note')} color="#fff" onPress={add} style={{ width: 50, height: 50, borderRadius: 18, backgroundColor: c.button }} />
+          <Action icon="add" size={28} label={t('Nowa notatka', 'New note')} color="#fff" onPress={add} style={{ width: 46, height: 46, borderRadius: 16, backgroundColor: c.button }} />
         </View>
       </View>
     </SafeAreaView>

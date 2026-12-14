@@ -1,8 +1,10 @@
 //! One offline engine per app installation. UI commands are serialized by the
 //! caller. Incoming peer changes commit under the same lock as local writes.
+mod agent_tools;
 mod archive;
 mod crypto;
 mod model;
+pub mod pdf;
 mod queries;
 mod reconcile;
 mod storage;
@@ -11,7 +13,10 @@ mod sync;
 mod tests;
 mod transport;
 
+pub use agent_tools::tool_definitions;
+
 use anyhow::{Context, Result, anyhow, ensure};
+use chrono::NaiveDate;
 use crypto::{Secret, Vault};
 use model::{Backup, Book, Content, Document, Entry, Id, Library, Media};
 use queries::Indexed;
@@ -122,6 +127,26 @@ enum Command {
     },
     Disconnect {
         book_id: Id,
+    },
+    ExtractPdf {
+        data: String,
+    },
+    SetTranscript {
+        note_id: Id,
+        media_id: String,
+        transcript: String,
+    },
+    AgentToolsSchema,
+    AgentTool {
+        name: String,
+        #[serde(default)]
+        args: Value,
+        #[serde(default)]
+        today: Option<String>,
+        #[serde(default)]
+        book_id: Option<Id>,
+        #[serde(default)]
+        language: Option<String>,
     },
 }
 
@@ -411,7 +436,7 @@ impl Engine {
             } => {
                 let b = Arc::make_mut(&mut next).book_mut(book_id)?;
                 b.writable()?;
-                let media = if inherit_media {
+                let mut media = if inherit_media {
                     let entry = b
                         .data
                         .notes
@@ -429,6 +454,20 @@ impl Engine {
                 } else {
                     media
                 };
+                for m in &mut media {
+                    if m.kind == "pdf"
+                        && (m.pages.is_none() || m.text.is_none())
+                        && let Some(file) = m.files.first()
+                        && let Ok(summary) = pdf::extract_pdf_from_base64(&file.data)
+                    {
+                        if m.pages.is_none() {
+                            m.pages = Some(summary.pages);
+                        }
+                        if m.text.is_none() && !summary.combined_text.is_empty() {
+                            m.text = Some(summary.combined_text.into());
+                        }
+                    }
+                }
                 let content = Arc::new(Content {
                     title,
                     emoji,
@@ -703,6 +742,118 @@ impl Engine {
                     b.data.detach_ids();
                 }
                 close_vault = Some(book_id);
+            }
+            ExtractPdf { data } => {
+                let summary = pdf::extract_pdf_from_base64(&data)?;
+                return Ok(json!({
+                    "pages": summary.pages,
+                    "text": summary.combined_text,
+                }));
+            }
+            SetTranscript {
+                note_id,
+                media_id,
+                transcript,
+            } => {
+                let (b, idx) = Arc::make_mut(&mut next).locate(note_id)?;
+                if b.read_only() {
+                    return self.snapshot(&next, None, base, None);
+                }
+                let key = self.keys.get(&b.id);
+                let entry = &b.data.notes[idx];
+                let private = entry.hidden();
+                let Some(current) = entry.read(key)? else {
+                    return self.snapshot(&next, None, base, None);
+                };
+                let cleaned = transcript.trim().to_owned();
+                let Some(pos) = current
+                    .media
+                    .iter()
+                    .position(|m| m.id == media_id && m.kind == "audio")
+                else {
+                    return self.snapshot(&next, None, base, None);
+                };
+                if current.media[pos].transcript.as_deref() == Some(cleaned.as_str()) {
+                    return self.snapshot(&next, None, base, None);
+                }
+                let mut updated_media = current.media.clone();
+                updated_media[pos].transcript = if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned.into())
+                };
+                let updated_content = Arc::new(Content {
+                    title: current.title.clone(),
+                    emoji: current.emoji.clone(),
+                    body: current.body.clone(),
+                    media: updated_media,
+                });
+                let mut updated_entry =
+                    Entry::write(note_id, updated_content, key.filter(|_| private))?;
+                updated_entry.conflict_of = b.data.notes[idx].conflict_of;
+                b.data.notes[idx] = updated_entry;
+            }
+            AgentToolsSchema => {
+                return Ok(agent_tools::tool_definitions());
+            }
+            AgentTool {
+                name,
+                args,
+                today,
+                book_id,
+                language,
+            } => {
+                let en = language
+                    .as_deref()
+                    .unwrap_or(next.settings.language.as_str())
+                    == "en";
+                if agent_tools::is_mutation_tool(&name) {
+                    let mut lib = Arc::unwrap_or_clone(next);
+                    let response = agent_tools::execute_mutation_tool(
+                        &mut lib, &self.keys, &name, &args, book_id, en,
+                    )?;
+                    let committed = {
+                        let mut db = self.db()?;
+                        ensure!(
+                            generation == db.generation,
+                            "A peer updated the library. Please retry."
+                        );
+                        for b in &mut lib.books {
+                            if let Some(c @ Connection::Listen { .. }) = &mut b.connection
+                                && let Some(old) = db.library.books.iter().find(|x| x.id == b.id)
+                                && sync::Manifest::of(&b.data) != sync::Manifest::of(&old.data)
+                            {
+                                c.changed()
+                            }
+                        }
+                        db.commit(lib)?;
+                        Arc::clone(&db.library)
+                    };
+                    self.refresh(&committed)?;
+                    return Ok(response);
+                }
+                self.refresh(&next)?;
+                let parsed_today = today
+                    .as_deref()
+                    .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+                    .unwrap_or_else(|| {
+                        let secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs() as i64);
+                        chrono::DateTime::from_timestamp(secs, 0).map_or_else(
+                            || NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                            |dt| dt.date_naive(),
+                        )
+                    });
+                return agent_tools::execute_tool(
+                    &next,
+                    &self.index,
+                    &name,
+                    &args,
+                    parsed_today,
+                    book_id,
+                    en,
+                );
             }
         }
         let next = {

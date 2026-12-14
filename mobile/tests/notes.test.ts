@@ -2,6 +2,23 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { expandSnapshot, isLocalAddress, mediaBytes, notesIn, redact, saveCommand, type Note, type Snapshot } from '../src/model';
 import { caret, continueList, format, insert, insertBlock, mediaPattern, snippet, spans, toggleTask } from '../src/text';
+import {
+  applyDateToBlock,
+  applyMultilineChange,
+  applyVisibleEdit,
+  formatDatePill,
+  marksAtSelection,
+  parseBlockLine,
+  parseDocument,
+  parseInlineRuns,
+  projectBlock,
+  serializeDocument,
+  serializeInlineRuns,
+  splitBlockOnEnter,
+  toggleBlockKind,
+  toggleInlineMark,
+  type TextBlock,
+} from '../src/richText';
 
 const note: Note = {
   id: 'original', bookId: 'travel', revision: 'pinned', modified: 2, hidden: true, title: 'Kioto',
@@ -103,4 +120,152 @@ test('incremental hydration keeps note and attachment identities and accounts fo
   assert.equal(update.notes[1].media, note.media);
   assert.equal(mediaBytes([{...note.media[0],files:[{mime:'image/jpeg',data:'YQ==',preview:'YQ=='}]}]),2);
   assert.throws(() => expandSnapshot({...snapshot,notes:[4]},snapshot));
+});
+
+test('richText round-trips nested bold, italic, strikethrough, dates, lists and media without raw syntax', () => {
+  const doc = [
+    '## **Plan** na *wakacje* ~~2026~~',
+    '- ***Pogrubiona kursywa*** i **część *kursywą***',
+    '- [ ] Zarezerwować lot @{2027-04-14|2w} wcześnie',
+    '- [x] Spakować **~~stary~~** paszport',
+    '!{album-1}',
+    'Równanie 2 * 3 + 4 * 5 = 26',
+  ].join('\n');
+  const blocks = parseDocument(doc);
+  assert.equal(blocks.length, 6);
+  assert.equal(blocks[0].type, 'text');
+  assert.equal((blocks[0] as TextBlock).kind, 'heading');
+  assert.equal((blocks[1] as TextBlock).kind, 'bullet');
+  assert.equal((blocks[2] as TextBlock).kind, 'task');
+  assert.equal((blocks[2] as TextBlock).checked, false);
+  assert.equal((blocks[3] as TextBlock).checked, true);
+  assert.equal(blocks[4].type, 'media');
+  assert.equal(projectBlock((blocks[5] as TextBlock).runs, 'pl').text, 'Równanie 2 * 3 + 4 * 5 = 26');
+
+  // Re-serialize and re-parse must produce identical semantic runs
+  const serialized = serializeDocument(blocks);
+  const reparsed = parseDocument(serialized);
+  assert.deepEqual(
+    reparsed.map(b => (b.type === 'text' ? { kind: b.kind, checked: b.checked, runs: b.runs } : { mediaId: b.mediaId })),
+    blocks.map(b => (b.type === 'text' ? { kind: b.kind, checked: b.checked, runs: b.runs } : { mediaId: b.mediaId })),
+  );
+
+  // Every combination of adjacent marks round-trips losslessly
+  const combos = [
+    [
+      { type: 'text' as const, text: 'a', marks: { bold: true } },
+      { type: 'text' as const, text: 'b', marks: { italic: true } },
+    ],
+    [
+      { type: 'text' as const, text: 'a', marks: { italic: true } },
+      { type: 'text' as const, text: 'b', marks: { bold: true } },
+    ],
+    [
+      { type: 'text' as const, text: 'a', marks: { bold: true, italic: true } },
+      { type: 'text' as const, text: 'b', marks: { italic: true } },
+    ],
+    [
+      { type: 'text' as const, text: 'a', marks: { italic: true } },
+      { type: 'text' as const, text: 'b', marks: { bold: true, italic: true } },
+    ],
+    [
+      { type: 'text' as const, text: 'a', marks: { bold: true, strike: true } },
+      { type: 'text' as const, text: 'b', marks: { bold: true } },
+    ],
+    [
+      { type: 'text' as const, text: 'a', marks: { bold: true } },
+      { type: 'text' as const, text: 'b', marks: { bold: true, strike: true } },
+    ],
+  ];
+  for (const runs of combos) {
+    const md = serializeInlineRuns(runs);
+    assert.deepEqual(parseInlineRuns(md), runs, `round-trip failed for ${md}`);
+  }
+});
+
+test('richText editing converts typed markdown shortcuts, protects atomic dates, and toggles marks cleanly', () => {
+  // Block prefix shortcuts
+  let block = parseBlockLine('') as TextBlock;
+  let edit = applyVisibleEdit(block, '## ', 'pl', caret(0));
+  assert.equal(edit.block.kind, 'heading');
+  assert.equal(projectBlock(edit.block.runs, 'pl').text, '');
+
+  block = parseBlockLine('') as TextBlock;
+  edit = applyVisibleEdit(block, '- [ ] ', 'pl', caret(0));
+  assert.equal(edit.block.kind, 'task');
+  assert.equal(edit.block.checked, false);
+
+  block = parseBlockLine('') as TextBlock;
+  edit = applyVisibleEdit(block, '- ', 'pl', caret(0));
+  assert.equal(edit.block.kind, 'bullet');
+
+  // Inline auto-conversion: typing final '*' of **ważne** converts immediately without raw asterisks
+  block = parseBlockLine('To jest **ważne*') as TextBlock;
+  edit = applyVisibleEdit(block, 'To jest **ważne**', 'pl', caret(16));
+  assert.equal(projectBlock(edit.block.runs, 'pl').text, 'To jest ważne');
+  assert.equal(serializeInlineRuns(edit.block.runs), 'To jest **ważne**');
+  assert.equal(edit.clearPending, true);
+
+  // Single-line paste of markdown also converts cleanly
+  block = parseBlockLine('To jest ') as TextBlock;
+  edit = applyVisibleEdit(block, 'To jest **ważne**', 'pl', caret(8));
+  assert.equal(projectBlock(edit.block.runs, 'pl').text, 'To jest ważne');
+  assert.equal(serializeInlineRuns(edit.block.runs), 'To jest **ważne**');
+  assert.equal(edit.clearPending, true);
+
+  // Toggling bold + italic on a selection
+  let styled = toggleInlineMark(parseBlockLine('Hello world') as TextBlock, { start: 0, end: 5 }, 'bold', 'en');
+  styled = toggleInlineMark(styled, { start: 0, end: 5 }, 'italic', 'en');
+  assert.equal(serializeInlineRuns(styled.runs), '***Hello*** world');
+  assert.deepEqual(marksAtSelection(styled.runs, { start: 0, end: 5 }, 'en'), { bold: true, italic: true });
+  styled = toggleInlineMark(styled, { start: 0, end: 5 }, 'bold', 'en');
+  assert.equal(serializeInlineRuns(styled.runs), '*Hello* world');
+
+  // Toggle block kinds cleanly
+  const h = toggleBlockKind(styled, 'heading');
+  assert.equal(h.kind, 'heading');
+  assert.equal(toggleBlockKind(h, 'heading').kind, 'paragraph');
+
+  // Atomic date insertion, editing, and deletion
+  const dateBlock = parseBlockLine('Spotkanie') as TextBlock;
+  const withDate = applyDateToBlock(dateBlock, caret(9), { date: '2027-04-14', rhythm: { every: 2, unit: 'w' } }, 'en');
+  const pill = formatDatePill({ date: '2027-04-14', rhythm: { every: 2, unit: 'w' } }, 'en');
+  const visibleWithDate = projectBlock(withDate.block.runs, 'en').text;
+  assert.ok(visibleWithDate.includes(pill));
+  assert.ok(!visibleWithDate.includes('@{'));
+  // Backspace touching the last char of the date pill removes the ENTIRE date pill atomically
+  const pillStart = visibleWithDate.indexOf(pill);
+  const afterDel = applyVisibleEdit(
+    withDate.block,
+    visibleWithDate.slice(0, pillStart + pill.length - 1) + visibleWithDate.slice(pillStart + pill.length),
+    'en',
+    caret(pillStart + pill.length),
+  );
+  assert.equal(afterDel.block.runs.some(r => r.type === 'date'), false);
+});
+
+test('richText Enter splitting and multiline paste never expose raw markdown', () => {
+  const task = parseBlockLine('- [x] **Pierwsze** drugie') as TextBlock;
+  const split = splitBlockOnEnter(task, 9, 'pl');
+  assert.equal(split.blocks.length, 2);
+  assert.equal(split.blocks[0].checked, true);
+  assert.equal(split.blocks[1].kind, 'task');
+  assert.equal(split.blocks[1].checked, false);
+  assert.equal(projectBlock(split.blocks[0].runs, 'pl').text, 'Pierwsze ');
+  assert.equal(projectBlock(split.blocks[1].runs, 'pl').text, 'drugie');
+
+  // Enter on empty bullet exits list
+  const emptyBullet = parseBlockLine('- ') as TextBlock;
+  const exited = splitBlockOnEnter(emptyBullet, 0, 'pl');
+  assert.equal(exited.blocks.length, 1);
+  assert.equal(exited.blocks[0].kind, 'paragraph');
+
+  // Multiline paste parses markdown into clean blocks
+  const base = parseBlockLine('') as TextBlock;
+  const pasted = applyMultilineChange(base, '## Tytuł\n- **Punkt**', 'pl', caret(0));
+  assert.equal(pasted.blocks.length, 2);
+  assert.equal((pasted.blocks[0] as TextBlock).kind, 'heading');
+  assert.equal(projectBlock((pasted.blocks[0] as TextBlock).runs, 'pl').text, 'Tytuł');
+  assert.equal((pasted.blocks[1] as TextBlock).kind, 'bullet');
+  assert.equal(projectBlock((pasted.blocks[1] as TextBlock).runs, 'pl').text, 'Punkt');
 });

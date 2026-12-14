@@ -1,11 +1,12 @@
 use super::*;
+use crate::rich_doc::{DocPos, plain_snippet};
 use directories::UserDirs;
 use std::path::PathBuf;
 
 pub struct PendingFiles {
     note_id: String,
     book_id: String,
-    cursor: usize,
+    cursor: DocPos,
     block: Media,
     paths: Vec<PathBuf>,
 }
@@ -20,9 +21,15 @@ impl Notebook {
         if self.panel == Panel::Voice {
             self.sound(audio::Action::Stop);
         }
+        if self.panel == Panel::PdfViewer {
+            self.pdf_viewer = None;
+        }
         if self.panel == Panel::Search {
             self.query.update(cx, |q, cx| q.set_value("", w, cx));
+            self.search_pending = false;
             self.matches.clear();
+            self.cursor = 0;
+            self.search_scroll.set_offset(point(px(0.), px(0.)));
         }
         self.panel = Panel::None;
         self.secret = input("", "", true, w, cx);
@@ -31,7 +38,7 @@ impl Notebook {
         self.invite = None;
         self.addresses.clear();
         self.message = None;
-        if let Some(d) = self.draft.as_ref().filter(|d| !d.preview) {
+        if let Some(d) = self.draft.as_ref().filter(|d| !d.read_only) {
             d.body.update(cx, |s, cx| s.focus(w, cx));
         } else {
             self.focus.focus(w, cx);
@@ -153,11 +160,15 @@ impl Notebook {
 
     pub fn search(&mut self, cx: &mut Cx) {
         self.search_id += 1;
-        self.matches.clear();
-        self.cursor = 0;
-        self.search_scroll = ScrollHandle::new();
         let query = self.query.read(cx).value();
-        if !query.trim().is_empty() {
+        if query.trim().is_empty() {
+            self.search_pending = false;
+            self.matches.clear();
+            self.cursor = 0;
+            self.search_scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            // Keep existing hits on screen until the worker responds so typing doesn't flash empty results.
+            self.search_pending = true;
             let mut cmd = json!({"op":"search","query":query.as_str()});
             if self.scope {
                 cmd["bookId"] = json!(self.selected);
@@ -204,6 +215,11 @@ impl Notebook {
                 continue;
             };
             let hit = hit.clone();
+            let hit_preview = if hit.line == 0 {
+                hit.text.clone()
+            } else {
+                plain_snippet(&hit.text, &self.db.settings.language, false)
+            };
             let content = col()
                 .w_full()
                 .child(
@@ -212,7 +228,7 @@ impl Notebook {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("{} {}", note.emoji, note.title)),
                 )
-                .child(self.caption(hit.text.clone()).truncate());
+                .child(self.caption(hit_preview).truncate());
             list = list.child(
                 btn(cx, ("hit", i), content, move |s, w, cx| s.jump(&hit, w, cx))
                     .h(px(56.))
@@ -248,27 +264,36 @@ impl Notebook {
                 .skip(start)
                 .take(3)
             {
+                let clean = if i == 0 {
+                    line.to_owned()
+                } else if let Some(id) = rich_doc::media_id_from_line(line) {
+                    note.media
+                        .iter()
+                        .find(|m| m.id == id)
+                        .map(|m| m.title.clone())
+                        .unwrap_or_default()
+                } else {
+                    plain_snippet(line, &self.db.settings.language, false)
+                };
                 detail = detail.child(
                     div()
                         .truncate()
                         .when(i == hit.line, |l| {
                             l.text_color(c.red).font_weight(FontWeight::SEMIBOLD)
                         })
-                        .child(line.to_owned()),
+                        .child(clean),
                 );
             }
-        } else {
+        } else if self.query.read(cx).value().trim().is_empty() {
             list = list.child(
-                self.caption(if self.query.read(cx).value().is_empty() {
-                    self.t(
-                        "Wpisz fragment tytułu lub treści.",
-                        "Type part of a title or note.",
-                    )
-                } else {
-                    self.t("Brak wyników", "No matches")
-                })
+                self.caption(self.t(
+                    "Wpisz fragment tytułu lub treści.",
+                    "Type part of a title or note.",
+                ))
                 .mt_4(),
             );
+        } else if !self.search_pending {
+            list = list.child(self.caption(self.t("Brak wyników", "No matches")).mt_4());
         }
         col()
             .gap_3()
@@ -418,33 +443,43 @@ impl Notebook {
             self.edit(note, None, w, cx);
         }
         if let Some(d) = &self.draft {
-            d.body.update(cx, |s, cx| {
-                let text = s.value();
-                let at = text.floor_char_boundary(files.cursor.min(text.len()));
-                s.set_selected_range(at..at, cx);
+            d.body.update(cx, |ed, cx| {
+                ed.focus_line(files.cursor.block, None, w, cx);
             });
         }
         let album = files.block.kind == "album";
         self.media_editor(Some(files.block), album, w, cx);
-        self.send(Effect::Attach, Job::Attach(files.paths, album), cx);
+        self.send(
+            Effect::Attach,
+            Job::Attach(
+                files.paths,
+                if album {
+                    store::AttachKind::Album
+                } else {
+                    store::AttachKind::Audio
+                },
+            ),
+            cx,
+        );
     }
 
     pub fn pick_file(&mut self, effect: Effect, w: &mut Window, cx: &mut Cx) {
-        let album = self.panel == Panel::Album;
+        let is_pdf = effect == Effect::AttachPdf;
+        let album = !is_pdf && self.panel == Panel::Album;
         let panel = self.panel;
         // A system picker can deactivate the window and lock a private draft.
         // Remember the destination, then require a fresh unlock before attaching.
         let private = self
             .draft
             .as_ref()
-            .filter(|d| d.original.hidden)
+            .filter(|d| d.original.hidden && !is_pdf)
             .and_then(|d| {
                 let mut block = self.media.clone()?;
                 block.title = self.form.read(cx).value().to_string();
                 Some(PendingFiles {
                     book_id: d.original.book_id.clone(),
                     note_id: d.original.id.clone(),
-                    cursor: d.body.read(cx).cursor(),
+                    cursor: d.body.read(cx).doc.selection.head,
                     block,
                     paths: vec![],
                 })
@@ -486,8 +521,27 @@ impl Notebook {
                     Ok(Ok(Some(paths))) if !paths.is_empty() => {
                         if effect == Effect::Import {
                             s.send(effect, Job::Import(paths[0].clone()), cx);
+                        } else if is_pdf {
+                            if s.draft.is_some() {
+                                s.send(
+                                    Effect::AttachPdf,
+                                    Job::Attach(paths, store::AttachKind::Pdf),
+                                    cx,
+                                );
+                            }
                         } else if s.panel == panel {
-                            s.send(effect, Job::Attach(paths, album), cx);
+                            s.send(
+                                effect,
+                                Job::Attach(
+                                    paths,
+                                    if album {
+                                        store::AttachKind::Album
+                                    } else {
+                                        store::AttachKind::Audio
+                                    },
+                                ),
+                                cx,
+                            );
                         } else if let Some(mut pending) = private {
                             pending.paths = paths;
                             s.select(Some(pending.book_id.clone()));
@@ -581,6 +635,9 @@ impl Notebook {
             .occlude();
         if self.panel == Panel::Gallery {
             return overlay.child(self.gallery(w, cx));
+        }
+        if self.panel == Panel::PdfViewer {
+            return overlay.child(self.pdf_viewer_view(w, cx));
         }
         let title = match self.panel {
             Panel::Search => self.t("Szukaj", "Search"),

@@ -1,8 +1,12 @@
+import AVFoundation
 import ExpoModulesCore
 import Foundation
+import PDFKit
+import UIKit
 
 public final class NotatnikCoreModule: Module {
   private static let worker = DispatchQueue(label: "pl.notatnik.core", qos: .userInitiated)
+  private static let mediaWorker = DispatchQueue(label: "pl.notatnik.media", qos: .userInitiated)
 
   public func definition() -> ModuleDefinition {
     Name("NotatnikCore")
@@ -29,6 +33,139 @@ public final class NotatnikCoreModule: Module {
         promise.reject("ERR_NOTATNIK", text)
       }
     }.runOnQueue(Self.worker)
+
+    AsyncFunction("modelDirectory") { (promise: Promise) in
+      do {
+        let dir = try Self.modelsDirectory()
+        promise.resolve(dir)
+      } catch {
+        promise.reject("ERR_STORAGE", "Could not open local model directory.")
+      }
+    }.runOnQueue(Self.mediaWorker)
+
+    AsyncFunction("renderPdfPage") { (base64Pdf: String, pageIndex: Int, widthPx: Int, promise: Promise) in
+      guard let data = Data(base64Encoded: base64Pdf, options: .ignoreUnknownCharacters),
+            let doc = PDFDocument(data: data) else {
+        promise.reject("ERR_PDF", "Could not open PDF document.")
+        return
+      }
+      let count = max(1, doc.pageCount)
+      let clamped = min(max(0, pageIndex), count - 1)
+      guard let page = doc.page(at: clamped) else {
+        promise.reject("ERR_PDF", "PDF page out of range.")
+        return
+      }
+      let bounds = page.bounds(for: .mediaBox)
+      let baseW = max(1.0, bounds.width)
+      let baseH = max(1.0, bounds.height)
+      let targetW = CGFloat(min(max(120, widthPx), 2200))
+      let scale = targetW / baseW
+      let targetH = min(max(120.0, (baseH * scale).rounded()), 3200.0)
+      let size = CGSize(width: targetW, height: targetH)
+
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1.0
+      let renderer = UIGraphicsImageRenderer(size: size, format: format)
+      let image = renderer.image { ctx in
+        UIColor.white.setFill()
+        ctx.fill(CGRect(origin: .zero, size: size))
+        ctx.cgContext.translateBy(x: 0, y: size.height)
+        ctx.cgContext.scaleBy(x: scale, y: -scale)
+        ctx.cgContext.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+        page.draw(with: .mediaBox, to: ctx.cgContext)
+      }
+      let quality: CGFloat = targetW <= 240 ? 0.74 : 0.88
+      guard let jpeg = image.jpegData(compressionQuality: quality) else {
+        promise.reject("ERR_PDF", "Could not encode PDF page image.")
+        return
+      }
+      promise.resolve([
+        "data": jpeg.base64EncodedString(),
+        "width": Int(targetW),
+        "height": Int(targetH),
+        "pageCount": count,
+      ])
+    }.runOnQueue(Self.mediaWorker)
+
+    AsyncFunction("decodeAudioToWav16k") { (base64Audio: String, mime: String, promise: Promise) in
+      guard let data = Data(base64Encoded: base64Audio, options: .ignoreUnknownCharacters) else {
+        promise.reject("ERR_AUDIO", "Invalid audio data.")
+        return
+      }
+      let ext: String
+      if mime.contains("mpeg") || mime.contains("mp3") { ext = "mp3" }
+      else if mime.contains("wav") { ext = "wav" }
+      else if mime.contains("aac") { ext = "aac" }
+      else { ext = "m4a" }
+
+      let tmpDir = FileManager.default.temporaryDirectory
+      let inputUrl = tmpDir.appendingPathComponent("in-\(UUID().uuidString).\(ext)")
+      let outputUrl = tmpDir.appendingPathComponent("pcm16k-\(UUID().uuidString).wav")
+      defer { try? FileManager.default.removeItem(at: inputUrl) }
+
+      do {
+        try data.write(to: inputUrl)
+        let inFile = try AVAudioFile(forReading: inputUrl)
+        let srcFormat = inFile.processingFormat
+        guard let dstFormat = AVAudioFormat(
+          commonFormat: .pcmFormatInt16,
+          sampleRate: 16000,
+          channels: 1,
+          interleaved: true
+        ), let converter = AVAudioConverter(from: srcFormat, to: dstFormat) else {
+          promise.reject("ERR_AUDIO", "Could not initialize audio converter.")
+          return
+        }
+        let outFile = try AVAudioFile(
+          forWriting: outputUrl,
+          settings: dstFormat.settings,
+          commonFormat: .pcmFormatInt16,
+          interleaved: true
+        )
+        let srcFrames: AVAudioFrameCount = 4096
+        let ratio = 16000.0 / max(8000.0, srcFormat.sampleRate)
+        let dstCap = AVAudioFrameCount(max(512, Int(Double(srcFrames) * ratio) + 256))
+        guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: srcFrames),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: dstCap) else {
+          promise.reject("ERR_AUDIO", "Could not allocate audio buffers.")
+          return
+        }
+
+        var done = false
+        while !done {
+          var readError: NSError?
+          var convError: NSError?
+          let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+            do {
+              try inFile.read(into: inBuf)
+              if inBuf.frameLength == 0 {
+                outStatus.pointee = .endOfStream
+                return nil
+              }
+              outStatus.pointee = .haveData
+              return inBuf
+            } catch let err as NSError {
+              readError = err
+              outStatus.pointee = .endOfStream
+              return nil
+            }
+          }
+          if let err = convError ?? readError {
+            throw err
+          }
+          if outBuf.frameLength > 0 {
+            try outFile.write(from: outBuf)
+          }
+          if status == .endOfStream || status == .error {
+            done = true
+          }
+        }
+        promise.resolve(outputUrl.path)
+      } catch {
+        try? FileManager.default.removeItem(at: outputUrl)
+        promise.reject("ERR_AUDIO", error.localizedDescription)
+      }
+    }.runOnQueue(Self.mediaWorker)
   }
 
   private static func storageDirectory() throws -> String {
@@ -37,6 +174,21 @@ public final class NotatnikCoreModule: Module {
       for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
     )
     var directory = support.appendingPathComponent("Notatnik", isDirectory: true)
+    try files.createDirectory(at: directory, withIntermediateDirectories: true)
+    var attributes = URLResourceValues()
+    attributes.isExcludedFromBackup = true
+    try directory.setResourceValues(attributes)
+    return directory.path
+  }
+
+  private static func modelsDirectory() throws -> String {
+    let files = FileManager.default
+    let support = try files.url(
+      for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+    )
+    var directory = support
+      .appendingPathComponent("Notatnik", isDirectory: true)
+      .appendingPathComponent("models", isDirectory: true)
     try files.createDirectory(at: directory, withIntermediateDirectories: true)
     var attributes = URLResourceValues()
     attributes.isExcludedFromBackup = true

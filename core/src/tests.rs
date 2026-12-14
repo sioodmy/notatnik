@@ -512,3 +512,298 @@ fn text_autosave_omits_unchanged_attachments_and_requests_full_data_for_stale_ed
     assert_eq!(snapshot(&mut reopened)["notes"][0]["media"], media);
     Ok(())
 }
+
+#[test]
+fn sheet_scene_and_pages_round_trip_together() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let scene = STANDARD.encode(br#"{"version":1,"elements":[],"files":{}}"#);
+    let media = json!([{"id":"paper","kind":"sheet","title":"Kartka","files":[
+        {"mime":"application/vnd.notatnik.sheet+json","data":scene},
+        {"mime":"image/jpeg","page":0,"data":STANDARD.encode([0xff,0xd8,0xff,0xd9])},
+        {"mime":"image/jpeg","page":800,"data":STANDARD.encode([0xff,0xd8,0xff,0xd9])}
+    ]}]);
+    let save = json!({"op":"saveNote","bookId":book,"title":"Zadanie","emoji":"","body":"!{paper}","media":media});
+    run(&mut engine, save.clone());
+    drop(engine);
+    let mut engine = Engine::open(dir.path())?;
+    assert_eq!(snapshot(&mut engine)["notes"][0]["media"], media);
+    let backup = run(&mut engine, json!({"op":"export"}))["json"].clone();
+    assert_eq!(
+        run(&mut engine, json!({"op":"import","json":backup}))["notes"][1]["media"],
+        media
+    );
+    let peer_dir = tempdir()?;
+    let mut peer = Engine::open(peer_dir.path())?;
+    listen(&mut engine, &book);
+    let read_only = invite(&mut engine, &book, true);
+    let paired = run(&mut peer, json!({"op":"join","invite":read_only}));
+    assert_eq!(paired["notes"][0]["media"], media);
+    assert!(peer.execute(update(&paired["notes"][0], "edytuj")).is_err());
+    let mut unordered = save.clone();
+    unordered["media"][0]["files"][2]["page"] = json!(0);
+    assert!(engine.execute(unordered).is_err());
+    let mut invalid = save;
+    invalid["media"][0]["files"][0]["data"] = json!(STANDARD.encode(b"{}"));
+    assert!(engine.execute(invalid).is_err());
+    Ok(())
+}
+
+fn minimal_two_page_pdf(page1: &str, page2: &str) -> Vec<u8> {
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = vec![0usize];
+    let mut push_obj = |body: String| {
+        offsets.push(pdf.len());
+        let id = offsets.len() - 1;
+        pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+    };
+    push_obj("<< /Type /Catalog /Pages 2 0 R >>".into());
+    push_obj("<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".into());
+    push_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>".into());
+    let s1 = format!("BT /F1 14 Tf 72 720 Td ({page1}) Tj ET");
+    push_obj(format!(
+        "<< /Length {} >>\nstream\n{s1}\nendstream",
+        s1.len()
+    ));
+    push_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>".into());
+    let s2 = format!("BT /F1 14 Tf 72 720 Td ({page2}) Tj ET");
+    push_obj(format!(
+        "<< /Length {} >>\nstream\n{s2}\nendstream",
+        s2.len()
+    ));
+    push_obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for off in offsets.iter().skip(1) {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn pdf_extraction_indexing_and_agent_tools_respect_vault() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let snap = run(&mut engine, json!({"op":"snapshot"}));
+    let book = snap["books"][0]["id"].as_str().unwrap().to_owned();
+
+    // 1. Save a note with an embedded 2-page PDF (omitting pages/text so core auto-extracts!)
+    let pdf_bytes = minimal_two_page_pdf(
+        "Wyklad 1 Algorytmy grafowe",
+        "Zaliczenie projektu termin 20 grudnia",
+    );
+    let pdf_b64 = STANDARD.encode(&pdf_bytes);
+    let save_pdf = run(
+        &mut engine,
+        json!({
+            "op":"saveNote","bookId":book,"title":"Sylabus Algorytmy","emoji":"📚",
+            "body":"Materiały z wykładu\n!{sylabus}\n- [ ] Oddać projekt @{2026-12-17}",
+            "media":[{"id":"sylabus","kind":"pdf","title":"Sylabus.pdf","files":[{"mime":"application/pdf","data":pdf_b64}]}]
+        }),
+    );
+    let pdf_note_id = save_pdf["createdId"].as_str().unwrap().to_owned();
+    let saved_media = &save_pdf["notes"][0]["media"][0];
+    assert_eq!(saved_media["pages"], 2);
+    assert!(
+        saved_media["text"]
+            .as_str()
+            .unwrap()
+            .contains("Zaliczenie projektu")
+    );
+
+    // 2. Regular Ctrl+K search finds content inside PDF page 2
+    let hits = run(&mut engine, json!({"op":"search","query":"zaliczenie"}));
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == pdf_note_id && h["text"].as_str().unwrap().contains("str. 2"))
+    );
+
+    // 3. Save a note with a photo album whose own title is generic ("Album")
+    let jpeg = STANDARD.encode([0xff, 0xd8, 0xff, 0xd9]);
+    let save_trip = run(
+        &mut engine,
+        json!({
+            "op":"saveNote","bookId":book,"title":"Wycieczka do Krakowa","emoji":"🗺️",
+            "body":"Wawel i Kazimierz z ekipą\n!{trip}",
+            "media":[{"id":"trip","kind":"album","title":"Album","files":[{"mime":"image/jpeg","data":jpeg}]}]
+        }),
+    );
+    let trip_id = save_trip["createdId"].as_str().unwrap().to_owned();
+
+    // 4. Save a private hidden note and lock the vault — AI agent must NEVER see it!
+    run(
+        &mut engine,
+        json!({"op":"unlock","bookId":book,"password":"secret-password"}),
+    );
+    let priv_snap = run(
+        &mut engine,
+        json!({
+            "op":"saveNote","bookId":book,"title":"Tajny dziennik","emoji":"🔒",
+            "body":"Hasło do sejfu bankowego 998877","media":[]
+        }),
+    );
+    let priv_id = priv_snap["createdId"].as_str().unwrap().to_owned();
+    let priv_rev = priv_snap["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == priv_id)
+        .unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run(
+        &mut engine,
+        json!({"op":"protect","id":priv_id,"revision":priv_rev,"hidden":true}),
+    );
+
+    // 5. Agent find_media locates the Krakow photo album via parent note inflection ("wycieczki")
+    let media_res = run(
+        &mut engine,
+        json!({
+            "op":"agentTool","name":"find_media",
+            "args":{"query":"wycieczki do krakowa","kind":"album"},
+            "today":"2026-12-14"
+        }),
+    );
+    assert_eq!(media_res["result"]["items"][0]["noteId"], trip_id);
+    assert_eq!(media_res["widgets"][0]["kind"], "album");
+    assert_eq!(media_res["widgets"][0]["mediaId"], "trip");
+
+    // 6. Agent search_pdf returns exact page 2 + PDF widget
+    let pdf_res = run(
+        &mut engine,
+        json!({
+            "op":"agentTool","name":"search_pdf",
+            "args":{"query":"zaliczenie"},
+            "today":"2026-12-14"
+        }),
+    );
+    assert_eq!(pdf_res["result"]["documents"][0]["matches"][0]["page"], 2);
+    assert_eq!(pdf_res["widgets"][0]["kind"], "pdf");
+    assert_eq!(pdf_res["widgets"][0]["page"], 2);
+
+    // 7. Agent get_calendar_events finds Thursday 2026-12-17 task + calendar widget
+    let cal_res = run(
+        &mut engine,
+        json!({
+            "op":"agentTool","name":"get_calendar_events",
+            "args":{"from_date":"2026-12-17","to_date":"2026-12-17"},
+            "today":"2026-12-14"
+        }),
+    );
+    assert_eq!(cal_res["result"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(cal_res["widgets"][0]["kind"], "calendar");
+
+    // 8. Locked vault isolation: agent search & read_note CANNOT access hidden note!
+    let leak_search = run(
+        &mut engine,
+        json!({
+            "op":"agentTool","name":"search_notes",
+            "args":{"query":"998877"},
+            "today":"2026-12-14"
+        }),
+    );
+    assert!(leak_search["result"]["hits"].as_array().unwrap().is_empty());
+    assert!(
+        engine
+            .execute(json!({
+                "op":"agentTool","name":"read_note",
+                "args":{"note_id":priv_id},
+                "today":"2026-12-14"
+            }))
+            .is_err()
+    );
+
+    // 9. Reject fake PDF payload
+    assert!(
+        engine
+            .execute(json!({
+                "op":"saveNote","bookId":book,"title":"Bad","emoji":"","body":"",
+                "media":[{"id":"bad","kind":"pdf","title":"Fake.pdf","files":[{"mime":"application/pdf","data":STANDARD.encode(b"not a pdf")}]}]
+            }))
+            .is_err()
+    );
+
+    // 10. Voice transcript caching (SetTranscript) + search + AI mutation tools (toggle_todo, edit_note, create_note)
+    let voice_snap = run(
+        &mut engine,
+        json!({
+            "op":"saveNote","bookId":book,"title":"Zakupy","emoji":"🛒",
+            "body":"- [ ] Kupić mleko\n- [ ] Kupić kawę\n!{v1}",
+            "media":[{"id":"v1","kind":"audio","title":"Notatka głosowa","files":[{"mime":"audio/wav","data":STANDARD.encode(b"RIFF\0\0\0\0WAVE")}]}]
+        }),
+    );
+    let voice_note_id = voice_snap["createdId"].as_str().unwrap().to_owned();
+    let after_tr = run(
+        &mut engine,
+        json!({"op":"setTranscript","noteId":voice_note_id,"mediaId":"v1","transcript":"Pamiętaj odebrać paczkę z paczkomatu przed osiemnastą"}),
+    );
+    assert_eq!(
+        after_tr["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == voice_note_id)
+            .unwrap()["media"][0]["transcript"],
+        "Pamiętaj odebrać paczkę z paczkomatu przed osiemnastą"
+    );
+    let tr_search = run(
+        &mut engine,
+        json!({"op":"agentTool","name":"search_notes","args":{"query":"paczkomat"}}),
+    );
+    assert_eq!(tr_search["result"]["hits"][0]["noteId"], voice_note_id);
+
+    // Toggle todo by Polish text match
+    let toggled = run(
+        &mut engine,
+        json!({"op":"agentTool","name":"toggle_todo","args":{"note_id":voice_note_id,"task_text":"mleko","checked":true}}),
+    );
+    assert_eq!(toggled["mutated"], true);
+    assert_eq!(toggled["result"]["checked"], true);
+
+    // Append text to note via edit_note
+    let edited = run(
+        &mut engine,
+        json!({"op":"agentTool","name":"edit_note","args":{"note_id":voice_note_id,"mode":"append","content":"- [ ] Chleb razowy"}}),
+    );
+    assert_eq!(edited["mutated"], true);
+    let read_back = run(
+        &mut engine,
+        json!({"op":"agentTool","name":"read_note","args":{"note_id":voice_note_id}}),
+    );
+    let body = read_back["result"]["body"].as_str().unwrap();
+    assert!(body.contains("- [x] Kupić mleko"));
+    assert!(body.contains("- [ ] Chleb razowy"));
+    assert!(body.contains("paczkomatu"));
+
+    // Create a new note via create_note
+    let created = run(
+        &mut engine,
+        json!({"op":"agentTool","name":"create_note","args":{"title":"Plan piątkowy","emoji":"✨","body":"- [ ] Siłownia"}}),
+    );
+    assert_eq!(created["mutated"], true);
+    assert_eq!(created["result"]["created"], true);
+
+    // Locked private note CANNOT be modified by edit_note or toggle_todo
+    assert!(
+        engine
+            .execute(json!({"op":"agentTool","name":"edit_note","args":{"note_id":priv_id,"mode":"append","content":"hack"}}))
+            .is_err()
+    );
+    Ok(())
+}

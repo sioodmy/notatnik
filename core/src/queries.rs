@@ -1,5 +1,6 @@
-use crate::model::{Content, Id};
+use crate::model::{Content, Id, Media};
 use anyhow::{Result, anyhow, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{Datelike, Months, NaiveDate};
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.nfd()
         .filter(|c| !is_combining_mark(*c))
         .flat_map(char::to_lowercase)
@@ -16,18 +17,18 @@ fn fold(s: &str) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum Period {
+pub(crate) enum Period {
     Days(i64),
     Months(u32),
 }
 
 #[derive(Clone, Copy)]
-struct Event {
-    start: NaiveDate,
-    repeat: Option<Period>,
-    line: usize,
-    column: usize,
-    length: usize,
+pub(crate) struct Event {
+    pub(crate) start: NaiveDate,
+    pub(crate) repeat: Option<Period>,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+    pub(crate) length: usize,
 }
 
 impl Event {
@@ -66,7 +67,7 @@ impl Event {
         })
     }
 
-    fn occurs(self, day: NaiveDate) -> bool {
+    pub(crate) fn occurs(self, day: NaiveDate) -> bool {
         if day < self.start {
             return false;
         }
@@ -84,12 +85,105 @@ impl Event {
     }
 }
 
+pub(crate) struct IndexedPdfPage {
+    pub(crate) page: u32,
+    pub(crate) text: String,
+    pub(crate) folded: String,
+}
+
+pub(crate) struct IndexedPdf {
+    pub(crate) media_id: String,
+    pub(crate) title: String,
+    pub(crate) folded_title: String,
+    pub(crate) total_pages: u32,
+    pub(crate) pages: Vec<IndexedPdfPage>,
+    pub(crate) body_line: usize,
+}
+
+pub(crate) struct IndexedSheet {
+    pub(crate) media_id: String,
+    pub(crate) title: String,
+    pub(crate) text: String,
+    pub(crate) folded: String,
+    pub(crate) body_line: usize,
+}
+
+pub(crate) struct IndexedAudio {
+    pub(crate) media_id: String,
+    pub(crate) title: String,
+    pub(crate) transcript: String,
+    pub(crate) folded: String,
+    pub(crate) body_line: usize,
+}
+
+fn find_media_line(body: &str, media_id: &str) -> usize {
+    let marker = format!("!{{{media_id}}}");
+    body.lines()
+        .enumerate()
+        .find(|(_, line)| line.trim() == marker)
+        .map_or(0, |(idx, _)| idx + 1)
+}
+
+fn extract_sheet_text(media: &Media) -> String {
+    let Some(scene_file) = media.files.first() else {
+        return String::new();
+    };
+    let Ok(bytes) = STANDARD.decode(scene_file.data.as_bytes()) else {
+        return String::new();
+    };
+    let Ok(scene) = serde_json::from_slice::<Value>(&bytes) else {
+        return String::new();
+    };
+    let Some(elements) = scene.get("elements").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut parts: Vec<(f64, f64, String)> = Vec::new();
+    for el in elements {
+        if el
+            .get("isDeleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let y = el.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        let x = el.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        if let Some(formula) = el
+            .get("customData")
+            .and_then(|c| c.get("formula"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push((y, x, formula.to_owned()));
+        } else if el.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(text) = el
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            parts.push((y, x, text.to_owned()));
+        }
+    }
+    parts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    parts
+        .into_iter()
+        .map(|(_, _, s)| s)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub struct Indexed {
     pub revision: Id,
     pub content: Arc<Content>,
-    lines: Vec<String>,
-    events: Vec<Event>,
+    pub(crate) lines: Vec<String>,
+    pub(crate) events: Vec<Event>,
+    pub(crate) pdfs: Vec<IndexedPdf>,
+    pub(crate) sheets: Vec<IndexedSheet>,
+    pub(crate) audio: Vec<IndexedAudio>,
 }
+
 impl Indexed {
     pub fn new(revision: Id, content: Arc<Content>) -> Self {
         let mut events = vec![];
@@ -111,20 +205,106 @@ impl Indexed {
                 fold(text)
             })
             .collect();
+
+        let mut pdfs = Vec::new();
+        let mut sheets = Vec::new();
+        let mut audio = Vec::new();
+        for m in &content.media {
+            let body_line = find_media_line(&content.body, &m.id);
+            if m.kind == "pdf" {
+                let extracted_opt = m.text.as_deref().map(str::to_owned).or_else(|| {
+                    m.files
+                        .first()
+                        .and_then(|f| crate::pdf::extract_pdf_from_base64(&f.data).ok())
+                        .map(|s| s.combined_text)
+                });
+                let pages_vec = if let Some(ref raw) = extracted_opt {
+                    crate::pdf::split_pages(raw)
+                        .into_iter()
+                        .map(|(page, text)| IndexedPdfPage {
+                            page,
+                            text: text.to_owned(),
+                            folded: fold(text),
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let total_pages = m.pages.unwrap_or_else(|| pages_vec.len().max(1) as u32);
+                pdfs.push(IndexedPdf {
+                    media_id: m.id.clone(),
+                    title: m.title.clone(),
+                    folded_title: fold(&m.title),
+                    total_pages,
+                    pages: pages_vec,
+                    body_line,
+                });
+            } else if m.kind == "sheet" {
+                let text = extract_sheet_text(m);
+                if !text.is_empty() {
+                    let folded = fold(&text);
+                    sheets.push(IndexedSheet {
+                        media_id: m.id.clone(),
+                        title: m.title.clone(),
+                        text,
+                        folded,
+                        body_line,
+                    });
+                }
+            } else if m.kind == "audio"
+                && let Some(transcript) = m.transcript.as_deref().map(str::trim)
+                && !transcript.is_empty()
+            {
+                audio.push(IndexedAudio {
+                    media_id: m.id.clone(),
+                    title: m.title.clone(),
+                    transcript: transcript.to_owned(),
+                    folded: fold(transcript),
+                    body_line,
+                });
+            }
+        }
+
         Self {
             revision,
             content,
             lines,
             events,
+            pdfs,
+            sheets,
+            audio,
         }
     }
-    fn text(&self, line: usize) -> &str {
+
+    pub(crate) fn text(&self, line: usize) -> &str {
         if line == 0 {
             &self.content.title
         } else {
             self.content.body.lines().nth(line - 1).unwrap_or_default()
         }
     }
+}
+
+fn excerpt_around(source: &str, needle_folded: &str, max_chars: usize) -> String {
+    if source.chars().count() <= max_chars {
+        return source.replace('\n', " ");
+    }
+    let folded = fold(source);
+    let byte_hit = folded.find(needle_folded).unwrap_or(0);
+    // Approximate character position cleanly on UTF-8 boundaries.
+    let char_hit = folded[..byte_hit].chars().count();
+    let chars: Vec<char> = source.chars().collect();
+    let start = char_hit.saturating_sub(max_chars / 3);
+    let end = (start + max_chars).min(chars.len());
+    let mut snippet: String = chars[start..end].iter().collect();
+    snippet = snippet.replace('\n', " ");
+    if start > 0 {
+        snippet = format!("…{snippet}");
+    }
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    snippet
 }
 
 pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str) -> Result<Value> {
@@ -142,7 +322,7 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str) -
         .build(pattern)
         .map_err(|_| anyhow!("Invalid or too complex search pattern"))?;
     let tokens: Vec<_> = normalized.split_whitespace().collect();
-    let mut hits = Vec::new();
+    let mut hits: Vec<(usize, Id, usize, String)> = Vec::new();
     for (id, n) in notes {
         let original = std::iter::once(n.content.title.as_str()).chain(n.content.body.lines());
         for (line, (text, source)) in n.lines.iter().zip(original).enumerate() {
@@ -191,10 +371,118 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str) -
             } else {
                 continue;
             };
-            hits.push((score + if line == 0 { 0 } else { 10 }, id, line, source));
+            hits.push((
+                score + if line == 0 { 0 } else { 10 },
+                id,
+                line,
+                source.to_owned(),
+            ));
             if hits.len() >= 1000 {
                 hits.sort_by_key(|h| h.0);
                 hits.truncate(200);
+            }
+        }
+        // Also search attached PDF titles & extracted page text, plus sheet text!
+        if !pattern.is_empty() {
+            for pdf in &n.pdfs {
+                let title_target = if regex.is_some() {
+                    pdf.title.as_str()
+                } else {
+                    pdf.folded_title.as_str()
+                };
+                if matcher
+                    .find(title_target.as_bytes())
+                    .map_err(|_| anyhow!("Search failed"))?
+                    .is_some()
+                {
+                    hits.push((25, id, pdf.body_line, format!("PDF · {}", pdf.title)));
+                }
+                let mut pdf_matches = 0;
+                for page in &pdf.pages {
+                    let target = if regex.is_some() {
+                        page.text.as_str()
+                    } else {
+                        page.folded.as_str()
+                    };
+                    let matched = matcher
+                        .find(target.as_bytes())
+                        .map_err(|_| anyhow!("Search failed"))?
+                        .is_some()
+                        || (regex.is_none()
+                            && tokens.len() > 1
+                            && tokens.iter().all(|w| page.folded.contains(w)));
+                    if matched {
+                        let snippet = excerpt_around(
+                            &page.text,
+                            tokens.first().copied().unwrap_or(&normalized),
+                            110,
+                        );
+                        hits.push((
+                            80 + pdf_matches * 20,
+                            id,
+                            pdf.body_line,
+                            format!("PDF · {} (str. {}): {}", pdf.title, page.page, snippet),
+                        ));
+                        pdf_matches += 1;
+                        if pdf_matches >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for sheet in &n.sheets {
+                let target = if regex.is_some() {
+                    sheet.text.as_str()
+                } else {
+                    sheet.folded.as_str()
+                };
+                if matcher
+                    .find(target.as_bytes())
+                    .map_err(|_| anyhow!("Search failed"))?
+                    .is_some()
+                    || (regex.is_none()
+                        && tokens.len() > 1
+                        && tokens.iter().all(|w| sheet.folded.contains(w)))
+                {
+                    let snippet = excerpt_around(
+                        &sheet.text,
+                        tokens.first().copied().unwrap_or(&normalized),
+                        110,
+                    );
+                    hits.push((
+                        90,
+                        id,
+                        sheet.body_line,
+                        format!("{} · {}", sheet.title, snippet),
+                    ));
+                }
+            }
+            for clip in &n.audio {
+                let target = if regex.is_some() {
+                    clip.transcript.as_str()
+                } else {
+                    clip.folded.as_str()
+                };
+                if matcher
+                    .find(target.as_bytes())
+                    .map_err(|_| anyhow!("Search failed"))?
+                    .is_some()
+                    || (regex.is_none()
+                        && tokens.len() > 1
+                        && tokens.iter().all(|w| clip.folded.contains(w)))
+                {
+                    let snippet = excerpt_around(
+                        &clip.transcript,
+                        tokens.first().copied().unwrap_or(&normalized),
+                        110,
+                    );
+                    hits.push((
+                        85,
+                        id,
+                        clip.body_line,
+                        format!("🎙 {} · {}", clip.title, snippet),
+                    ));
+                }
             }
         }
     }
@@ -204,7 +492,7 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str) -
             .take(200)
             .map(|(_, id, line, text)| {
                 json!({
-                    "id":id,"line":line,"text":text
+                    "id": id, "line": line, "text": text
                 })
             })
             .collect(),
@@ -230,8 +518,8 @@ pub fn calendar<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, month: &str)
         hits.into_iter()
             .map(|(date, id, event, n)| {
                 json!({
-                    "id":id,"line":event.line,"column":event.column,"length":event.length,
-                    "date":date.to_string(),"text":n.text(event.line)
+                    "id": id, "line": event.line, "column": event.column, "length": event.length,
+                    "date": date.to_string(), "text": n.text(event.line)
                 })
             })
             .collect(),

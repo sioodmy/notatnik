@@ -3,7 +3,7 @@ import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { File } from 'expo-file-system';
 import { launchImageLibraryAsync } from 'expo-image-picker';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, AppState, Image, PanResponder, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Animated, AppState, VirtualizedList, Image, PanResponder, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Voice } from './Audio';
 import { removeCached } from './files';
@@ -31,8 +31,37 @@ export function MediaBlock({ block, compact, showStory, note }: {
   const cover = block.files[0];
   const title = block.title || t('Album', 'Album');
   const photos = block.files.length;
+  if (block.kind === 'sheet') return <Pressable onPress={() => {wake(); showStory(block, 0);}}
+    accessibilityRole="button" style={[styles.row, {padding: 8, gap: 12, borderRadius: 12, backgroundColor: c.wash}]}>
+    <Image source={source(block.files[1])} resizeMode="cover" style={{width: 65, height: 75, borderRadius: 5}} />
+    <View style={styles.grow}><Txt numberOfLines={1}>{block.title}</Txt><Txt muted>{t('Podgląd kartki', 'Sheet preview')}</Txt></View>
+    <Icon name="chevron-forward" color={c.dim} />
+  </Pressable>;
+  if (block.kind === 'pdf') {
+    const pages = Math.max(1, block.pages ?? 1);
+    const bytes = mediaBytes([block]);
+    const sizeLabel = bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return <Pressable onPress={() => { wake(); showStory(block, 0); }}
+      accessibilityRole="button" style={[styles.row, { padding: 10, gap: 12, borderRadius: 14, backgroundColor: c.wash, opacity: sleeping ? 0.62 : 1 }]}>
+      {cover.preview ? (
+        <Image source={{ uri: `data:image/jpeg;base64,${cover.preview}` }} resizeMode="cover"
+          style={{ width: 48, height: 64, borderRadius: 6, backgroundColor: '#fff' }} />
+      ) : (
+        <View style={[styles.center, { width: 48, height: 64, borderRadius: 6, backgroundColor: c.paper, borderWidth: StyleSheet.hairlineWidth, borderColor: c.line }]}>
+          <Icon name="document-text-outline" size={22} color={c.accent} />
+        </View>
+      )}
+      <View style={styles.grow}>
+        <Txt numberOfLines={1} style={{ fontWeight: '600' }}>{block.title || t('Dokument PDF', 'PDF document')}</Txt>
+        <Txt muted style={styles.small}>
+          PDF · {pages} {pages === 1 ? t('strona', 'page') : t('str.', 'pages')} · {sizeLabel}
+        </Txt>
+      </View>
+      <Icon name="chevron-forward" color={c.dim} />
+    </Pressable>;
+  }
   if (block.kind === 'audio') return <View style={{ opacity: sleeping ? 0.62 : 1 }}>
-    <Voice title={block.title} file={cover} peaks={block.peaks} wake={wake} />
+    <Voice title={block.title} file={cover} peaks={block.peaks} transcript={block.transcript} noteId={note?.id} media={block} wake={wake} />
   </View>;
   const open = (index: number) => { wake(); showStory(block, index); };
   if (compact) return <Pressable onPress={() => open(0)} accessibilityRole="button" style={[styles.row, { backgroundColor: c.wash, padding: 8, borderRadius: 16 }]}>
@@ -54,6 +83,39 @@ export function MediaBlock({ block, compact, showStory, note }: {
         </View>}
       </Pressable>)}
     </View>
+  </View>;
+}
+
+export function SheetPreview({sheet, close}: {sheet: Media; close: () => void}) {
+  const {c, t} = useUI();
+  const {top, bottom} = useSafeAreaInsets();
+  const {width} = useWindowDimensions();
+  const [zoom, setZoom] = useState(false);
+  const position = useRef(0);
+  const pageWidth = zoom ? width * 2 : width;
+  const height = pageWidth * 1123 / 794;
+  const pages = useMemo(() => new Map(sheet.files.slice(1).map((file, i) => [file.page ?? i, file])), [sheet.files]);
+  const count = (sheet.files[sheet.files.length - 1]?.page ?? sheet.files.length - 2) + 1;
+  useBack(close);
+  const list = <VirtualizedList<Attachment | undefined> key={pageWidth} data={pages} style={{width: pageWidth}}
+      initialScrollIndex={Math.min(count-1, Math.floor(position.current))}
+      onScroll={event => { position.current = Math.max(0,event.nativeEvent.contentOffset.y / height); }} scrollEventThrottle={64}
+      getItem={(data: Map<number, Attachment>, index: number) => data.get(index)}
+      getItemCount={() => count} keyExtractor={(_, i) => String(i)} initialNumToRender={2}
+      getItemLayout={(_, i) => ({length: height, offset: height*i, index: i})}
+      renderItem={({item, index}) => item ? <Image accessible accessibilityLabel={t('Strona', 'Page')+' '+(index+1)}
+        resizeMethod="resize" source={source(item)} style={{width: pageWidth, height}} /> :
+        <View style={{width: pageWidth, height, backgroundColor: '#fffefa'}} />} />;
+  return <View style={[StyleSheet.absoluteFill, {backgroundColor: c.paper, paddingTop: top, paddingBottom: bottom}]}>
+    <View style={[styles.row, {padding: 12}]}>
+      <Txt numberOfLines={1} style={[styles.heading, styles.grow]}>{sheet.title}</Txt>
+      <Action icon={zoom ? 'contract-outline' : 'expand-outline'}
+        label={zoom ? t('Dopasuj szerokość', 'Fit to width') : t('Powiększ kartkę', 'Zoom sheet')} onPress={() => setZoom(value => !value)} />
+      <Action icon="close" label={t('Zamknij', 'Close')} onPress={close} />
+    </View>
+    <ScrollView horizontal scrollEnabled={zoom} style={{flex: 1}} contentContainerStyle={{alignItems: 'stretch'}}>
+      {list}
+    </ScrollView>
   </View>;
 }
 

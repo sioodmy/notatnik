@@ -1,8 +1,8 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { createContext, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import {
-  AccessibilityInfo, Animated, BackHandler, KeyboardAvoidingView, Platform, Pressable, ScrollView,
-  StyleSheet, Text, TextInput, View, type TextInputProps, type TextProps, type ViewStyle,
+  AccessibilityInfo, Animated, BackHandler, Dimensions, Easing, Keyboard, Platform, Pressable, ScrollView,
+  StyleSheet, Text, TextInput, View, type KeyboardEvent, type TextInputProps, type TextProps, type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { Settings } from './model';
@@ -157,31 +157,150 @@ export function Reveal({ children, style, side }: { children: ReactNode; style?:
   </Animated.View>;
 }
 
-export function Layer({ children, keyboard }: { children: ReactNode; keyboard?: boolean }) {
+export function useKeyboardAvoidance(
+  enabled: boolean,
+  bottomSafeInset: number,
+  onChange?: (visible: boolean, height: number) => void,
+) {
+  const { reduced } = useUI();
+  const containerRef = useRef<View>(null);
+  const containerBottom = useRef(0);
+  const lastEvent = useRef<KeyboardEvent | null>(null);
+  const visibleRef = useRef(false);
+  const [visible, setVisible] = useState(false);
+  const spacerHeight = useRef(new Animated.Value(bottomSafeInset)).current;
+  const currentTarget = useRef(bottomSafeInset);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const animateTo = useCallback(
+    (target: number, duration: number, isVisible: boolean) => {
+      if (Math.abs(currentTarget.current - target) < 0.5 && isVisible === visibleRef.current) return;
+      currentTarget.current = target;
+      visibleRef.current = isVisible;
+      if (reduced || duration <= 0) {
+        spacerHeight.setValue(target);
+      } else {
+        Animated.timing(spacerHeight, {
+          toValue: target,
+          duration,
+          easing: Platform.OS === 'ios' ? Easing.bezier(0.38, 0.7, 0.125, 1) : Easing.out(Easing.cubic),
+          useNativeDriver: false,
+        }).start();
+      }
+      setVisible(isVisible);
+      onChangeRef.current?.(isVisible, isVisible ? target : 0);
+    },
+    [reduced, spacerHeight],
+  );
+
+  const computeOverlap = useCallback(
+    (event: KeyboardEvent | null): number => {
+      if (!event || !enabled) return bottomSafeInset;
+      const { screenY, height } = event.endCoordinates;
+      if (Platform.OS === 'ios' && screenY === 0) return bottomSafeInset;
+      const bottomEdge = containerBottom.current || Dimensions.get('window').height;
+      // When the OS already resized the window (e.g. Android adjustResize), bottomEdge <= screenY -> 0.
+      // When edge-to-edge or iOS keeps full window height, bottomEdge - screenY equals exact keyboard height.
+      const overlap = Math.max(0, bottomEdge - screenY);
+      if (overlap === 0 && height > 0 && Platform.OS === 'ios') {
+        return height;
+      }
+      return overlap;
+    },
+    [bottomSafeInset, enabled],
+  );
+
+  const measureContainer = useCallback(() => {
+    containerRef.current?.measureInWindow((_x, y, _w, h) => {
+      if (h > 0) {
+        containerBottom.current = y + h;
+        if (lastEvent.current && enabled) {
+          const target = computeOverlap(lastEvent.current);
+          animateTo(target, 0, true);
+        }
+      }
+    });
+  }, [animateTo, computeOverlap, enabled]);
+
+  useEffect(() => {
+    if (!enabled) {
+      lastEvent.current = null;
+      animateTo(bottomSafeInset, 0, false);
+      return;
+    }
+    if (!lastEvent.current) {
+      animateTo(bottomSafeInset, 0, false);
+    }
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const handleShow = (event: KeyboardEvent) => {
+      lastEvent.current = event;
+      const target = computeOverlap(event);
+      const duration = Platform.OS === 'ios' ? Math.max(120, event.duration || 250) : 140;
+      animateTo(target, duration, true);
+    };
+    const handleHide = (event: KeyboardEvent) => {
+      lastEvent.current = null;
+      const duration = Platform.OS === 'ios' ? Math.max(120, event.duration || 220) : 120;
+      animateTo(bottomSafeInset, duration, false);
+    };
+    const subs = [
+      Keyboard.addListener(showEvent, handleShow),
+      Keyboard.addListener(hideEvent, handleHide),
+    ];
+    if (Platform.OS === 'ios') {
+      subs.push(
+        Keyboard.addListener('keyboardWillChangeFrame', event => {
+          if (event.endCoordinates.height > 0 && lastEvent.current) {
+            handleShow(event);
+          }
+        }),
+      );
+    }
+    return () => subs.forEach(s => s.remove());
+  }, [animateTo, bottomSafeInset, computeOverlap, enabled]);
+
+  return { containerRef, onLayout: measureContainer, spacerHeight, keyboardVisible: visible };
+}
+
+export function Layer({
+  children,
+  keyboard,
+  onKeyboardChange,
+}: {
+  children: ReactNode;
+  keyboard?: boolean;
+  onKeyboardChange?: (visible: boolean, height: number) => void;
+}) {
   const { c } = useUI();
   const { top, bottom } = useSafeAreaInsets();
-  return <KeyboardAvoidingView accessibilityViewIsModal behavior={keyboard && Platform.OS === 'ios' ? 'padding' : undefined}
+  const { containerRef, onLayout, spacerHeight } = useKeyboardAvoidance(!!keyboard, bottom, onKeyboardChange);
+  return <View ref={containerRef} onLayout={onLayout} accessibilityViewIsModal
     style={[StyleSheet.absoluteFill, { backgroundColor: c.paper }]}>
-    <Reveal side style={{ flex: 1, paddingTop: top, paddingBottom: bottom }}>
+    <Reveal side style={{ flex: 1, paddingTop: top }}>
       <View style={[styles.grow, styles.pane]}>{children}</View>
+      <Animated.View style={{ height: spacerHeight }} />
     </Reveal>
-  </KeyboardAvoidingView>;
+  </View>;
 }
 
 export function Sheet({ title, close, children, footer }: { title: string; close: () => void; children: ReactNode; footer?: ReactNode }) {
   const { c, t } = useUI();
   const { top, bottom } = useSafeAreaInsets();
+  const { containerRef, onLayout, spacerHeight } = useKeyboardAvoidance(true, bottom + 12);
   useBack(close);
-  return <KeyboardAvoidingView accessibilityViewIsModal behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+  return <View ref={containerRef} onLayout={onLayout} accessibilityViewIsModal
     style={[StyleSheet.absoluteFill, { justifyContent: 'flex-end', paddingTop: top + 10 }]}>
     <Pressable accessibilityLabel={t('Zamknij', 'Close')} onPress={close} style={[StyleSheet.absoluteFill, { backgroundColor: '#14121755' }]} />
-    <Reveal style={{ maxHeight: '100%', width: '100%', maxWidth: 580, alignSelf: 'center', backgroundColor: c.paper, borderTopLeftRadius: 28, borderTopRightRadius: 28, paddingBottom: bottom + 12 }}>
+    <Reveal style={{ maxHeight: '100%', width: '100%', maxWidth: 580, alignSelf: 'center', backgroundColor: c.paper, borderTopLeftRadius: 28, borderTopRightRadius: 28 }}>
       <View style={[styles.row, { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 4 }]}>
         <Txt numberOfLines={1} style={[styles.heading, styles.grow]}>{title}</Txt>
         <Action icon="close" label={t('Zamknij', 'Close')} onPress={close} style={{ backgroundColor: c.wash, width: 34, height: 34 }} />
       </View>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingHorizontal: 20, paddingVertical: 12, gap: 12 }}>{children}</ScrollView>
       {footer && <View style={{ paddingHorizontal: 20, paddingTop: 6 }}>{footer}</View>}
+      <Animated.View style={{ height: spacerHeight }} />
     </Reveal>
-  </KeyboardAvoidingView>;
+  </View>;
 }

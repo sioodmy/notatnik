@@ -16,8 +16,17 @@ export type Book = {
   readOnly: boolean;
 };
 
-export type Attachment = { mime: string; data: string; preview?: string };
-export type Media = { id: string; kind: 'album' | 'audio'; title: string; files: Attachment[]; peaks?: number[] };
+export type Attachment = { mime: string; data: string; preview?: string; page?: number };
+export type Media = {
+  id: string;
+  kind: 'album' | 'audio' | 'sheet' | 'pdf';
+  title: string;
+  files: Attachment[];
+  peaks?: number[];
+  pages?: number;
+  text?: string;
+  transcript?: string;
+};
 export type Draft = {
   bookId: string;
   id?: string;

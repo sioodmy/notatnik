@@ -43,7 +43,7 @@ jobs:
             file: notatnik-desktop.tar.gz
           - os: windows-2025
             platform: windows-x86_64
-            file: target/release/notatnik-desktop.exe
+            file: notatnik-desktop.zip
     steps:
       - uses: actions/checkout@v6
       - name: Install Wayland, X11, fonts and audio development libraries
@@ -54,7 +54,22 @@ jobs:
             build-essential pkg-config libasound2-dev libfontconfig1-dev libfreetype-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libvulkan-dev libegl1-mesa-dev libssl-dev mesa-vulkan-drivers xvfb xauth xdotool xclip
+            libvulkan-dev libegl1-mesa-dev libssl-dev mesa-vulkan-drivers xvfb xauth xdotool xclip \
+            libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-image0 libxcb-xinerama0 libnss3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build offline sheet editor
+        working-directory: desktop/sheet
+        run: |
+          npm ci
+          npm run build
+          python -m pip install -r requirements.txt pyinstaller==6.19.0
+          python -m unittest test_math_engine test_latex_to_math
+          python -m PyInstaller --noconfirm --onedir --name notatnik-sheet --distpath build/bundle --add-data "dist:dist" --add-data "ocr_data:ocr_data" host.py
       - run: rustup toolchain install stable --profile minimal --component rustfmt
       - if: runner.os == 'Linux'
         run: cargo +stable fmt --check
@@ -63,9 +78,18 @@ jobs:
       - name: Save and reopen a note in GPUI
         if: runner.os == 'Linux'
         run: xvfb-run -a bash tests/smoke-linux.sh target/release/notatnik-desktop
+      - name: Include sheet editor in desktop package
+        run: python -c "import shutil; shutil.copytree('sheet/build/bundle/notatnik-sheet', 'target/release/sheet')"
+      - name: Draw, calculate and reopen with the packaged sheet window
+        if: runner.os == 'Linux'
+        working-directory: desktop/sheet
+        run: SHEET_TEST_BINARY="$PWD/../target/release/sheet/notatnik-sheet" xvfb-run -a node test_window.mjs
+      - name: Archive Windows application
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path target/release/notatnik-desktop.exe,target/release/sheet -DestinationPath notatnik-desktop.zip
       - name: Preserve Linux executable permissions
         if: runner.os == 'Linux'
-        run: tar -czf notatnik-desktop.tar.gz -C target/release notatnik-desktop
+        run: tar -czf notatnik-desktop.tar.gz -C target/release notatnik-desktop sheet
       - uses: actions/upload-artifact@v6
         with:
           name: notatnik-${{ matrix.platform }}

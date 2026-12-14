@@ -9,6 +9,7 @@ import { AppState, Linking, Pressable, View } from 'react-native';
 import { readAudio, removeCached, stageAudio } from './files';
 import type { Attachment, Media } from './model';
 import { Action, Button, Field, Icon, Sheet, Txt, styles, useUI } from './ui';
+import { onWhisperStatus, onWhisperTranscript, requestNoteTranscription, type WhisperStatus } from './whisperRuntime';
 
 export const Playback = createContext<{ active?: string; select: (id?: string) => void }>({ select: () => {} });
 
@@ -74,12 +75,79 @@ function Player({ file, peaks }: { file: Attachment; peaks?: number[] }) {
   </View>;
 }
 
-export function Voice({ file, title, peaks, wake }: { file: Attachment; title: string; peaks?: number[]; wake?: () => void }) {
-  const { c, t } = useUI();
+export function Voice({
+  file,
+  title,
+  peaks,
+  transcript,
+  noteId,
+  media,
+  wake,
+}: {
+  file: Attachment;
+  title: string;
+  peaks?: number[];
+  transcript?: string;
+  noteId?: string;
+  media?: Media;
+  wake?: () => void;
+}) {
+  const { c, t, language } = useUI();
   const id = useId();
   const { active, select } = useContext(Playback);
+  const [open, setOpen] = useState(false);
+  const [localTranscript, setLocalTranscript] = useState(transcript ?? '');
+  const [whisper, setWhisper] = useState<WhisperStatus>({ kind: 'idle' });
+
+  useEffect(() => {
+    if (transcript) setLocalTranscript(transcript);
+  }, [transcript]);
+
+  useEffect(() => {
+    if (!open || !noteId || !media) return;
+    const unsubStatus = onWhisperStatus(setWhisper);
+    const unsubText = onWhisperTranscript((nid, mid, text) => {
+      if (nid === noteId && mid === media.id) setLocalTranscript(text);
+    });
+    return () => {
+      unsubStatus();
+      unsubText();
+    };
+  }, [open, noteId, media]);
+
+  const effectiveText = (localTranscript || transcript || '').trim();
+
   return <View style={{ backgroundColor: c.wash, borderRadius: 16, paddingHorizontal: 8, paddingVertical: 6 }}>
-    <Txt numberOfLines={1} style={{ fontSize: 14, marginLeft: 10, marginTop: 4, fontWeight: '500' }}>{title || t('Głosówka', 'Voice note')}</Txt>
+    <View style={[styles.row, { paddingLeft: 10, paddingRight: 4, paddingTop: 2 }]}>
+      <Txt numberOfLines={1} style={[styles.grow, { fontSize: 14, fontWeight: '500' }]}>{title || t('Głosówka', 'Voice note')}</Txt>
+      {(!!media || !!effectiveText) && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t('Transkrypcja', 'Transcript')}
+          onPress={() => {
+            const next = !open;
+            setOpen(next);
+            if (next && !effectiveText && noteId && media) {
+              requestNoteTranscription(noteId, media, language, true);
+            }
+          }}
+          style={[
+            styles.row,
+            {
+              gap: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderRadius: 10,
+              backgroundColor: open ? c.tint : c.paper,
+            },
+          ]}>
+          <Icon name="chatbox-ellipses-outline" size={14} color={open ? c.accent : effectiveText ? c.ink : c.dim} />
+          <Txt style={{ fontSize: 11.5, color: open ? c.accent : c.dim, fontWeight: '500' }}>
+            {t('Tekst', 'Text')}
+          </Txt>
+        </Pressable>
+      )}
+    </View>
     {active === id ? <Player file={file} peaks={peaks} /> :
       <Pressable accessibilityRole="button" accessibilityLabel={t('Odtwórz', 'Play')} onPress={() => { wake?.(); select(id); }}
         style={[styles.row, { paddingHorizontal: 10, minHeight: 44 }]}>
@@ -87,6 +155,23 @@ export function Voice({ file, title, peaks, wake }: { file: Attachment; title: s
         <Wave peaks={peaks} />
         <Icon name="volume-medium-outline" size={18} color={c.dim} />
       </Pressable>}
+    {open && (
+      <View style={{ marginHorizontal: 10, marginTop: 4, marginBottom: 4, paddingTop: 8, borderTopWidth: 0.5, borderTopColor: c.line }}>
+        {effectiveText ? (
+          <Txt selectable style={{ fontSize: 13.5, lineHeight: 20 }}>{effectiveText}</Txt>
+        ) : !noteId ? (
+          <Txt muted style={{ fontSize: 12.5 }}>{t('Zapisz notatkę, aby wykonać transkrypcję.', 'Save note to transcribe this recording.')}</Txt>
+        ) : whisper.kind === 'error' ? (
+          <Txt style={{ fontSize: 12.5, color: c.accent }}>{whisper.message}</Txt>
+        ) : (
+          <Txt muted style={{ fontSize: 12.5 }}>
+            {whisper.kind === 'downloading'
+              ? whisper.detail
+              : t('Transkrybowanie głosówki (Whisper)…', 'Transcribing voice note (Whisper)…')}
+          </Txt>
+        )}
+      </View>
+    )}
   </View>;
 }
 

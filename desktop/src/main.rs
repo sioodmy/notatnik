@@ -1,18 +1,27 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod ai_chat;
+mod ai_runtime;
 mod audio;
 mod dates;
 mod editor;
 mod media;
 mod panels;
+mod pdf_viewer;
+mod piper;
+mod rich_doc;
+mod rich_editor;
+mod sheet;
+mod sputnik;
 mod store;
 mod ui;
+mod whisper;
 
 use chrono::{Datelike, Local, NaiveDate};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Theme, ThemeMode,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState},
 };
 use serde_json::{Value, json};
 use std::{
@@ -26,6 +35,47 @@ use ui::*;
 
 type Cx<'a> = Context<'a, Notebook>;
 type Field = Entity<InputState>;
+
+fn ensure_ui_font_has_bold(cx: &mut App) {
+    let current = Theme::global(cx).font_family.clone();
+    let has_distinct_bold = |family: &str| {
+        let regular = Font {
+            family: family.to_owned().into(),
+            weight: FontWeight::NORMAL,
+            ..Default::default()
+        };
+        let bold = Font {
+            family: family.to_owned().into(),
+            weight: FontWeight::BOLD,
+            ..Default::default()
+        };
+        cx.text_system().resolve_font(&regular) != cx.text_system().resolve_font(&bold)
+    };
+    if has_distinct_bold(&current) {
+        return;
+    }
+    let installed = cx.text_system().all_font_names();
+    let candidates = [
+        "Inter",
+        "IBM Plex Sans",
+        "Ubuntu",
+        "Cantarell",
+        "Adwaita Sans",
+        "Segoe UI",
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Arial",
+    ];
+    if let Some(chosen) = candidates
+        .iter()
+        .find(|name| installed.iter().any(|f| f == **name) && has_distinct_bold(name))
+    {
+        let chosen: SharedString = (*chosen).into();
+        Theme::update(cx, |theme| {
+            theme.font_family = chosen;
+        });
+    }
+}
 
 fn input(
     value: &str,
@@ -57,6 +107,7 @@ enum Panel {
     Album,
     Voice,
     Gallery,
+    PdfViewer,
     Delete,
     Discard,
 }
@@ -65,15 +116,10 @@ struct Draft {
     original: Note,
     title: Field,
     emoji: Field,
-    body: Entity<TextareaState>,
+    body: Entity<rich_editor::RichEditor>,
     media: Vec<Media>,
     media_changed: bool,
     read_only: bool,
-    preview: bool,
-    preview_rows: ListState,
-    attachment_rows: ListState,
-    tags: Vec<(Range<usize>, String)>,
-    tag_task: Option<Task<()>>,
 }
 
 struct Notebook {
@@ -82,6 +128,7 @@ struct Notebook {
     selected: Option<String>,
     collapsed: bool,
     agenda: bool,
+    assistant: bool,
     date: NaiveDate,
     events: Vec<Hit>,
     calendar_id: u64,
@@ -96,6 +143,7 @@ struct Notebook {
     query: Field,
     scope: bool,
     search_id: u64,
+    search_pending: bool,
     matches: Vec<Hit>,
     cursor: usize,
     list_scroll: ListState,
@@ -115,6 +163,16 @@ struct Notebook {
     player: audio::Status,
     audio: mpsc::Sender<(u64, audio::Action)>,
     worker: mpsc::Sender<store::Request>,
+    pdf_render: mpsc::Sender<pdf_viewer::RenderJob>,
+    pdf_viewer: Option<pdf_viewer::PdfViewer>,
+    pdf_seq: u64,
+    chat: ai_chat::ChatState,
+    ai: ai_runtime::AiHandle,
+    whisper: whisper::WhisperHandle,
+    piper: piper::PiperHandle,
+    expanded_transcripts: HashSet<(String, String)>,
+    transcribing_media: HashSet<(String, String)>,
+    lazy_queued_media: HashSet<(String, String)>,
     epoch: u64,
     busy: Option<Effect>,
     message: Option<String>,
@@ -123,12 +181,40 @@ struct Notebook {
     last_poll: Instant,
     sync_index: usize,
     close_after_save: bool,
+    sheet: Option<sheet::Session>,
 }
 
 impl Notebook {
     fn new(w: &mut Window, cx: &mut Cx) -> Self {
         let (worker, results) = store::start();
         let (audio, sound) = audio::start();
+        let (pdf_render, pdf_pages) = pdf_viewer::start_renderer();
+        let (whisper, whisper_events) = whisper::start();
+        let (piper, piper_events) = piper::start();
+        let tool_worker = worker.clone();
+        let tool_exec: ai_runtime::ToolExecutor =
+            std::sync::Arc::new(move |name, args, today, book_id, language| {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                tool_worker
+                    .send((
+                        0,
+                        Effect::TouchMedia,
+                        Job::AgentTool {
+                            name,
+                            args,
+                            today,
+                            book_id,
+                            language,
+                            reply: reply_tx,
+                        },
+                    ))
+                    .map_err(|_| anyhow::anyhow!("Data worker stopped"))?;
+                reply_rx
+                    .recv()
+                    .map_err(|_| anyhow::anyhow!("Tool response dropped"))?
+            });
+        let (ai, ai_events) = ai_runtime::start(tool_exec);
+
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(response) = results.recv().await {
                 if this
@@ -157,6 +243,78 @@ impl Notebook {
         })
         .detach();
         cx.spawn_in(w, async move |this, cx| {
+            while let Ok(page) = pdf_pages.recv().await {
+                if this
+                    .update_in(cx, |s, _, cx| s.receive_pdf_page(page, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(w, async move |this, cx| {
+            while let Ok(ev) = ai_events.recv().await {
+                if this
+                    .update_in(cx, |s, _, cx| s.receive_ai_event(ev, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(w, async move |this, cx| {
+            while let Ok(ev) = whisper_events.recv().await {
+                if this
+                    .update_in(cx, |s, w, cx| s.receive_whisper_event(ev, w, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(w, async move |this, cx| {
+            while let Ok(ev) = piper_events.recv().await {
+                if this
+                    .update_in(cx, |s, _, cx| s.receive_piper_event(ev, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Smooth animation ticker: 33ms when Sputnik 3D Voice mode is open, 100ms while streaming,
+        // and dormant (zero repaints) when idle.
+        cx.spawn_in(w, async move |this, cx| {
+            loop {
+                let sleep_ms = this
+                    .update(cx, |s, cx| {
+                        if s.chat.voice_open {
+                            s.chat.anim_frame = s.chat.anim_frame.wrapping_add(1);
+                            cx.notify();
+                            33u64
+                        } else if s.chat.is_animating(&s.player) {
+                            s.chat.anim_frame = s.chat.anim_frame.wrapping_add(1);
+                            cx.notify();
+                            95u64
+                        } else {
+                            280u64
+                        }
+                    })
+                    .unwrap_or(0);
+                if sleep_ms == 0 {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(sleep_ms))
+                    .await;
+            }
+        })
+        .detach();
+        cx.spawn_in(w, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 if this.update_in(cx, |s, w, cx| s.tick(w, cx)).is_err() {
@@ -166,7 +324,7 @@ impl Notebook {
         })
         .detach();
         cx.observe_window_activation(w, |s, w, cx| {
-            if !w.is_window_active() {
+            if !w.is_window_active() && s.sheet.is_none() {
                 s.lock(w, cx);
             } else {
                 s.last_input = Instant::now();
@@ -180,7 +338,7 @@ impl Notebook {
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |w, cx| {
             weak.update(cx, |s, cx| {
-                if s.busy.is_some() {
+                if s.busy.is_some() || s.sheet.is_some() {
                     return false;
                 }
                 if s.draft.is_some() {
@@ -188,6 +346,9 @@ impl Notebook {
                     s.finish(w, cx);
                     return s.draft.is_none();
                 }
+                s.piper.stop();
+                s.sound(audio::Action::Stop);
+                s.ai.send(ai_runtime::AiCommand::Shutdown);
                 true
             })
             .unwrap_or(true)
@@ -199,12 +360,23 @@ impl Notebook {
             }
         })
         .detach();
+        let chat = ai_chat::ChatState::new(w, cx);
         let focus = cx.focus_handle();
         focus.focus(w, cx);
         let mut this = Self {
             focus,
             worker,
             audio,
+            pdf_render,
+            pdf_viewer: None,
+            pdf_seq: 0,
+            chat,
+            ai,
+            whisper,
+            piper,
+            expanded_transcripts: HashSet::new(),
+            transcribing_media: HashSet::new(),
+            lazy_queued_media: HashSet::new(),
             query,
             form: input("", "", false, w, cx),
             secret: input("", "", true, w, cx),
@@ -212,6 +384,7 @@ impl Notebook {
             selected: None,
             collapsed: false,
             agenda: false,
+            assistant: false,
             date: Local::now().date_naive(),
             events: vec![],
             calendar_id: 0,
@@ -222,6 +395,7 @@ impl Notebook {
             invite: None,
             scope: false,
             search_id: 0,
+            search_pending: false,
             matches: vec![],
             cursor: 0,
             list_scroll: ListState::new(0, ListAlignment::Top, px(360.)),
@@ -248,6 +422,7 @@ impl Notebook {
             sync_index: 0,
             addresses: vec![],
             close_after_save: false,
+            sheet: None,
         };
         this.command(Effect::Refresh, json!({"op":"snapshot"}), cx);
         this
@@ -330,8 +505,15 @@ impl Notebook {
         if effect.blocking() {
             self.busy = None;
         }
+        if matches!(effect, Effect::Search(_)) {
+            self.search_pending = false;
+        }
         match result {
             Err(error) => {
+                if matches!(effect, Effect::Search(_)) {
+                    self.matches.clear();
+                    self.cursor = 0;
+                }
                 self.close_after_save = false;
                 self.message = Some(format!(
                     "{}: {error}",
@@ -342,6 +524,7 @@ impl Notebook {
                 Effect::Search(_) => {
                     self.matches = hits;
                     self.cursor = 0;
+                    self.search_scroll.set_offset(point(px(0.), px(0.)));
                 }
                 _ => self.events = hits,
             },
@@ -360,8 +543,20 @@ impl Notebook {
                     if block.kind == "audio" {
                         block.files.clear();
                         block.peaks.clear();
+                        block.transcript = None;
                     }
                     block.files.extend(files);
+                }
+            }
+            Ok(Reply::Pdf(block)) => {
+                if let Some(d) = self.draft.as_mut()
+                    && !d.read_only
+                {
+                    let id = block.id.clone();
+                    d.media.push(block);
+                    d.media_changed = true;
+                    let body = d.body.clone();
+                    body.update(cx, |ed, cx| ed.insert_media(id, w, cx));
                 }
             }
             Ok(Reply::Snapshot(mut db, recovered, pending)) => {
@@ -373,6 +568,7 @@ impl Notebook {
                         ThemeMode::Light
                     };
                     Theme::change(mode, Some(w), cx);
+                    ensure_ui_font_has_bold(cx);
                 }
                 if first {
                     self.selected = db.books.first().map(|b| b.id.clone());
@@ -384,6 +580,10 @@ impl Notebook {
                     self.select(Some(id));
                 }
                 self.db = db;
+                if let Some(d) = self.draft.as_ref() {
+                    let lang = self.db.settings.language.clone();
+                    d.body.update(cx, |ed, _| ed.set_language(&lang));
+                }
                 self.index_rows();
                 if !self.agenda
                     && self.selected.is_some()
@@ -449,6 +649,7 @@ impl Notebook {
                     self.search(cx);
                 }
                 self.calendar(cx);
+                self.enqueue_lazy_transcriptions();
             }
         }
         cx.notify();
@@ -466,6 +667,11 @@ impl Notebook {
         } else {
             None
         };
+        if self.sheet.is_some() && submitted.is_none() {
+            // Keep the base revision the sheet was opened from. The core merges
+            // against any incoming peer changes when the note is saved.
+            return;
+        }
         let Some(d) = self.draft.as_ref() else { return };
         let id = &d.original.id;
         let submitted = submitted.filter(|n| &n.id == id);
@@ -514,36 +720,9 @@ impl Notebook {
             d.emoji
                 .update(cx, |v, cx| v.set_value(remote.emoji.clone(), w, cx));
         }
-        if d.body.read(cx).value().as_str() != remote.body {
-            d.body.update(cx, |v, cx| {
-                let old = v.value();
-                let selected = v.selected_range();
-                let prefix: usize = old
-                    .chars()
-                    .zip(remote.body.chars())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(c, _)| c.len_utf8())
-                    .sum();
-                let suffix: usize = old[prefix..]
-                    .chars()
-                    .rev()
-                    .zip(remote.body[prefix..].chars().rev())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(c, _)| c.len_utf8())
-                    .sum();
-                let position = |pos: usize| {
-                    if pos <= prefix {
-                        pos
-                    } else if pos >= old.len() - suffix {
-                        remote.body.len() - old.len().saturating_sub(pos)
-                    } else {
-                        remote.body.len() - suffix
-                    }
-                };
-                let selected = position(selected.start)..position(selected.end);
-                v.set_value(remote.body.clone(), w, cx);
-                v.set_selected_range(selected, cx);
-            });
+        if d.body.read(cx).value_ref() != remote.body {
+            d.body
+                .update(cx, |ed, cx| ed.set_from_markdown(&remote.body, cx));
         }
         d.media = remote.media.clone();
         d.media_changed = false;
@@ -551,6 +730,21 @@ impl Notebook {
     }
 
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(session) = &self.sheet {
+            if session.heartbeat.elapsed().as_secs() > 45 {
+                self.sheet = None;
+                self.lock(w, cx);
+                self.message = Some(
+                    self.t(
+                        "Okno kartki przestało odpowiadać.",
+                        "Sheet window stopped responding.",
+                    )
+                    .into(),
+                );
+                cx.notify();
+            }
+            return;
+        }
         if self.last_input.elapsed().as_secs() >= 300 {
             self.lock(w, cx);
             self.last_input = Instant::now();
@@ -639,6 +833,15 @@ impl Notebook {
         self.events.clear();
         self.matches.clear();
         self.player = Default::default();
+        self.piper.stop();
+        self.ai.stop_generation();
+        self.ai.send(ai_runtime::AiCommand::Unload);
+        self.chat.clear();
+        self.chat.voice_open = false;
+        self.pdf_viewer = None;
+        self.expanded_transcripts.clear();
+        self.transcribing_media.clear();
+        self.lazy_queued_media.clear();
         if private || !matches!(self.panel, Panel::Album | Panel::Voice | Panel::Settings) {
             self.dismiss(w, cx);
         }
@@ -678,6 +881,12 @@ impl Notebook {
     fn select(&mut self, id: Option<String>) {
         self.selected = id;
         self.agenda = false;
+        self.assistant = false;
+        if self.chat.voice_open {
+            self.chat.voice_open = false;
+            self.piper.stop();
+            self.sound(audio::Action::StopSpeech);
+        }
         self.list_scroll.reset(0);
         self.index_rows();
     }
@@ -686,17 +895,43 @@ impl Notebook {
         self.last_input = Instant::now();
         let key = e.keystroke.key.as_str();
         let ctrl = e.keystroke.modifiers.control && !e.keystroke.modifiers.alt;
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.sheet.is_some() {
             cx.stop_propagation();
             w.prevent_default();
             return;
         }
         match (self.panel, key) {
             (Panel::None, "escape") if self.draft.is_some() => self.finish(w, cx),
+            (Panel::None, "escape") if self.assistant && self.chat.voice_open => {
+                self.close_sputnik_voice(w, cx)
+            }
+            (Panel::None, "escape") if self.assistant => self.assistant = false,
             (Panel::None, "escape") if self.agenda => self.agenda = false,
             (_, "escape") => self.dismiss(w, cx),
             (Panel::None, "k") if ctrl && self.draft.is_none() => self.show(Panel::Search, w, cx),
+            (Panel::None, "j") if ctrl && self.draft.is_none() => {
+                if self.assistant {
+                    if self.chat.voice_open {
+                        self.close_sputnik_voice(w, cx);
+                    }
+                    self.assistant = false;
+                } else {
+                    self.open_assistant(w, cx);
+                }
+            }
             (Panel::None, "n") if ctrl && self.draft.is_none() => self.new_note(w, cx),
+            (Panel::None, "space") if self.assistant && self.chat.voice_open => {
+                self.handle_sputnik_tap(cx);
+            }
+            (Panel::None, "enter")
+                if self.assistant
+                    && !self.chat.voice_open
+                    && !e.keystroke.modifiers.shift
+                    && self.chat.composer.read(cx).focus_handle(cx).is_focused(w) =>
+            {
+                let prompt = self.chat.composer.read(cx).value().to_string();
+                self.send_chat_prompt(prompt, false, w, cx);
+            }
             (Panel::None, "enter")
                 if self.draft.as_ref().is_some_and(|d| {
                     d.title.read(cx).focus_handle(cx).is_focused(w)
@@ -708,8 +943,14 @@ impl Notebook {
             }
             (Panel::None, "s") if ctrl && self.draft.is_some() => self.finish(w, cx),
             (Panel::None, "b" | "i") if ctrl && self.draft.is_some() => {
-                let tag = if key == "b" { "**" } else { "*" };
-                self.format(tag, tag, w, cx);
+                let mark = if key == "b" {
+                    rich_doc::Mark::Bold
+                } else {
+                    rich_doc::Mark::Italic
+                };
+                if let Some(d) = self.draft.as_ref().filter(|d| !d.read_only) {
+                    d.body.update(cx, |ed, cx| ed.toggle_mark(mark, w, cx));
+                }
             }
             (Panel::Search, "up" | "down") | (Panel::Search, "n" | "p")
                 if ctrl || matches!(key, "up" | "down") =>
@@ -722,6 +963,38 @@ impl Notebook {
                 self.search_scroll.scroll_to_item(self.cursor);
             }
             (Panel::Gallery, "left" | "right") => self.step_photo(key == "right"),
+            (Panel::PdfViewer, "left" | "pageup")
+                if !self
+                    .pdf_viewer
+                    .as_ref()
+                    .is_some_and(|v| v.search_input.read(cx).focus_handle(cx).is_focused(w)) =>
+            {
+                self.step_pdf_page(-1);
+            }
+            (Panel::PdfViewer, "right" | "pagedown")
+                if !self
+                    .pdf_viewer
+                    .as_ref()
+                    .is_some_and(|v| v.search_input.read(cx).focus_handle(cx).is_focused(w)) =>
+            {
+                self.step_pdf_page(1);
+            }
+            (Panel::PdfViewer, "=" | "+") if ctrl => self.zoom_pdf(0.2),
+            (Panel::PdfViewer, "-") if ctrl => self.zoom_pdf(-0.2),
+            (Panel::PdfViewer, "f") if ctrl => {
+                if let Some(v) = self.pdf_viewer.as_mut() {
+                    v.search_open = true;
+                    v.search_input.update(cx, |inp, cx| inp.focus(w, cx));
+                }
+            }
+            (Panel::PdfViewer, "enter")
+                if self
+                    .pdf_viewer
+                    .as_ref()
+                    .is_some_and(|v| v.search_input.read(cx).focus_handle(cx).is_focused(w)) =>
+            {
+                self.step_pdf_search(!e.keystroke.modifiers.shift);
+            }
             (
                 Panel::Search
                 | Panel::Date
@@ -745,6 +1018,7 @@ fn main() {
         .with_assets(gpui_kit_assets::AllAssets)
         .run(|cx| {
             gpui_component::init(cx);
+            ensure_ui_font_has_bold(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

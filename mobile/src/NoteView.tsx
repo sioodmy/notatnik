@@ -1,45 +1,56 @@
 import { LinearGradient } from 'expo-linear-gradient';
 import { memo, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
-import { formatDate, type Tag } from './dates';
+import type { Tag } from './dates';
 import { MediaBlock, type ShowStory } from './Media';
 import type { Book, Note } from './model';
-import { mediaPattern, prefixPattern, spans, taskPattern, type Range } from './text';
+import { formatDatePill, parseBlockLine, projectBlock } from './richText';
+import { mediaPattern, type Range } from './text';
 import { Action, Icon, Txt, styles, useUI } from './ui';
 
 export function Paragraph({ line, press, toggle, onDate, compact, selectedTag }: {
   line: string; press?: () => void; toggle?: () => void; onDate?: (tag: Tag, range: Range) => void; compact?: boolean; selectedTag?: number;
 }) {
   const { language, c, t } = useUI();
-  const prefix = line.match(prefixPattern)?.[0] ?? '';
-  const task = taskPattern.exec(line);
-  const done = task && task[1] !== ' ';
-  const heading = prefix === '## ';
-  const body = line.slice(prefix.length);
+  const parsed = parseBlockLine(line, 'p');
+  if (parsed.type !== 'text') return null;
+  const { kind, checked, runs } = parsed;
+  const done = kind === 'task' && !!checked;
+  const heading = kind === 'heading';
+  const { text, spans: visibleSpans } = projectBlock(runs, language);
   return <View style={[styles.row, { alignItems: 'flex-start', minHeight: compact ? 25 : 30, gap: 6 }]}>
-    {task ? <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: !!done, disabled: !toggle }}
-      accessibilityLabel={body || t('Zadanie', 'Task')} onPress={toggle ?? press} hitSlop={4} style={{ paddingTop: 1, paddingRight: 3 }}>
+    {kind === 'task' ? <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: done, disabled: !toggle }}
+      accessibilityLabel={text || t('Zadanie', 'Task')} onPress={toggle ?? press} hitSlop={4} style={{ paddingTop: 1, paddingRight: 3 }}>
       <Icon name={done ? 'checkmark-circle' : 'ellipse-outline'} color={done ? c.accent : c.dim} size={23} />
-    </Pressable> : prefix === '- ' ? <Txt muted style={{ lineHeight: 25 }}>  • </Txt> : null}
+    </Pressable> : kind === 'bullet' ? <Txt muted style={{ lineHeight: compact ? 25 : 27, width: 18, textAlign: 'center' }}>•</Txt> : null}
     <Pressable style={styles.grow} onPress={press} disabled={!press}>
       <Txt style={{
-        fontSize: heading ? 20 : compact ? 16 : 18, lineHeight: heading ? 30 : compact ? 25 : 27,
-        fontWeight: heading ? '600' : '400', textDecorationLine: done ? 'line-through' : 'none',
+        fontSize: heading ? (compact ? 18 : 22) : compact ? 16 : 18,
+        lineHeight: heading ? (compact ? 26 : 30) : compact ? 25 : 27,
+        fontWeight: heading ? '700' : '400',
+        letterSpacing: heading ? -0.4 : -0.2,
+        textDecorationLine: done ? 'line-through' : 'none',
         color: done ? c.dim : c.ink,
       }}>
-        {spans(body).map(({ start, end, style, tag, value }) => tag
-          ? <Text key={start} onPress={onDate ? event => {
+        {visibleSpans.map(span => span.type === 'date' && span.tag
+          ? <Text key={`${span.runIndex}:${span.start}`} onPress={onDate ? event => {
             event.stopPropagation();
-            onDate(tag, { start: start + prefix.length, end: end + prefix.length });
+            onDate(span.tag!, { start: span.start, end: span.end });
           } : undefined}
-            style={{ backgroundColor: selectedTag === start + prefix.length ? c.button : c.tint,
-              color: selectedTag === start + prefix.length ? '#fff' : c.accent, fontSize: compact ? 14 : 16, fontWeight: '500' }}>
-            {' '}{formatDate(tag.date, language, { day: 'numeric', month: 'short', year: 'numeric' })}
-            {tag.rhythm ? ` ↻ ${tag.rhythm.every}${tag.rhythm.unit}` : ''}{' '}
+            style={{
+              backgroundColor: selectedTag === span.start ? c.button : c.tint,
+              color: selectedTag === span.start ? '#fff' : c.accent,
+              fontSize: compact ? 14 : 15,
+              fontWeight: '600',
+            }}>
+            {formatDatePill(span.tag, language)}
           </Text>
-          : <Text key={start} style={style === 'bold' ? { fontWeight: '700' } : style === 'italic' ? { fontStyle: 'italic' } :
-            style === 'strike' ? { textDecorationLine: 'line-through' } : undefined}>{value}</Text>)}
-        {!body && ' '}
+          : <Text key={`${span.runIndex}:${span.start}`} style={{
+            fontWeight: heading || span.marks?.bold ? '700' : '400',
+            fontStyle: span.marks?.italic ? 'italic' : 'normal',
+            textDecorationLine: done || span.marks?.strike ? 'line-through' : 'none',
+          }}>{span.text}</Text>)}
+        {!text && ' '}
       </Txt>
     </Pressable>
   </View>;

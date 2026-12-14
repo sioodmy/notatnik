@@ -47,6 +47,14 @@ fn photo(file: &Attachment, fit: ObjectFit) -> AnyElement {
     photo_preview(file, fit, None)
 }
 
+pub fn photo_preview_elem(
+    file: &Attachment,
+    fit: ObjectFit,
+    thumbnail: Option<bool>,
+) -> AnyElement {
+    photo_preview(file, fit, thumbnail)
+}
+
 fn photo_preview(file: &Attachment, fit: ObjectFit, thumbnail: Option<bool>) -> AnyElement {
     if let Some(full) = file.image.as_ref() {
         let source = if thumbnail.is_some() {
@@ -123,18 +131,48 @@ impl Notebook {
         );
     }
 
+    pub fn touch_media_pub(&mut self, id: &str, note_id: &str, cx: &mut Cx) {
+        self.touch_media(id, note_id, cx);
+    }
+
+    pub fn audio_controls_pub(&self, block: &Media, note_id: &str, cx: &Cx) -> Div {
+        self.audio_controls(block, note_id, cx)
+    }
+
     pub fn sound_event(&mut self, event: Event) {
         match event {
             Event::Status(status) => self.player = status,
             Event::Error(err) => {
+                let was_voice = self.player.voice_listening || self.player.voice_speaking;
                 self.player = Default::default();
-                self.message = Some(format!(
-                    "Audio: {err} · {}",
-                    self.t(
-                        "Sprawdź urządzenie lub wybierz plik WAV.",
-                        "Check your device or select a WAV file."
-                    )
-                ));
+                self.chat.voice_transcribing = false;
+                if was_voice && self.chat.voice_open {
+                    self.chat.voice_error = Some(err);
+                } else {
+                    self.message = Some(format!(
+                        "Audio: {err} · {}",
+                        self.t(
+                            "Sprawdź urządzenie lub wybierz plik WAV.",
+                            "Check your device or select a WAV file."
+                        )
+                    ));
+                }
+            }
+            Event::VoicePcm(pcm) => {
+                self.player.voice_listening = false;
+                self.player.voice_level = 0.0;
+                if self.chat.voice_open {
+                    self.chat.voice_transcribing = true;
+                    self.whisper
+                        .enqueue(crate::whisper::WhisperRequest::Dictation {
+                            pcm_16k_mono: pcm,
+                            language: self.db.settings.language.clone(),
+                        });
+                }
+            }
+            Event::SpeechDone(_uid) => {
+                self.player.voice_speaking = false;
+                self.player.voice_level = 0.0;
             }
             Event::Clip(file, peaks) => {
                 self.player = Default::default();
@@ -143,6 +181,7 @@ impl Notebook {
                 {
                     block.files = vec![file];
                     block.peaks = peaks;
+                    block.transcript = None;
                 }
             }
         }
@@ -155,6 +194,9 @@ impl Notebook {
             kind: if album { "album" } else { "audio" }.into(),
             files: vec![],
             peaks: vec![],
+            pages: None,
+            text: None,
+            transcript: None,
         });
         self.panel = if album { Panel::Album } else { Panel::Voice };
         self.form = input(&block.title, self.t("Nazwa", "Name"), false, w, cx);
@@ -190,34 +232,21 @@ impl Notebook {
             .into();
         }
         let Some(d) = self.draft.as_mut() else { return };
-        let marker = format!("!{{{}}}", block.id);
-        let text = d.body.read(cx).value();
+        let id = block.id.clone();
         if remove {
-            d.media.retain(|m| m.id != block.id);
-        } else if let Some(existing) = d.media.iter_mut().find(|m| m.id == block.id) {
+            d.media.retain(|m| m.id != id);
+        } else if let Some(existing) = d.media.iter_mut().find(|m| m.id == id) {
             *existing = block;
         } else {
             d.media.push(block);
         }
         d.media_changed = true;
-        let at = d.body.read(cx).cursor();
+        let body = d.body.clone();
         self.dismiss(w, cx);
         if remove {
-            for (index, _) in text
-                .match_indices(&marker)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
-                self.replace_body(index..index + marker.len(), String::new(), w, cx);
-            }
-        } else if !text.lines().any(|l| l.trim() == marker) {
-            let before = if at == 0 || text[..at].ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
-            self.replace_body(at..at, format!("{before}{marker}\n"), w, cx);
+            body.update(cx, |ed, cx| ed.remove_media(&id, w, cx));
+        } else {
+            body.update(cx, |ed, cx| ed.insert_media(id, w, cx));
         }
     }
 
@@ -425,6 +454,172 @@ impl Notebook {
             .p_2()
             .flex_none()
             .when(asleep, |r| r.opacity(0.65).child(icon(I::Moon)));
+        if block.kind == "sheet" {
+            let source = block.clone();
+            let note_id = note.id.clone();
+            let pages = block.files.len().saturating_sub(1).max(1);
+            let mut body = row().flex_1().min_w_0().gap_3();
+            if let Some(file) = block.files.get(1) {
+                body = body.child(
+                    div()
+                        .flex_none()
+                        .w(px(52.))
+                        .h(px(72.))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .bg(rgb(0xfffefa))
+                        .border_1()
+                        .border_color(c.line)
+                        .shadow_sm()
+                        .child(photo(file, ObjectFit::Cover)),
+                );
+            }
+            let title = if block.title.is_empty() {
+                self.t("Kartka", "Sheet").to_owned()
+            } else {
+                block.title.clone()
+            };
+            body = body.child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(self.caption(format!(
+                        "{} · {} {}",
+                        self.t("Kartka", "Sheet"),
+                        pages,
+                        if pages == 1 {
+                            self.t("strona", "page")
+                        } else {
+                            self.t("str.", "pages")
+                        }
+                    ))),
+            );
+            card = card.child(
+                btn(cx, "open-sheet", body, move |s, w, cx| {
+                    if s.draft.is_none()
+                        && let Some(note) = s.note(&note_id).cloned()
+                    {
+                        s.edit(note, None, w, cx);
+                    }
+                    s.open_sheet(Some(source.clone()), w, cx);
+                })
+                .flex_1()
+                .min_w_0()
+                .h_auto()
+                .px_1()
+                .py_1()
+                .justify_start(),
+            );
+            if full && self.draft.as_ref().is_some_and(|d| !d.read_only) {
+                let source = block.clone();
+                card = card.child(
+                    btn(cx, "remove-sheet", icon(I::Trash), move |s, w, cx| {
+                        s.media = Some(source.clone());
+                        s.commit_media(true, w, cx);
+                    })
+                    .text_color(c.dim),
+                );
+            }
+            return card;
+        }
+        if block.kind == "pdf" {
+            let source = block.clone();
+            let pages = block.pages.unwrap_or(1).max(1);
+            let bytes = block.files.first().map_or(0, Attachment::byte_size);
+            let size_label = if bytes >= 1024 * 1024 {
+                format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{} KB", (bytes / 1024).max(1))
+            };
+            let title = if block.title.is_empty() {
+                self.t("Dokument PDF", "PDF document").to_owned()
+            } else {
+                block.title.clone()
+            };
+            let thumb: AnyElement =
+                if let Some(img_arc) = block.files.first().and_then(|f| f.preview_image.clone()) {
+                    div()
+                        .flex_none()
+                        .w(px(50.))
+                        .h(px(66.))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(c.line)
+                        .shadow_sm()
+                        .child(
+                            img(ImageSource::Image(img_arc))
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .into_any_element()
+                } else {
+                    col()
+                        .flex_none()
+                        .w(px(50.))
+                        .h(px(66.))
+                        .rounded_md()
+                        .bg(c.paper)
+                        .border_1()
+                        .border_color(c.line)
+                        .items_center()
+                        .justify_center()
+                        .child(icon(I::FileText).size(px(20.)).text_color(c.red))
+                        .into_any_element()
+                };
+            let body = row().flex_1().min_w_0().gap_3().child(thumb).child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(self.caption(format!(
+                        "PDF · {} {} · {}",
+                        pages,
+                        if pages == 1 {
+                            self.t("strona", "page")
+                        } else {
+                            self.t("str.", "pages")
+                        },
+                        size_label
+                    ))),
+            );
+            card = card.child(
+                btn(cx, "open-pdf", body, move |s, w, cx| {
+                    s.open_pdf(&source, 1, w, cx);
+                })
+                .flex_1()
+                .min_w_0()
+                .h_auto()
+                .px_1()
+                .py_1()
+                .justify_start(),
+            );
+            if full && self.draft.as_ref().is_some_and(|d| !d.read_only) {
+                let source = block.clone();
+                card = card.child(
+                    btn(cx, "remove-pdf", icon(I::Trash), move |s, w, cx| {
+                        s.media = Some(source.clone());
+                        s.commit_media(true, w, cx);
+                    })
+                    .text_color(c.dim),
+                );
+            }
+            return card;
+        }
         if album {
             let mut strip = row().gap_1();
             for (i, file) in block
@@ -471,14 +666,105 @@ impl Notebook {
                     ))),
             );
         } else {
-            card = card.child(self.audio_controls(block, &note.id, cx));
+            let key = (note.id.clone(), block.id.clone());
+            let open = self.expanded_transcripts.contains(&key);
+            let busy = self.transcribing_media.contains(&key);
+            let has_transcript = block
+                .transcript
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+            let toggle_note_id = note.id.clone();
+            let toggle_block = block.clone();
+
+            let mut audio_col = col().flex_1().min_w_0().gap_2().child(
+                row()
+                    .w_full()
+                    .gap_2()
+                    .child(self.audio_controls(block, &note.id, cx))
+                    .child(
+                        btn(
+                            cx,
+                            format!("transcript-toggle-{}", block.id),
+                            icon(I::Captions).size(px(15.)),
+                            move |s, _, cx| {
+                                let k = (toggle_note_id.clone(), toggle_block.id.clone());
+                                if s.expanded_transcripts.contains(&k) {
+                                    s.expanded_transcripts.remove(&k);
+                                } else {
+                                    s.expanded_transcripts.insert(k);
+                                    if toggle_block
+                                        .transcript
+                                        .as_deref()
+                                        .is_none_or(|t| t.trim().is_empty())
+                                        && !toggle_note_id.is_empty()
+                                    {
+                                        s.request_urgent_transcription(
+                                            &toggle_note_id,
+                                            &toggle_block,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                s.invalidate_note(&toggle_note_id);
+                                cx.notify();
+                            },
+                        )
+                        .size(px(30.))
+                        .px_0()
+                        .rounded_md()
+                        .bg(if open { c.peach } else { c.paper })
+                        .text_color(if open || has_transcript { c.ink } else { c.dim }),
+                    ),
+            );
+            if open {
+                let text_view = if let Some(t) =
+                    block.transcript.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    div()
+                        .w_full()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(c.line)
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .text_color(c.ink)
+                        .child(t.to_owned())
+                } else if busy {
+                    let detail = match &self.chat.whisper_state {
+                        crate::whisper::WhisperState::Downloading { detail, .. } => detail.clone(),
+                        _ => self
+                            .t(
+                                "Transkrybowanie głosówki (Whisper)…",
+                                "Transcribing voice note (Whisper)…",
+                            )
+                            .into(),
+                    };
+                    div()
+                        .w_full()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(c.line)
+                        .text_size(px(12.5))
+                        .text_color(c.dim)
+                        .child(detail)
+                } else {
+                    div()
+                        .w_full()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(c.line)
+                        .text_size(px(12.5))
+                        .text_color(c.dim)
+                        .child(self.t(
+                            "Zapisz notatkę, aby wykonać transkrypcję.",
+                            "Save note to transcribe this recording.",
+                        ))
+                };
+                audio_col = audio_col.child(text_view);
+            }
+            card = card.child(audio_col);
         }
-        if full
-            && self
-                .draft
-                .as_ref()
-                .is_some_and(|d| !d.read_only && !d.preview)
-        {
+        if full && self.draft.as_ref().is_some_and(|d| !d.read_only) {
             let block = block.clone();
             card = card.child(btn(cx, "edit-media", icon(I::Pencil), move |s, w, cx| {
                 s.media_editor(Some(block.clone()), album, w, cx)
@@ -595,7 +881,18 @@ impl Notebook {
                         .take(if album { usize::MAX } else { 1 })
                         .cloned()
                         .collect();
-                    s.send(Effect::Attach, Job::Attach(paths, album), cx);
+                    s.send(
+                        Effect::Attach,
+                        Job::Attach(
+                            paths,
+                            if album {
+                                store::AttachKind::Album
+                            } else {
+                                store::AttachKind::Audio
+                            },
+                        ),
+                        cx,
+                    );
                 })),
             );
             let exists = self

@@ -1,14 +1,9 @@
 use super::*;
+use crate::rich_doc::{DateEditTarget, DateTag, plain_snippet};
 use chrono::{Days, Months};
-use regex::Regex;
-use std::sync::LazyLock;
-
-pub static TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"@\{(\d{4}-\d{2}-\d{2})(?:\|([1-9][0-9]{0,2})([dwm]))?\}").unwrap()
-});
 
 pub struct Picker {
-    pub range: Range<usize>,
+    pub target: DateEditTarget,
     pub day: NaiveDate,
     pub month: NaiveDate,
     count: u32,
@@ -21,7 +16,7 @@ impl Default for Picker {
     fn default() -> Self {
         let day = Local::now().date_naive();
         Self {
-            range: 0..0,
+            target: DateEditTarget::InsertAtCursor,
             day,
             month: day,
             count: 1,
@@ -33,38 +28,36 @@ impl Default for Picker {
 }
 
 impl Picker {
-    pub fn at(text: &str, selection: Range<usize>) -> Self {
+    pub fn for_target(target: DateEditTarget, existing_tag: Option<&DateTag>) -> Self {
         let mut p = Self {
-            range: selection.start..selection.start,
+            target,
             ..Default::default()
         };
-        for caps in TAG.captures_iter(text) {
-            let range = caps.get(0).unwrap().range();
-            if range.contains(&selection.start) || range.end == selection.start {
-                let Ok(date) = caps[1].parse::<NaiveDate>() else {
-                    continue;
-                };
-                p.range = range;
-                p.existing = true;
-                p.day = date;
-                p.month = date;
-                if let Some(n) = caps.get(2) {
-                    p.repeat = true;
-                    p.count = n.as_str().parse::<u32>().unwrap_or(1).clamp(1, 365);
-                    p.unit = caps[3].chars().next().unwrap();
-                }
-                break;
+        if let Some(tag) = existing_tag
+            && let Ok(date) = tag.date.parse::<NaiveDate>()
+        {
+            p.existing = true;
+            p.day = date;
+            p.month = date;
+            if let Some((every, unit)) = tag.repeat {
+                p.repeat = true;
+                p.count = every.clamp(1, 365);
+                p.unit = unit;
             }
         }
         p
     }
 
-    pub fn tag(&self) -> String {
-        if self.repeat {
-            format!("@{{{}|{}{}}}", self.day, self.count, self.unit)
-        } else {
-            format!("@{{{}}}", self.day)
+    pub fn date_tag(&self) -> DateTag {
+        DateTag {
+            date: self.day.to_string(),
+            repeat: self.repeat.then_some((self.count, self.unit)),
         }
+    }
+
+    #[cfg(test)]
+    pub fn tag(&self) -> String {
+        self.date_tag().to_markdown()
     }
 
     fn next(&self, index: u32) -> Option<NaiveDate> {
@@ -101,30 +94,37 @@ impl Notebook {
         );
     }
 
-    pub fn open_date(&mut self, range: Option<Range<usize>>, w: &mut Window, cx: &mut Cx) {
+    pub fn open_date(
+        &mut self,
+        target: Option<(DateEditTarget, Option<DateTag>)>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         if let Some(d) = &self.draft {
             if d.read_only {
                 return;
             }
-            let body = d.body.read(cx);
-            self.picker = Picker::at(
-                &body.value(),
-                range.unwrap_or_else(|| body.selected_range()),
-            );
+            let (target, existing) = match target {
+                Some((t, tag)) => (t, tag),
+                None => match d.body.read(cx).date_at_cursor() {
+                    Some((t, tag)) => (t, Some(tag)),
+                    None => (DateEditTarget::InsertAtCursor, None),
+                },
+            };
+            self.picker = Picker::for_target(target, existing.as_ref());
             self.panel = Panel::Date;
             self.focus.focus(w, cx);
         }
     }
 
     pub fn apply_date(&mut self, remove: bool, w: &mut Window, cx: &mut Cx) {
-        let tag = if remove {
-            String::new()
-        } else {
-            self.picker.tag()
-        };
-        let range = self.picker.range.clone();
+        let tag = (!remove).then(|| self.picker.date_tag());
+        let target = self.picker.target.clone();
         self.dismiss(w, cx);
-        self.replace_body(range, tag, w, cx);
+        if let Some(d) = self.draft.as_ref().filter(|d| !d.read_only) {
+            d.body
+                .update(cx, |ed, cx| ed.apply_date(target, tag, w, cx));
+        }
     }
 
     pub fn month_grid(&self, picker: bool, cx: &Cx) -> Div {
@@ -236,6 +236,7 @@ impl Notebook {
                             } else {
                                 s.date = day;
                                 s.agenda = true;
+                                s.assistant = false;
                             }
                         },
                     )
@@ -413,6 +414,16 @@ impl Notebook {
             };
             count += 1;
             let hit = hit.clone();
+            let snippet = plain_snippet(&hit.text, &self.db.settings.language, true);
+            let label_text = if snippet.is_empty() {
+                if note.title.is_empty() {
+                    self.t("Bez tytułu", "Untitled").to_owned()
+                } else {
+                    note.title.clone()
+                }
+            } else {
+                snippet
+            };
             let content = col()
                 .gap_1()
                 .child(self.caption(format!(
@@ -421,7 +432,7 @@ impl Notebook {
                     note.title,
                     self.book(&note.book_id).map_or("", |b| &b.name)
                 )))
-                .child(hit.text.clone());
+                .child(label_text);
             list = list.child(
                 btn(cx, ("event", i), content, move |s, w, cx| {
                     s.jump(&hit, w, cx)
@@ -454,10 +465,12 @@ impl Notebook {
 #[cfg(test)]
 mod tests {
     use super::Picker;
+    use crate::rich_doc::{DateEditTarget, DateTag};
 
     #[test]
     fn monthly_clips_without_drifting() {
-        let p = Picker::at("Łódź @{2028-01-31|1m}", 10..10);
+        let tag = DateTag::parse("@{2028-01-31|1m}").unwrap();
+        let p = Picker::for_target(DateEditTarget::InsertAtCursor, Some(&tag));
         assert_eq!(p.next(1).unwrap().to_string(), "2028-02-29");
         assert_eq!(p.next(2).unwrap().to_string(), "2028-03-31");
         assert_eq!(p.tag(), "@{2028-01-31|1m}");
@@ -465,7 +478,8 @@ mod tests {
 
     #[test]
     fn dates_are_local_calendar_days() {
-        let p = Picker::at("@{2027-03-27|2w}", 0..0);
+        let tag = DateTag::parse("@{2027-03-27|2w}").unwrap();
+        let p = Picker::for_target(DateEditTarget::InsertAtCursor, Some(&tag));
         assert_eq!(p.next(1).unwrap().to_string(), "2027-04-10");
     }
 }

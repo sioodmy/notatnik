@@ -1,1 +1,6 @@
 /target
+
+/sheet/__pycache__/
+/sheet/.ruff_cache/
+/sheet/build/
+/sheet/*.spec

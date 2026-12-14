@@ -76,3 +76,29 @@ export async function readAudio(uri: string, limit: number, mime = 'audio/mp4'):
     removeCached(uri);
   }
 }
+
+export async function readPdf(uri: string, limit: number): Promise<string> {
+  const file = new File(uri);
+  try {
+    if (!file.size || file.size > limit) throw new Error('pdf-size');
+    const data = await file.base64();
+    // Base64 of "%PDF-" starts with "JVBERi0"
+    if (!data.startsWith('JVBERi0')) throw new Error('pdf-header');
+    return data;
+  } finally {
+    removeCached(uri);
+  }
+}
+
+export async function sharePdf(title: string, file: Attachment) {
+  if (!await Sharing.isAvailableAsync()) throw new Error('share');
+  const safe = (title.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'Dokument').slice(0, 60);
+  staging.create({ idempotent: true });
+  const target = new File(staging, safe.toLowerCase().endsWith('.pdf') ? safe : `${safe}.pdf`);
+  try {
+    target.write(file.data, { encoding: 'base64' });
+    await Sharing.shareAsync(target.uri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf' });
+  } finally {
+    removeCached(target.uri);
+  }
+}

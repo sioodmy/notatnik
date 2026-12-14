@@ -24,6 +24,15 @@ pub enum Action {
     Record,
     PauseRecording,
     Finish,
+    RecordVoiceAssistant,
+    FinishVoiceAssistant,
+    SpeakWav {
+        utterance_id: u64,
+        wav_bytes: Vec<u8>,
+        envelope: Vec<f32>,
+        duration_secs: f32,
+    },
+    StopSpeech,
     Stop,
 }
 
@@ -35,12 +44,17 @@ pub struct Status {
     pub position: f32,
     pub duration: f32,
     pub recording: bool,
+    pub voice_listening: bool,
+    pub voice_speaking: bool,
+    pub voice_level: f32,
     pub peaks: Vec<f32>,
 }
 
 pub enum Event {
     Status(Status),
     Clip(Attachment, Vec<u8>),
+    VoicePcm(Vec<i16>),
+    SpeechDone(u64),
     Error(String),
 }
 
@@ -116,6 +130,32 @@ impl Recorder {
             .collect();
         Ok((Attachment::from_bytes("audio/mpeg", data), peaks))
     }
+
+    fn finish_pcm_16k(self) -> Result<Vec<i16>> {
+        drop(self.stream);
+        let samples = self.samples.lock().unwrap();
+        ensure!(!samples.is_empty(), "Puste nagranie. Sprawdź mikrofon.");
+        Ok(crate::whisper::resample_i16_to_16k(&samples, self.rate))
+    }
+
+    fn recent_rms(&self) -> f32 {
+        let samples = self.samples.lock().unwrap();
+        let window = (self.rate as usize / 20).max(256); // ~50ms
+        let start = samples.len().saturating_sub(window);
+        let slice = &samples[start..];
+        if slice.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f64 = slice
+            .iter()
+            .map(|&s| {
+                let f = s as f64 / 32768.0;
+                f * f
+            })
+            .sum();
+        let rms = (sum_sq / slice.len() as f64).sqrt() as f32;
+        (rms * 4.2).min(1.0)
+    }
 }
 
 fn encode_voice(samples: &[i16], rate: u32) -> Result<Vec<u8>> {
@@ -149,21 +189,105 @@ fn encode_voice(samples: &[i16], rate: u32) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
+struct SpeechPlayback {
+    sink: Sink,
+    _output: OutputStream,
+    utterance_id: u64,
+    envelope: Vec<f32>,
+    duration_secs: f32,
+}
+
 #[derive(Default)]
 struct Audio {
     playback: Option<(Sink, OutputStream)>,
     recorder: Option<Recorder>,
+    voice_mode: bool,
+    voice_heard_speech: bool,
+    voice_silent_ticks: u32,
+    speech: Option<SpeechPlayback>,
+    speech_queue: std::collections::VecDeque<(u64, Vec<u8>, Vec<f32>, f32)>,
     status: Status,
 }
 
 impl Audio {
+    fn start_next_speech(&mut self) -> Result<()> {
+        if self.speech.is_some() {
+            return Ok(());
+        }
+        let Some((utterance_id, wav_bytes, envelope, duration_secs)) =
+            self.speech_queue.pop_front()
+        else {
+            return Ok(());
+        };
+        let source = Decoder::try_from(Cursor::new(wav_bytes))?;
+        let mut output = OutputStreamBuilder::open_default_stream()?;
+        output.log_on_drop(false);
+        let sink = Sink::connect_new(output.mixer());
+        sink.append(source);
+        self.speech = Some(SpeechPlayback {
+            sink,
+            _output: output,
+            utterance_id,
+            envelope,
+            duration_secs,
+        });
+        self.status.voice_speaking = true;
+        Ok(())
+    }
+
     fn handle(&mut self, action: Action) -> Result<Event> {
         match action {
             Action::Stop => *self = Self::default(),
+            Action::StopSpeech => {
+                self.speech = None;
+                self.speech_queue.clear();
+                self.status.voice_speaking = false;
+                if !self.status.voice_listening {
+                    self.status.voice_level = 0.0;
+                }
+            }
             Action::Record => {
                 *self = Self::default();
                 self.recorder = Some(Recorder::new()?);
                 self.status.recording = true;
+            }
+            Action::RecordVoiceAssistant => {
+                *self = Self::default();
+                self.recorder = Some(Recorder::new()?);
+                self.voice_mode = true;
+                self.status.voice_listening = true;
+                self.status.voice_level = 0.0;
+            }
+            Action::FinishVoiceAssistant => {
+                if let Some(rec) = self.recorder.take() {
+                    let was_voice = self.voice_mode;
+                    self.voice_mode = false;
+                    self.voice_heard_speech = false;
+                    self.voice_silent_ticks = 0;
+                    self.status.voice_listening = false;
+                    self.status.voice_level = 0.0;
+                    if was_voice {
+                        let pcm = rec.finish_pcm_16k()?;
+                        return Ok(Event::VoicePcm(pcm));
+                    }
+                }
+            }
+            Action::SpeakWav {
+                utterance_id,
+                wav_bytes,
+                envelope,
+                duration_secs,
+            } => {
+                // Clear stale utterance chunks if a newer reply supersedes them.
+                if let Some(cur) = self.speech.as_ref()
+                    && cur.utterance_id != utterance_id
+                {
+                    self.speech = None;
+                    self.speech_queue.clear();
+                }
+                self.speech_queue
+                    .push_back((utterance_id, wav_bytes, envelope, duration_secs));
+                self.start_next_speech()?;
             }
             Action::Finish => {
                 if let Some(rec) = self.recorder.take() {
@@ -244,7 +368,36 @@ impl Audio {
             self.status.paused = sink.is_paused();
             self.status.position = sink.get_pos().as_secs_f32();
             if sink.empty() {
-                *self = Self::default();
+                self.playback = None;
+                self.status.id.clear();
+                self.status.paused = false;
+                self.status.position = 0.0;
+                self.status.duration = 0.0;
+            }
+        }
+        if let Some(sp) = &self.speech {
+            if sp.sink.empty() {
+                let finished_id = sp.utterance_id;
+                self.speech = None;
+                if !self.speech_queue.is_empty() {
+                    self.start_next_speech()?;
+                } else {
+                    self.status.voice_speaking = false;
+                    if !self.status.voice_listening {
+                        self.status.voice_level = 0.0;
+                    }
+                    return Ok(Event::SpeechDone(finished_id));
+                }
+            } else {
+                let pos = sp.sink.get_pos().as_secs_f32();
+                let frac = if sp.duration_secs > 0.01 {
+                    (pos / sp.duration_secs).clamp(0.0, 0.999)
+                } else {
+                    0.0
+                };
+                let idx = (frac * sp.envelope.len() as f32) as usize;
+                self.status.voice_speaking = true;
+                self.status.voice_level = sp.envelope.get(idx).copied().unwrap_or(0.18);
             }
         }
         if let Some(rec) = &self.recorder {
@@ -254,7 +407,23 @@ impl Audio {
             );
             let n = rec.samples.lock().unwrap().len();
             self.status.position = n as f32 / rec.rate as f32;
-            if n >= MAX_SAMPLES {
+            if self.voice_mode {
+                let rms = rec.recent_rms();
+                self.status.voice_level = rms;
+                if rms > 0.06 {
+                    self.voice_heard_speech = true;
+                    self.voice_silent_ticks = 0;
+                } else if self.voice_heard_speech && self.status.position >= 0.75 {
+                    self.voice_silent_ticks += 1;
+                    // ~1.45s of silence after speech ends -> automatically send to Whisper
+                    if self.voice_silent_ticks >= 32 {
+                        return self.handle(Action::FinishVoiceAssistant);
+                    }
+                }
+                if self.status.position >= 45.0 {
+                    return self.handle(Action::FinishVoiceAssistant);
+                }
+            } else if n >= MAX_SAMPLES {
                 return self.handle(Action::Finish);
             }
         }
@@ -271,13 +440,17 @@ pub fn start() -> (mpsc::Sender<(u64, Action)>, Events) {
         let mut state = Audio::default();
         let mut epoch = 0;
         loop {
-            let result = match commands.recv_timeout(Duration::from_millis(180)) {
+            let active_voice = state.voice_mode || state.speech.is_some();
+            let timeout = Duration::from_millis(if active_voice { 45 } else { 180 });
+            let result = match commands.recv_timeout(timeout) {
                 Ok((generation, action)) => {
                     epoch = generation;
                     state.handle(action)
                 }
                 Err(mpsc::RecvTimeoutError::Timeout)
-                    if state.playback.is_some() || state.recorder.is_some() =>
+                    if state.playback.is_some()
+                        || state.recorder.is_some()
+                        || state.speech.is_some() =>
                 {
                     state.tick()
                 }

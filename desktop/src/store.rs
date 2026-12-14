@@ -92,11 +92,19 @@ pub struct Media {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peaks: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<Arc<str>>,
     pub files: Vec<Attachment>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Attachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<u32>,
     pub mime: String,
     pub data: Arc<str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,13 +117,24 @@ pub struct Attachment {
 
 impl PartialEq for Attachment {
     fn eq(&self, other: &Self) -> bool {
-        self.mime == other.mime && self.data == other.data && self.preview == other.preview
+        self.page == other.page
+            && self.mime == other.mime
+            && self.data == other.data
+            && self.preview == other.preview
     }
 }
 
 impl Attachment {
+    pub fn byte_size(&self) -> usize {
+        fn base64_bytes(s: &str) -> usize {
+            s.len() / 4 * 3 - s.bytes().rev().take_while(|&b| b == b'=').count()
+        }
+        base64_bytes(&self.data) + self.preview.as_deref().map_or(0, base64_bytes)
+    }
+
     pub fn from_bytes(mime: &str, bytes: Vec<u8>) -> Self {
         let mut file = Self {
+            page: None,
             mime: mime.into(),
             data: STANDARD.encode(&bytes).into(),
             preview: None,
@@ -126,7 +145,7 @@ impl Attachment {
         file
     }
 
-    fn prepare_image(&mut self, bytes: Option<Vec<u8>>) {
+    pub(crate) fn prepare_image(&mut self, bytes: Option<Vec<u8>>) {
         let format = match self.mime.as_str() {
             "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
             "image/png" => ImageFormat::Png,
@@ -183,6 +202,7 @@ pub enum Effect {
     Refresh,
     Poll,
     TouchMedia,
+    SetTranscript,
     BackgroundSync,
     LiveSave,
     Addresses,
@@ -196,6 +216,7 @@ pub enum Effect {
     Search(u64),
     Calendar(u64),
     Attach,
+    AttachPdf,
     Import,
     Export,
 }
@@ -208,20 +229,39 @@ impl Effect {
                 | Self::Calendar(_)
                 | Self::Poll
                 | Self::TouchMedia
+                | Self::SetTranscript
                 | Self::LiveSave
                 | Self::BackgroundSync
         )
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AttachKind {
+    Album,
+    Audio,
+    Pdf,
+}
+
 pub enum Job {
     Command(Value),
     Save(Note),
     SaveDraft(Note, Box<Note>),
-    Lock { draft: Option<Note>, saving: bool },
+    Lock {
+        draft: Option<Note>,
+        saving: bool,
+    },
     Import(PathBuf),
     Export(PathBuf),
-    Attach(Vec<PathBuf>, bool),
+    Attach(Vec<PathBuf>, AttachKind),
+    AgentTool {
+        name: String,
+        args: Value,
+        today: String,
+        book_id: Option<String>,
+        language: String,
+        reply: mpsc::SyncSender<Result<Value>>,
+    },
 }
 
 pub enum Reply {
@@ -230,6 +270,7 @@ pub enum Reply {
     Hits(Vec<Hit>),
     Invite(String),
     Files(Vec<Attachment>),
+    Pdf(Media),
     Exported,
     Touched,
 }
@@ -285,6 +326,62 @@ fn prepare_photo(mime: &str, bytes: Vec<u8>, cover: bool) -> Result<Attachment> 
         }
     }
     Ok(file)
+}
+
+fn prepare_pdf(path: PathBuf) -> Result<Media> {
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    ensure!(extension == "pdf", "Wybierz plik w formacie PDF (.pdf).");
+    let meta = path.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= 24 * 1024 * 1024,
+        "Limit plików: 24 MiB na notatnik."
+    );
+    let data = std::fs::read(&path)?;
+    ensure!(
+        notatnik_core::pdf::is_pdf_header(&data),
+        "Wybrany plik nie jest poprawnym dokumentem PDF."
+    );
+    let extracted = notatnik_core::pdf::extract_pdf(&data).ok();
+    let pages = extracted.as_ref().map(|s| s.pages).or(Some(1));
+    let text = extracted
+        .as_ref()
+        .filter(|s| !s.combined_text.trim().is_empty())
+        .map(|s| Arc::<str>::from(s.combined_text.as_str()));
+    let mut file = Attachment {
+        page: None,
+        mime: "application/pdf".into(),
+        data: STANDARD.encode(&data).into(),
+        preview: None,
+        image: None,
+        preview_image: None,
+    };
+    if let Some(thumb) = crate::pdf_viewer::render_cover_thumbnail(&data) {
+        file.preview = Some(STANDARD.encode(&thumb).into());
+        file.preview_image = Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, thumb)));
+    }
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Dokument PDF")
+        .chars()
+        .take(120)
+        .collect();
+    Ok(Media {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        title,
+        kind: "pdf".into(),
+        peaks: vec![],
+        pages,
+        text,
+        transcript: None,
+        files: vec![file],
+    })
 }
 
 fn attachments(paths: Vec<PathBuf>, album: bool) -> Result<Vec<Attachment>> {
@@ -393,7 +490,35 @@ impl Store {
                 temp.persist(path)?;
                 return Ok(Reply::Exported);
             }
-            Job::Attach(paths, album) => return Ok(Reply::Files(attachments(paths, album)?)),
+            Job::Attach(paths, AttachKind::Pdf) => {
+                let path = paths.into_iter().next().context("Nie wybrano pliku PDF.")?;
+                return Ok(Reply::Pdf(prepare_pdf(path)?));
+            }
+            Job::Attach(paths, kind) => {
+                return Ok(Reply::Files(attachments(paths, kind == AttachKind::Album)?));
+            }
+            Job::AgentTool {
+                name,
+                args,
+                today,
+                book_id,
+                language,
+                reply,
+            } => {
+                let mut cmd = json!({
+                    "op": "agentTool",
+                    "name": name,
+                    "args": args,
+                    "today": today,
+                    "language": language,
+                });
+                if let Some(bid) = book_id {
+                    cmd["bookId"] = json!(bid);
+                }
+                let res = self.engine.execute(cmd);
+                let _ = reply.send(res);
+                return Ok(Reply::Touched);
+            }
         };
         let result = self.engine.execute(command)?;
         if effect == Effect::Save {
@@ -416,13 +541,25 @@ impl Store {
                 let mut snapshot: Snapshot = serde_json::from_value(result)?;
                 let mut visible = HashMap::new();
                 for note in &mut snapshot.notes {
-                    for block in note.media.iter_mut().filter(|m| m.kind == "album") {
+                    for block in note
+                        .media
+                        .iter_mut()
+                        .filter(|m| m.kind == "album" || m.kind == "sheet" || m.kind == "pdf")
+                    {
                         for (i, file) in block.files.iter_mut().enumerate() {
+                            if block.kind == "sheet" && i != 1 {
+                                continue;
+                            }
+                            if block.kind == "pdf" && i != 0 {
+                                continue;
+                            }
                             let key = (note.id.clone(), block.id.clone(), i);
                             if let Some(old) = self.images.remove(&key).filter(|old| old == file) {
                                 *file = old;
                             } else {
-                                file.prepare_image(None);
+                                if block.kind != "pdf" {
+                                    file.prepare_image(None);
+                                }
                                 file.preview_image = file
                                     .preview
                                     .as_ref()
@@ -508,6 +645,9 @@ mod tests {
                 id: "voice".into(),
                 kind: "audio".into(),
                 peaks: vec![12, 210],
+                pages: None,
+                text: None,
+                transcript: None,
                 title: "Memo".into(),
                 files: vec![Attachment::from_bytes("audio/wav", vec![1, 2, 3])],
             }],

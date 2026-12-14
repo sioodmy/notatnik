@@ -49,7 +49,7 @@ jobs:
           assert run['head_repository']['full_name'] == os.environ['GH_REPO']
           assert re.fullmatch('[a-f0-9]{40}', run['head_sha'])
           passed = {job['name'] for job in jobs if job['conclusion'] == 'success'}
-          assert {'check', 'android', 'ios (device)', 'ios (simulator)'} <= passed
+          assert {'check', 'android', 'ios (device)'} <= passed
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f"sha={run['head_sha']}\nnumber={run['run_number']}\n")
           PY

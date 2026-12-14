@@ -85,25 +85,33 @@ export function MediaBlock({ block, compact, showStory, note, writable, onConver
     />
   </View>;
   const open = (index: number) => { wake(); showStory(block, index); };
-  if (compact) return <Pressable onPress={() => open(0)} accessibilityRole="button" style={[styles.row, { backgroundColor: c.wash, padding: 8, borderRadius: 16 }]}>
-    <Image resizeMethod="resize" source={previewSource(cover)} blurRadius={sleeping ? 7 : 0} style={{ width: 58, height: 58, borderRadius: 11 }} />
-    <View style={styles.grow}>
-      <Txt numberOfLines={1} style={{ fontWeight: '600' }}>{title}</Txt>
-      <Txt muted style={styles.small}>{t('Zdjęcia', 'Photos')} · {photos}</Txt>
-    </View>
-    <Icon name="images-outline" color={c.dim} />
-  </Pressable>;
-  return <View style={{ gap: 8 }}>
-    <Txt style={{ fontWeight: '600' }}>{title}  ·  {photos}</Txt>
+  const photoCount = t(`${photos} ${photos === 1 ? 'zdjęcie' : new Intl.PluralRules('pl').select(photos) === 'few' ? 'zdjęcia' : 'zdjęć'}`,
+    `${photos} ${photos === 1 ? 'photo' : 'photos'}`);
+  const caption = <View style={{ paddingHorizontal: 15, paddingVertical: 10, gap: 4, flexShrink: 1 }}>
+    <Txt numberOfLines={2} style={{ fontSize: 15, fontWeight: '600', letterSpacing: -0.37 }}>{title}</Txt>
     <View style={[styles.row, { gap: 5 }]}>
+      <Icon name="image-outline" size={13} color={c.dim} />
+      <Txt muted style={{ fontSize: 12 }}>{photoCount}</Txt>
+      {compact && <Icon name="chevron-forward" size={11} color={c.dim} />}
+    </View>
+  </View>;
+  if (compact) return <Pressable onPress={() => open(0)} accessibilityRole="button"
+    style={[styles.row, { gap: 0, backgroundColor: c.wash, borderRadius: 17, minHeight: 76, overflow: 'hidden' }]}>
+    <Image resizeMethod="resize" source={previewSource(cover)} blurRadius={sleeping ? 3 : 0} style={{ width: 106, height: 76, alignSelf: 'stretch' }} />
+    {caption}
+  </Pressable>;
+  return <View style={{ backgroundColor: c.wash, borderRadius: 17, overflow: 'hidden' }}>
+    <View style={[styles.row, { gap: 3 }]}>
       {block.files.slice(0, 3).map((file, i) => <Pressable key={i} style={{ flex: 1 }} onPress={() => open(i)}
         accessibilityRole="button" accessibilityLabel={`${title} ${i + 1}`}>
-        <Image resizeMethod="resize" source={previewSource(file)} blurRadius={sleeping ? 7 : 0} style={{ width: '100%', height: 128, borderRadius: 12 }} />
-        {i === 2 && photos > 3 && <View style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: '#0005', borderRadius: 12 }]}>
+        <Image resizeMethod="resize" source={sleeping ? previewSource(file) : source(file)} blurRadius={sleeping ? 3 : 0}
+          style={{ width: '100%', height: 156 }} />
+        {i === 2 && photos > 3 && <View style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: '#0005' }]}>
           <Txt style={[styles.heading, { color: '#fff' }]}>+{photos - 3}</Txt>
         </View>}
       </Pressable>)}
     </View>
+    {caption}
   </View>;
 }
 

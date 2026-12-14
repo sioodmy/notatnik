@@ -33,17 +33,17 @@ cp "$work/profile.mobileprovision" "$installed_profile"
 # Limit provisioning to the application target. Pods have their own settings.
 TEAM_ID="$team" PROFILE_ID="$profile" node <<'JS'
 const fs = require('node:fs');
-const path = 'ios/Notatnik.xcodeproj/project.pbxproj';
+const path = 'ios/Sputnik.xcodeproj/project.pbxproj';
 const project = require('xcode').project(path);
 project.parseSync();
 for (const [key, value] of Object.entries({
   CODE_SIGN_STYLE: 'Manual', CODE_SIGN_IDENTITY: '"Apple Distribution"',
   DEVELOPMENT_TEAM: process.env.TEAM_ID, PROVISIONING_PROFILE_SPECIFIER: process.env.PROFILE_ID,
-})) project.updateBuildProperty(key, value, 'Release', 'Notatnik');
+})) project.updateBuildProperty(key, value, 'Release', 'Sputnik');
 fs.writeFileSync(path, project.writeSync());
 JS
-xcodebuild -workspace ios/Notatnik.xcworkspace -scheme Notatnik -configuration Release \
-  -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Notatnik.xcarchive" STRIP_INSTALLED_PRODUCT=NO archive
+xcodebuild -workspace ios/Sputnik.xcworkspace -scheme Sputnik -configuration Release \
+  -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Sputnik.xcarchive" STRIP_INSTALLED_PRODUCT=NO archive
 
 python3 - "$work/export.plist" "$team" "$profile" <<'PY'
 import plistlib, sys
@@ -51,6 +51,6 @@ with open(sys.argv[1], "wb") as file:
     plistlib.dump({"method": "release-testing", "signingStyle": "manual",
                    "teamID": sys.argv[2], "provisioningProfiles": {"pl.notatnik.app": sys.argv[3]}}, file)
 PY
-xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Notatnik.xcarchive" \
+xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Sputnik.xcarchive" \
   -exportOptionsPlist "$work/export.plist" -exportPath "$work/export"
-cp "$work/export/Notatnik.ipa" Notatnik.ipa
+cp "$work/export/Sputnik.ipa" Sputnik.ipa

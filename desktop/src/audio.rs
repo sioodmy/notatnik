@@ -29,24 +29,37 @@ const MAX_RECORD_SAMPLES: u64 = 4 * 3600 * RECORD_SAMPLE_RATE as u64;
 const LIVE_BAR_COUNT: usize = 24;
 
 pub enum Action {
-    Play(String, Attachment),
-    PlayAt(String, Attachment, f32),
+    Play {
+        id: String,
+        file: Attachment,
+        start: PlaybackStart,
+        speed: f32,
+    },
     Toggle,
     Seek(f32),
     SeekSeconds(f32),
-    Speed,
+    Speed {
+        id: String,
+        speed: f32,
+    },
     Record,
     PauseRecording,
     Finish,
     FinishDictate,
+    DictationPrefix(u64),
     Stop,
+}
+
+pub enum PlaybackStart {
+    Beginning,
+    Seconds(f32),
+    Fraction(f32),
 }
 
 #[derive(Default, Clone)]
 pub struct Status {
     pub id: String,
     pub paused: bool,
-    pub speed: f32,
     pub position: f32,
     pub duration: f32,
     pub recording: bool,
@@ -63,6 +76,7 @@ pub enum Event {
         duration_secs: u32,
     },
     DictationPcm(Vec<i16>),
+    DictationPrefix(u64, Vec<i16>),
     Error(String),
 }
 
@@ -243,6 +257,49 @@ impl Recorder {
             peaks,
             duration_secs,
         ))
+    }
+
+    fn dictation_prefix(&mut self) -> Result<Option<Vec<i16>>> {
+        let rate = RECORD_SAMPLE_RATE as usize;
+        let limit = 30 * rate;
+        if self.total_samples < limit as u64 {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; limit * 2];
+        self.file.flush()?;
+        let file = self.file.get_mut();
+        file.seek(SeekFrom::Start(0))?;
+        let read = file.read_exact(&mut bytes);
+        file.seek(SeekFrom::End(0))?;
+        read?;
+        let mut pcm: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let mean = |samples: &[i16]| {
+            samples
+                .iter()
+                .map(|&s| u64::from(s.unsigned_abs()))
+                .sum::<u64>()
+                / samples.len() as u64
+        };
+        if pcm[..17 * rate]
+            .chunks_exact(rate / 4)
+            .filter(|frame| mean(frame) > 160)
+            .take(16)
+            .count()
+            < 16
+        {
+            return Ok(None);
+        }
+        let quiet = (17 * rate..29 * rate).step_by(rate / 8).rev().find(|&at| {
+            let frame = &pcm[at..at + rate / 3];
+            mean(frame) < 110
+        });
+        Ok(quiet.map(|at| {
+            pcm.truncate(at + rate / 6);
+            pcm
+        }))
     }
 
     fn finish_dictate(self) -> Result<Vec<i16>> {
@@ -464,9 +521,35 @@ pub fn compress_imported_audio(
 
 #[derive(Default)]
 struct Audio {
-    playback: Option<(Sink, OutputStream)>,
+    playback: Option<Playback>,
     recorder: Option<Recorder>,
     status: Status,
+}
+
+struct Playback {
+    sink: Sink,
+    _output: OutputStream,
+    position_bits: Arc<AtomicU32>,
+}
+
+fn clamp_seek(seconds: f32, duration: f32) -> f32 {
+    if duration > 0. {
+        seconds.clamp(0., (duration - 0.1).max(0.))
+    } else {
+        seconds.max(0.)
+    }
+}
+
+impl Playback {
+    fn seek(&self, seconds: f32) -> Result<()> {
+        // Rodio's sink accepts positions on its speed-adjusted timeline.
+        self.sink
+            .try_seek(Duration::from_secs_f32(seconds / self.sink.speed()))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.position_bits
+            .store(seconds.to_bits(), Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl Audio {
@@ -474,7 +557,8 @@ impl Audio {
         &mut self,
         id: String,
         file: Attachment,
-        seek_secs: Option<f32>,
+        start: PlaybackStart,
+        speed: f32,
     ) -> Result<()> {
         *self = Self::default();
         let bytes: Arc<[u8]> = STANDARD.decode(file.data.as_bytes())?.into();
@@ -482,23 +566,37 @@ impl Audio {
         let duration = source.total_duration().unwrap_or_default().as_secs_f32();
         let mut output = OutputStreamBuilder::open_default_stream()?;
         output.log_on_drop(false);
+        let position_bits = Arc::new(AtomicU32::new(0));
         let sink = Sink::connect_new(output.mixer());
-        sink.append(source);
-        if let Some(secs) = seek_secs
-            && secs > 0.0
-        {
-            let target = if duration > 0.0 {
-                secs.min((duration - 0.1).max(0.0))
-            } else {
-                secs
-            };
-            let _ = sink.try_seek(Duration::from_secs_f32(target));
+        sink.set_speed(speed);
+        // Keep progress in source seconds even when the playback rate changes.
+        sink.append(
+            source
+                .track_position()
+                .periodic_access(Duration::from_millis(15), {
+                    let position_bits = position_bits.clone();
+                    move |source| {
+                        position_bits
+                            .store(source.get_pos().as_secs_f32().to_bits(), Ordering::Relaxed);
+                    }
+                }),
+        );
+        let playback = Playback {
+            sink,
+            _output: output,
+            position_bits,
+        };
+        let start = match start {
+            PlaybackStart::Beginning => 0.,
+            PlaybackStart::Seconds(secs) => secs,
+            PlaybackStart::Fraction(ratio) => duration * ratio,
+        };
+        if start > 0. {
+            let _ = playback.seek(clamp_seek(start, duration));
         }
-        self.playback = Some((sink, output));
+        self.playback = Some(playback);
         self.status = Status {
             id,
-            speed: 1.,
-            position: seek_secs.unwrap_or(0.0),
             duration,
             ..Default::default()
         };
@@ -547,6 +645,13 @@ impl Audio {
                     return Ok(Event::DictationPcm(pcm));
                 }
             }
+            Action::DictationPrefix(id) => {
+                if let Some(rec) = &mut self.recorder
+                    && let Ok(Some(prefix)) = rec.dictation_prefix()
+                {
+                    return Ok(Event::DictationPrefix(id, prefix));
+                }
+            }
             Action::PauseRecording => {
                 if let Some(rec) = &self.recorder
                     && let Some(stream) = &rec.stream
@@ -561,39 +666,36 @@ impl Audio {
                     self.status.paused = !self.status.paused;
                 }
             }
-            Action::Play(id, file) => {
-                self.start_playback(id, file, None)?;
+            Action::Play {
+                id,
+                file,
+                start,
+                speed,
+            } => {
+                self.start_playback(id, file, start, speed)?;
             }
-            Action::PlayAt(id, file, secs) => {
-                self.start_playback(id, file, Some(secs))?;
-            }
-            Action::Toggle | Action::Seek(_) | Action::SeekSeconds(_) | Action::Speed => {
-                if let Some((sink, _)) = &self.playback {
+            Action::Toggle | Action::Seek(_) | Action::SeekSeconds(_) | Action::Speed { .. } => {
+                if let Some(playback) = &self.playback {
+                    let sink = &playback.sink;
                     match action {
                         Action::Toggle if sink.is_paused() => sink.play(),
                         Action::Toggle => sink.pause(),
-                        Action::Seek(ratio) => sink
-                            .try_seek(Duration::from_secs_f32(self.status.duration * ratio))
-                            .map_err(|e| anyhow::anyhow!("{e}"))?,
+                        Action::Seek(ratio) => {
+                            playback.seek(clamp_seek(
+                                self.status.duration * ratio,
+                                self.status.duration,
+                            ))?;
+                        }
                         Action::SeekSeconds(secs) => {
-                            let target = if self.status.duration > 0.0 {
-                                secs.clamp(0.0, (self.status.duration - 0.1).max(0.0))
-                            } else {
-                                secs.max(0.0)
-                            };
-                            sink.try_seek(Duration::from_secs_f32(target))
-                                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                            playback.seek(clamp_seek(secs, self.status.duration))?;
                             if sink.is_paused() {
                                 sink.play();
                             }
                         }
-                        Action::Speed => {
-                            self.status.speed = if self.status.speed >= 2. {
-                                1.
-                            } else {
-                                self.status.speed + 0.5
-                            };
-                            sink.set_speed(self.status.speed);
+                        Action::Speed { id, speed } => {
+                            if self.status.id == id {
+                                sink.set_speed(speed);
+                            }
                         }
                         _ => unreachable!(),
                     }
@@ -604,10 +706,10 @@ impl Audio {
     }
 
     fn tick(&mut self) -> Result<Event> {
-        if let Some((sink, _)) = &self.playback {
-            self.status.paused = sink.is_paused();
-            self.status.position = sink.get_pos().as_secs_f32();
-            if sink.empty() {
+        if let Some(playback) = &self.playback {
+            self.status.paused = playback.sink.is_paused();
+            self.status.position = f32::from_bits(playback.position_bits.load(Ordering::Relaxed));
+            if playback.sink.empty() {
                 self.playback = None;
                 self.status.id.clear();
                 self.status.paused = false;

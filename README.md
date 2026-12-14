@@ -1,6 +1,6 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Notatnik
+# Sputnik
 
 Lokalna aplikacja do notatek na Linux i Windows (Rust/GPUI) oraz iOS i Android
 (React Native). Notatniki można udostępniać bezpośrednio w domowej sieci lub
@@ -67,3 +67,6 @@ od formatu zdjęcia lub nagrania.
 i archiwum dla fizycznego iPhone’a. [Rust core](.github/workflows/core.yml)
 sprawdza zapis, szyfrowanie i protokół P2P. Po udanym przebiegu paczki można
 pobrać z sekcji **Artifacts**.
+
+Sputnik zachowuje identyfikatory instalacji, katalogi danych i formaty plików
+wcześniejszego Notatnika, dzięki czemu aktualizacja korzysta z istniejących notatek.

@@ -55,18 +55,18 @@ jobs:
           PY
       - uses: actions/download-artifact@v6
         with:
-          name: Notatnik-android-signed
+          name: Sputnik-android-signed
           run-id: ${{ inputs.build_run_id }}
           github-token: ${{ github.token }}
           path: mobile/release
       - uses: actions/download-artifact@v6
         with:
-          name: Notatnik-ios-ipa
+          name: Sputnik-ios-ipa
           run-id: ${{ inputs.build_run_id }}
           github-token: ${{ github.token }}
           path: mobile/release
       - name: Verify the signed release APK on Android
-        run: bash scripts/test-android.sh release/Notatnik.apk
+        run: bash scripts/test-android.sh release/Sputnik.apk
       - name: Publish APK and IPA
         env:
           RELEASE_SHA: ${{ steps.source.outputs.sha }}

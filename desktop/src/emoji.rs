@@ -759,7 +759,7 @@ impl Notebook {
 
             let tab_btn = |sec: usize, ico: I| {
                 let on = active_sec == sec;
-                btn(
+                btn_plain(
                     cx,
                     ("emo-tab", sec),
                     icon(ico).size(px(15.)),
@@ -772,7 +772,7 @@ impl Notebook {
                 .px_0()
                 .rounded(px(7.))
                 .text_color(if on { c.red } else { c.dim })
-                .when(on, |b| b.bg(c.peach))
+                .when(on, |b| b.bg(c.peach).hover(|h| h.opacity(0.82)))
                 .when(!on, |b| b.hover(|h| h.bg(c.wash).text_color(c.ink)))
             };
 
@@ -866,7 +866,7 @@ impl Notebook {
                 let tone_color = rgb(TONE_COLORS[self.emoji_picker.skin_tone as usize]);
                 let mut right = row().gap_1().flex_none();
                 right = right.child(
-                    btn(
+                    btn_plain(
                         cx,
                         "emo-tone-toggle",
                         div()
@@ -887,7 +887,7 @@ impl Notebook {
                 );
                 if !current.is_empty() {
                     right = right.child(
-                        btn(cx, "emo-clear", self.t("Usuń", "Remove"), |s, w, cx| {
+                        btn_plain(cx, "emo-clear", self.t("Usuń", "Remove"), |s, w, cx| {
                             s.select_emoji("", w, cx)
                         })
                         .h(px(26.))
@@ -916,7 +916,7 @@ impl Notebook {
                     let tone = tone as u8;
                     let on = self.emoji_picker.skin_tone == tone;
                     swatches = swatches.child(
-                        btn(
+                        btn_plain(
                             cx,
                             ("emo-def-tone", usize::from(tone)),
                             div().text_size(px(16.)).child(*hand),
@@ -929,7 +929,7 @@ impl Notebook {
                         .size(px(28.))
                         .px_0()
                         .rounded(px(7.))
-                        .when(on, |b| b.bg(c.peach))
+                        .when(on, |b| b.bg(c.peach).hover(|h| h.opacity(0.82)))
                         .when(!on, |b| b.hover(|h| h.bg(c.wash))),
                     );
                 }
@@ -966,7 +966,7 @@ impl Notebook {
                 for tone in 0..=5u8 {
                     let glyph = entry.variant(tone);
                     swatches = swatches.child(
-                        btn(
+                        btn_plain(
                             cx,
                             ("emo-var-tone", usize::from(tone)),
                             div().text_size(px(18.)).child(glyph),

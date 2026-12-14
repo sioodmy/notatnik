@@ -7,6 +7,7 @@ mod emoji;
 mod media;
 mod panels;
 mod pdf_viewer;
+mod proofreading;
 mod rich_doc;
 mod rich_editor;
 mod sheet;
@@ -35,6 +36,27 @@ type Cx<'a> = Context<'a, Notebook>;
 type Field = Entity<InputState>;
 
 fn ensure_ui_font_has_bold(cx: &mut App) {
+    // Embed the display family so packaged builds use the same typography.
+    let fonts: &[&[u8]] = &[
+        include_bytes!("../assets/fonts/InterDisplay-Regular.ttf"),
+        include_bytes!("../assets/fonts/InterDisplay-Medium.ttf"),
+        include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf"),
+        include_bytes!("../assets/fonts/InterDisplay-Bold.ttf"),
+        include_bytes!("../assets/fonts/InterDisplay-Italic.ttf"),
+        include_bytes!("../assets/fonts/InterDisplay-BoldItalic.ttf"),
+    ];
+    if cx
+        .text_system()
+        .add_fonts(
+            fonts
+                .iter()
+                .map(|font| std::borrow::Cow::Borrowed(*font))
+                .collect(),
+        )
+        .is_ok()
+    {
+        Theme::update(cx, |theme| theme.font_family = "Inter Display".into());
+    }
     let current = Theme::global(cx).font_family.clone();
     let has_distinct_bold = |family: &str| {
         let regular = Font {
@@ -161,6 +183,10 @@ struct Notebook {
     matches: Vec<Hit>,
     cursor: usize,
     list_scroll: ListState,
+    view_motion: Option<ui::ViewMotion>,
+    was_reading: bool,
+    note_move: Option<ui::NoteMove>,
+    task_pulse: Option<(String, usize, Instant)>,
     rows: Vec<usize>,
     book_counts: HashMap<String, usize>,
     search_scroll: ScrollHandle,
@@ -175,15 +201,20 @@ struct Notebook {
     photo: usize,
     zoom: bool,
     player: audio::Status,
+    playback_speeds: HashMap<String, f32>,
+    voice_wake: Option<(String, Instant)>,
     audio: mpsc::Sender<(u64, audio::Action)>,
     worker: mpsc::Sender<store::Request>,
     pdf_render: mpsc::Sender<pdf_viewer::RenderJob>,
     pdf_viewer: Option<pdf_viewer::PdfViewer>,
     pdf_seq: u64,
     whisper: whisper::WhisperHandle,
+    proofreading: proofreading::Model,
+    bielik_badge: Entity<proofreading::Badge>,
     whisper_state: whisper::WhisperState,
     mic_mode: MicUiMode,
     dictation_seq: u64,
+    dictation_preview: Option<(u64, std::sync::Arc<()>)>,
     expanded_transcripts: HashSet<(String, String)>,
     transcribing_media: HashSet<(String, String)>,
     lazy_queued_media: HashSet<(String, String)>,
@@ -211,7 +242,23 @@ impl Notebook {
         let (worker, results) = store::start();
         let (audio, sound) = audio::start();
         let (pdf_render, pdf_pages) = pdf_viewer::start_renderer();
-        let (whisper, whisper_events) = whisper::start();
+        let (proofreading, proofreading_events) = proofreading::Model::start();
+        let (whisper, whisper_events) = whisper::start(proofreading.clone());
+        let notebook = cx.weak_entity();
+        let bielik_badge = cx.new(|_| proofreading::Badge::new(notebook, proofreading.clone()));
+        cx.spawn_in(w, async move |this, cx| {
+            while proofreading_events.recv().await.is_ok() {
+                if this.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.on_app_quit(|s, _| {
+            s.proofreading.shutdown();
+            async {}
+        })
+        .detach();
 
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(response) = results.recv().await {
@@ -272,24 +319,14 @@ impl Notebook {
         })
         .detach();
         cx.observe_window_activation(w, |s, w, cx| {
-            if !w.is_window_active() && s.sheet.is_none() {
-                s.lock(w, cx);
+            if !w.is_window_active() {
+                if s.sheet.is_some() && s.db.books.iter().any(|b| b.unlocked) {
+                    s.close_sheet_for_lock(true, w, cx);
+                } else if s.sheet.is_none() {
+                    s.lock(w, cx);
+                }
             } else {
                 s.last_input = Instant::now();
-                if let Some(session) = &s.sheet
-                    && session.embedded
-                    && session.revealed
-                    && w.is_window_active()
-                {
-                    session.send_command(json!({"type": "focus"}));
-                }
-            }
-        })
-        .detach();
-        cx.observe_window_bounds(w, |s, w, cx| {
-            if s.sheet.is_some() {
-                s.sync_sheet_viewport(w);
-                cx.notify();
             }
         })
         .detach();
@@ -300,7 +337,11 @@ impl Notebook {
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |w, cx| {
             weak.update(cx, |s, cx| {
-                if s.busy.is_some() || s.sheet.is_some() {
+                if s.busy.is_some() {
+                    return false;
+                }
+                if s.sheet.is_some() {
+                    s.close_sheet_for_lock(false, w, cx);
                     return false;
                 }
                 if s.draft.is_some() {
@@ -339,9 +380,12 @@ impl Notebook {
             pdf_viewer: None,
             pdf_seq: 0,
             whisper,
+            proofreading,
+            bielik_badge,
             whisper_state: whisper::WhisperState::Idle,
             mic_mode: MicUiMode::Idle,
             dictation_seq: 0,
+            dictation_preview: None,
             expanded_transcripts: HashSet::new(),
             transcribing_media: HashSet::new(),
             lazy_queued_media: HashSet::new(),
@@ -373,6 +417,10 @@ impl Notebook {
             matches: vec![],
             cursor: 0,
             list_scroll: ListState::new(0, ListAlignment::Top, px(360.)),
+            view_motion: None,
+            was_reading: false,
+            note_move: None,
+            task_pulse: None,
             rows: Vec::new(),
             book_counts: HashMap::new(),
             search_scroll: ScrollHandle::new(),
@@ -387,6 +435,8 @@ impl Notebook {
             photo: 0,
             zoom: false,
             player: audio::Status::default(),
+            playback_speeds: HashMap::new(),
+            voice_wake: None,
             epoch: 0,
             busy: None,
             message: None,
@@ -486,6 +536,9 @@ impl Notebook {
         }
         match result {
             Err(error) => {
+                if effect == Effect::MoveNote {
+                    self.note_move = None;
+                }
                 if matches!(effect, Effect::Search(_)) {
                     self.matches.clear();
                     self.cursor = 0;
@@ -608,6 +661,9 @@ impl Notebook {
                     d.body.update(cx, |ed, _| ed.set_language(&lang));
                 }
                 self.index_rows();
+                if effect == Effect::MoveNote {
+                    self.finish_note_move();
+                }
                 if !self.agenda
                     && self.selected.is_some()
                     && variant.as_ref().is_some_and(|id| self.note(id).is_some())
@@ -756,19 +812,7 @@ impl Notebook {
     }
 
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(session) = &self.sheet {
-            if session.heartbeat.elapsed().as_secs() > 45 {
-                self.sheet = None;
-                self.lock(w, cx);
-                self.message = Some(
-                    self.t(
-                        "Okno kartki przestało odpowiadać.",
-                        "Sheet window stopped responding.",
-                    )
-                    .into(),
-                );
-                cx.notify();
-            }
+        if self.sheet.is_some() {
             return;
         }
         if self.last_input.elapsed().as_secs() >= 300 {
@@ -831,6 +875,7 @@ impl Notebook {
     }
 
     fn lock(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.dictation_preview = None;
         self.sound(audio::Action::Stop);
         if matches!(self.panel, Panel::Unlock | Panel::Share | Panel::Join) {
             self.dismiss(w, cx);
@@ -860,6 +905,10 @@ impl Notebook {
         self.events.clear();
         self.matches.clear();
         self.player = Default::default();
+        self.playback_speeds.clear();
+        self.voice_wake = None;
+        self.note_move = None;
+        self.task_pulse = None;
         self.mic_mode = MicUiMode::Idle;
         self.pdf_viewer = None;
         self.expanded_transcripts.clear();
@@ -910,6 +959,8 @@ impl Notebook {
     }
 
     fn select(&mut self, id: Option<String>) {
+        self.view_motion = Some(ui::ViewMotion::new(9.));
+        self.note_move = None;
         self.selected = id;
         self.agenda = false;
         self.list_scroll.reset(0);
@@ -920,9 +971,18 @@ impl Notebook {
         self.last_input = Instant::now();
         let key = e.keystroke.key.as_str();
         let ctrl = e.keystroke.modifiers.control && !e.keystroke.modifiers.alt;
-        if self.busy.is_some() || self.sheet.is_some() {
+        if self.busy.is_some() {
             cx.stop_propagation();
             w.prevent_default();
+            return;
+        }
+        if let Some(session) = &self.sheet {
+            let view = session.view.clone();
+            let consumed = view.update(cx, |ed, cx| ed.handle_keystroke(e, w, cx));
+            if consumed {
+                cx.stop_propagation();
+                w.prevent_default();
+            }
             return;
         }
         if self.panel == Panel::None && self.emoji_picker.open {
@@ -959,8 +1019,18 @@ impl Notebook {
                 _ => return,
             }
         }
+        if self.panel == Panel::None
+            && key == "escape"
+            && let Some(draft) = &self.draft
+            && draft.body.update(cx, |ed, cx| ed.dismiss_suggestion(cx))
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         match (self.panel, key) {
             (Panel::None, "escape") if self.mic_mode != MicUiMode::Idle => {
+                self.dictation_preview = None;
                 if matches!(self.mic_mode, MicUiMode::Recording(_)) {
                     self.sound(audio::Action::Stop);
                 }
@@ -994,12 +1064,15 @@ impl Notebook {
             (Panel::Search, "up" | "down") | (Panel::Search, "n" | "p")
                 if ctrl || matches!(key, "up" | "down") =>
             {
-                self.cursor = if matches!(key, "up" | "p") {
-                    self.cursor.saturating_sub(1)
-                } else {
-                    (self.cursor + 1).min(self.matches.len().saturating_sub(1))
-                };
-                self.search_scroll.scroll_to_item(self.cursor);
+                if !self.matches.is_empty() {
+                    let len = self.matches.len();
+                    self.cursor = if matches!(key, "up" | "p") {
+                        (self.cursor + len - 1) % len
+                    } else {
+                        (self.cursor + 1) % len
+                    };
+                    self.search_scroll.scroll_to_item(self.cursor + 1);
+                }
             }
             (Panel::Gallery, "left" | "right") => self.step_photo(key == "right"),
             (Panel::PdfViewer, "left" | "pageup")
@@ -1058,6 +1131,9 @@ fn main() {
         .run(|cx| {
             gpui_component::init(cx);
             ensure_ui_font_has_bold(cx);
+            let _ = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
+                sheet::HANDWRITING_FONT_BYTES,
+            )]);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -1069,11 +1145,11 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(780.), px(570.))),
-                    app_id: Some("notatnik-desktop".into()),
+                    app_id: Some("sputnik-desktop".into()),
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.set_window_title("Notatnik");
+                    window.set_window_title("Sputnik");
                     let app = cx.new(|cx| Notebook::new(window, cx));
                     cx.new(|cx| Root::new(app, window, cx))
                 },

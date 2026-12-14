@@ -99,8 +99,8 @@ impl DateTag {
         }
     }
 
-    pub fn display_label(&self, lang: &str) -> String {
-        let formatted = if let Ok(d) = NaiveDate::parse_from_str(&self.date, "%Y-%m-%d") {
+    pub fn short_text(&self, lang: &str) -> String {
+        if let Ok(d) = NaiveDate::parse_from_str(&self.date, "%Y-%m-%d") {
             let months_pl = [
                 "sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru",
             ];
@@ -110,19 +110,28 @@ impl DateTag {
             let m = chrono::Datelike::month0(&d) as usize;
             let day = chrono::Datelike::day(&d);
             let year = chrono::Datelike::year(&d);
+            let current_year = chrono::Datelike::year(&chrono::Local::now().date_naive());
             let month = if lang == "en" {
                 months_en[m]
             } else {
                 months_pl[m]
             };
-            format!("{day} {month} {year}")
+            if year == current_year {
+                format!("{day} {month}")
+            } else {
+                format!("{day} {month} {year}")
+            }
         } else {
             self.date.clone()
-        };
-        if let Some((every, unit)) = self.repeat {
-            format!("\u{00A0}{formatted} ↻ {every}{unit}\u{00A0}")
+        }
+    }
+
+    pub fn display_label(&self, lang: &str) -> String {
+        let formatted = self.short_text(lang);
+        if self.repeat.is_some() {
+            format!("\u{00A0}\u{2002}\u{2002}{formatted}\u{2009}↻\u{00A0}")
         } else {
-            format!("\u{00A0}{formatted}\u{00A0}")
+            format!("\u{00A0}\u{2002}\u{2002}{formatted}\u{00A0}")
         }
     }
 }
@@ -594,7 +603,10 @@ pub fn plain_snippet(line: &str, lang: &str, agenda: bool) -> String {
                                 out.push_str(&format!("↻ {every}{unit}"));
                             }
                         } else {
-                            out.push_str(tag.display_label(lang).trim());
+                            out.push_str(&tag.short_text(lang));
+                            if tag.repeat.is_some() {
+                                out.push_str(" ↻");
+                            }
                         }
                     }
                 }
@@ -611,9 +623,42 @@ pub enum DateEditTarget {
 }
 
 #[derive(Clone, Debug)]
+enum HistoryBlocks {
+    Document(Vec<Block>),
+    Local { index: usize, block: Block },
+}
+
+#[derive(Clone, Debug)]
 struct Snapshot {
-    blocks: Vec<Block>,
+    blocks: HistoryBlocks,
     selection: DocSelection,
+}
+
+impl Snapshot {
+    fn swap(self, doc: &mut RichDoc) -> Self {
+        let blocks = match self.blocks {
+            HistoryBlocks::Document(blocks) => {
+                HistoryBlocks::Document(std::mem::replace(&mut doc.blocks, blocks))
+            }
+            HistoryBlocks::Local { index, block } => HistoryBlocks::Local {
+                index,
+                block: std::mem::replace(&mut doc.blocks[index], block),
+            },
+        };
+        doc.pending_marks = None;
+        Self {
+            blocks,
+            selection: std::mem::replace(&mut doc.selection, self.selection),
+        }
+    }
+
+    fn keep_before_reload(&mut self, current: &[Block]) {
+        if let HistoryBlocks::Local { index, block } = &self.blocks {
+            let mut document = current.to_vec();
+            document[*index] = block.clone();
+            self.blocks = HistoryBlocks::Document(document);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -657,6 +702,12 @@ impl RichDoc {
 
     pub fn replace_from_markdown(&mut self, body: &str, lang: &str) {
         let old_pos = self.selection.head;
+        if let Some(snapshot) = self.undo.last_mut() {
+            snapshot.keep_before_reload(&self.blocks);
+        }
+        if let Some(snapshot) = self.redo.last_mut() {
+            snapshot.keep_before_reload(&self.blocks);
+        }
         let blocks: Vec<Block> = body.split('\n').map(parse_block_line).collect();
         self.blocks = if blocks.is_empty() {
             vec![Block::empty_paragraph()]
@@ -671,8 +722,19 @@ impl RichDoc {
     }
 
     fn push_undo(&mut self) {
+        self.record_undo(HistoryBlocks::Document(self.blocks.clone()));
+    }
+
+    fn push_local_undo(&mut self, index: usize) {
+        self.record_undo(HistoryBlocks::Local {
+            index,
+            block: self.blocks[index].clone(),
+        });
+    }
+
+    fn record_undo(&mut self, blocks: HistoryBlocks) {
         self.undo.push(Snapshot {
-            blocks: self.blocks.clone(),
+            blocks,
             selection: self.selection,
         });
         if self.undo.len() > 120 {
@@ -685,11 +747,8 @@ impl RichDoc {
         let Some(prev) = self.undo.pop() else {
             return false;
         };
-        self.redo.push(Snapshot {
-            blocks: std::mem::replace(&mut self.blocks, prev.blocks),
-            selection: std::mem::replace(&mut self.selection, prev.selection),
-        });
-        self.pending_marks = None;
+        let next = prev.swap(self);
+        self.redo.push(next);
         true
     }
 
@@ -697,11 +756,8 @@ impl RichDoc {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(Snapshot {
-            blocks: std::mem::replace(&mut self.blocks, next.blocks),
-            selection: std::mem::replace(&mut self.selection, next.selection),
-        });
-        self.pending_marks = None;
+        let prev = next.swap(self);
+        self.undo.push(prev);
         true
     }
 
@@ -1154,14 +1210,82 @@ impl RichDoc {
         removed_media
     }
 
+    /// Find a single text run in display coordinates. Inline dates are atomic.
+    pub fn prose_run_at(&self, pos: DocPos, lang: &str) -> Option<(usize, &str, usize)> {
+        let Block::Text { runs, .. } = self.blocks.get(pos.block)? else {
+            return None;
+        };
+        let mut start = 0;
+        for run in runs {
+            match run {
+                Run::Text { text, .. }
+                    if start < pos.offset && pos.offset <= start + text.len() =>
+                {
+                    let local = pos.offset - start;
+                    return text.is_char_boundary(local).then_some((start, text, local));
+                }
+                Run::Text { text, .. } => start += text.len(),
+                Run::Date(tag) => start += tag.display_label(lang).len(),
+            }
+        }
+        None
+    }
+
+    /// Replace literal text while keeping the run's marks and existing selection.
+    pub fn replace_prose(
+        &mut self,
+        block: usize,
+        range: Range<usize>,
+        original: &str,
+        replacement: &str,
+        lang: &str,
+    ) -> bool {
+        if range.is_empty() || replacement.is_empty() || replacement.contains(['\n', '\r']) {
+            return false;
+        }
+        let Some(Block::Text { runs, .. }) = self.blocks.get(block) else {
+            return false;
+        };
+        let mut start = 0;
+        let mut target = None;
+        for (index, run) in runs.iter().enumerate() {
+            match run {
+                Run::Text { text, .. }
+                    if range.start >= start && range.end <= start + text.len() =>
+                {
+                    let local = range.start - start..range.end - start;
+                    if text.get(local.clone()) == Some(original) {
+                        target = Some((index, local));
+                    }
+                    break;
+                }
+                Run::Text { text, .. } => start += text.len(),
+                Run::Date(tag) => start += tag.display_label(lang).len(),
+            }
+        }
+        let Some((index, local)) = target else {
+            return false;
+        };
+        self.push_local_undo(block);
+        let Block::Text { runs, .. } = &mut self.blocks[block] else {
+            unreachable!()
+        };
+        let Run::Text { text, .. } = &mut runs[index] else {
+            unreachable!()
+        };
+        text.replace_range(local, replacement);
+        for pos in [&mut self.selection.anchor, &mut self.selection.head] {
+            if pos.block == block && pos.offset > range.start {
+                pos.offset = range.start + replacement.len() + pos.offset.saturating_sub(range.end);
+            }
+        }
+        true
+    }
+
     pub fn insert_text(&mut self, text: &str, lang: &str) -> Vec<String> {
         if text.is_empty() {
             return Vec::new();
         }
-        self.push_undo();
-        let removed_media = self.delete_selection_inner(lang);
-        self.ensure_text_block_at_cursor();
-
         // Check if clipboard matches our own internal rich copy!
         let normalized_input = text.replace("\r\n", "\n").replace('\r', "\n");
         let rich_source = self
@@ -1169,6 +1293,17 @@ impl RichDoc {
             .as_ref()
             .and_then(|(plain, md)| (*plain == normalized_input).then(|| md.clone()));
         let effective = rich_source.as_deref().unwrap_or(&normalized_input);
+        let (start, end) = self.selection.ordered();
+        if start.block == end.block
+            && !self.blocks[start.block].is_media()
+            && !effective.contains('\n')
+        {
+            self.push_local_undo(start.block);
+        } else {
+            self.push_undo();
+        }
+        let removed_media = self.delete_selection_inner(lang);
+        self.ensure_text_block_at_cursor();
 
         if effective.contains('\n') {
             self.insert_multiline_inner(effective, lang);
@@ -1434,7 +1569,7 @@ impl RichDoc {
             return Vec::new();
         }
 
-        self.push_undo();
+        self.push_local_undo(pos.block);
         let Block::Text { runs, .. } = &mut self.blocks[pos.block] else {
             return Vec::new();
         };
@@ -1503,7 +1638,7 @@ impl RichDoc {
             return Vec::new();
         }
 
-        self.push_undo();
+        self.push_local_undo(pos.block);
         let Block::Text { runs, .. } = &mut self.blocks[pos.block] else {
             return Vec::new();
         };
@@ -2016,6 +2151,26 @@ fn next_word_boundary(text: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_mixes_single_block_corrections_with_structural_edits() {
+        let mut doc = RichDoc::from_markdown("**błędna** linia\nNastępny blok.");
+        let end = "błędna".len();
+        doc.selection = DocSelection::collapsed(DocPos {
+            block: 0,
+            offset: end,
+        });
+        assert!(doc.replace_prose(0, 0..end, "błędna", "poprawna", "pl"));
+        assert_eq!(doc.to_markdown(), "**poprawna** linia\nNastępny blok.");
+        doc.insert_newline("pl");
+        assert!(doc.undo());
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), "**błędna** linia\nNastępny blok.");
+        assert!(doc.redo());
+        doc.replace_from_markdown("Odświeżona notatka.", "pl");
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), "**błędna** linia\nNastępny blok.");
+    }
 
     #[test]
     fn markdown_round_trips_nested_marks_dates_and_media() {

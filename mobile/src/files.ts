@@ -29,7 +29,7 @@ export function removeCached(uri?: string | null) {
 
 function temporary(ext: string) {
   staging.create({ idempotent: true });
-  return new File(staging, `Notatnik-${randomUUID()}.${ext}`);
+  return new File(staging, `Sputnik-${randomUUID()}.${ext}`);
 }
 
 const audioExt: Record<string, string> = {

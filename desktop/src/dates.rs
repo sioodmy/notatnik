@@ -1,6 +1,6 @@
 use super::*;
-use crate::rich_doc::{DateEditTarget, DateTag, plain_snippet};
-use chrono::{Days, Months};
+use crate::rich_doc::{DateEditTarget, DateTag, Run, parse_inline_runs};
+use chrono::{Days, Months, Weekday};
 
 pub struct Picker {
     pub target: DateEditTarget,
@@ -379,29 +379,291 @@ impl Notebook {
             )
     }
 
+    fn format_agenda_heading(&self, date: NaiveDate) -> String {
+        if self.db.settings.language == "en" {
+            let weekday = match date.weekday() {
+                Weekday::Mon => "Monday",
+                Weekday::Tue => "Tuesday",
+                Weekday::Wed => "Wednesday",
+                Weekday::Thu => "Thursday",
+                Weekday::Fri => "Friday",
+                Weekday::Sat => "Saturday",
+                Weekday::Sun => "Sunday",
+            };
+            let months = [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ];
+            format!(
+                "{weekday}, {} {}",
+                months[date.month0() as usize],
+                date.day()
+            )
+        } else {
+            let weekday = match date.weekday() {
+                Weekday::Mon => "poniedziałek",
+                Weekday::Tue => "wtorek",
+                Weekday::Wed => "środa",
+                Weekday::Thu => "czwartek",
+                Weekday::Fri => "piątek",
+                Weekday::Sat => "sobota",
+                Weekday::Sun => "niedziela",
+            };
+            let months_gen = [
+                "stycznia",
+                "lutego",
+                "marca",
+                "kwietnia",
+                "maja",
+                "czerwca",
+                "lipca",
+                "sierpnia",
+                "września",
+                "października",
+                "listopada",
+                "grudnia",
+            ];
+            format!(
+                "{weekday}, {} {}",
+                date.day(),
+                months_gen[date.month0() as usize]
+            )
+        }
+    }
+
+    fn agenda_snippet(&self, raw_line: &str, c: Colors) -> StyledText {
+        let lang = &self.db.settings.language;
+        let stripped = raw_line
+            .strip_prefix("- [x] ")
+            .or_else(|| raw_line.strip_prefix("- [X] "))
+            .or_else(|| raw_line.strip_prefix("- [ ] "))
+            .or_else(|| raw_line.strip_prefix("- "))
+            .or_else(|| raw_line.strip_prefix("## "))
+            .unwrap_or(raw_line);
+        let runs = parse_inline_runs(stripped);
+        let mut plain = String::new();
+        let mut highlights = Vec::new();
+        for run in runs {
+            let start = plain.len();
+            match run {
+                Run::Text { text, .. } => plain.push_str(&text),
+                Run::Date(tag) => {
+                    plain.push_str(&tag.short_text(lang));
+                    highlights.push((
+                        start..plain.len(),
+                        HighlightStyle {
+                            color: Some(c.red.into()),
+                            font_weight: Some(FontWeight::MEDIUM),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+        StyledText::new(plain.trim().to_owned()).with_highlights(highlights)
+    }
+
+    fn agenda_calendar(&self, cx: &Cx) -> Div {
+        let c = self.colors();
+        let month = self.date;
+        let names = if self.db.settings.language == "en" {
+            [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ]
+        } else {
+            [
+                "Styczeń",
+                "Luty",
+                "Marzec",
+                "Kwiecień",
+                "Maj",
+                "Czerwiec",
+                "Lipiec",
+                "Sierpień",
+                "Wrzesień",
+                "Październik",
+                "Listopad",
+                "Grudzień",
+            ]
+        };
+
+        let mut header = row()
+            .mb_4()
+            .items_center()
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.ink)
+                            .child(names[month.month0() as usize]),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(c.dim)
+                            .child(month.year().to_string()),
+                    ),
+            )
+            .child(space());
+
+        for forward in [false, true] {
+            header = header.child(
+                btn(
+                    cx,
+                    format!("cal-month-{forward}"),
+                    icon(if forward {
+                        I::ChevronRight
+                    } else {
+                        I::ChevronLeft
+                    })
+                    .size(px(18.)),
+                    move |s, _, cx| {
+                        s.date = adjacent(month, forward);
+                        s.calendar(cx);
+                    },
+                )
+                .size(px(32.))
+                .px_0()
+                .text_color(c.dim),
+            );
+        }
+
+        let mut weekdays = row().w_full().pb_2();
+        for day in self
+            .t("Pn Wt Śr Cz Pt So Nd", "Mo Tu We Th Fr Sa Su")
+            .split(' ')
+        {
+            weekdays = weekdays.child(
+                div()
+                    .flex_1()
+                    .text_center()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.dim)
+                    .child(day),
+            );
+        }
+
+        let first = month.with_day(1).unwrap();
+        let next_month = adjacent(month, true);
+        let days_in_month = (next_month - first).num_days() as i32;
+        let skip = first.weekday().num_days_from_monday() as i32;
+        let weeks = ((skip + days_in_month + 6) / 7).max(5);
+        let today = Local::now().date_naive();
+
+        let mut grid = col().w_full().gap(px(6.)).child(header).child(weekdays);
+        for week in 0..weeks {
+            let mut row_el = row().w_full();
+            for col_ix in 0..7 {
+                let offset = week * 7 + col_ix - skip;
+                let day = if offset >= 0 {
+                    first
+                        .checked_add_days(Days::new(offset as u64))
+                        .unwrap_or(first)
+                } else {
+                    first
+                        .checked_sub_days(Days::new((-offset) as u64))
+                        .unwrap_or(first)
+                };
+                let in_month = day.month() == month.month() && day.year() == month.year();
+                let selected = day == self.date;
+                let stamp = day.to_string();
+
+                let mut dot_colors: Vec<u32> = Vec::new();
+                for ev in self.events.iter().filter(|e| e.date == stamp) {
+                    if let Some(note) = self.note(&ev.id)
+                        && let Some(book) = self.book(&note.book_id)
+                    {
+                        let tint = u32::from_str_radix(book.color.trim_start_matches('#'), 16)
+                            .unwrap_or(0x5b83cd);
+                        if !dot_colors.contains(&tint) {
+                            dot_colors.push(tint);
+                            if dot_colors.len() >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let mut dots = row().h(px(7.)).mt(px(2.)).gap(px(3.)).justify_center();
+                for tint in dot_colors {
+                    dots = dots.child(div().size(px(5.)).rounded_full().bg(rgb(tint)));
+                }
+
+                let cell_btn = btn_plain(
+                    cx,
+                    format!("cal-day-{day}"),
+                    day.day().to_string(),
+                    move |s, _, cx| {
+                        let changed_month =
+                            day.month() != s.date.month() || day.year() != s.date.year();
+                        s.date = day;
+                        if changed_month {
+                            s.calendar(cx);
+                        }
+                    },
+                )
+                .size(px(36.))
+                .px_0()
+                .rounded_full()
+                .text_size(px(15.))
+                .when(!in_month && !selected, |b| {
+                    b.text_color(c.dim).opacity(0.45)
+                })
+                .when(in_month && !selected && day == today, |b| {
+                    b.text_color(c.red).font_weight(FontWeight::BOLD)
+                })
+                .when(!selected, |b| b.hover(|h| h.bg(c.wash)))
+                .when(selected, |b| {
+                    b.bg(c.red)
+                        .text_color(rgb(0xffffff))
+                        .font_weight(FontWeight::SEMIBOLD)
+                });
+
+                row_el = row_el.child(
+                    col()
+                        .flex_1()
+                        .items_center()
+                        .justify_start()
+                        .child(cell_btn)
+                        .child(dots),
+                );
+            }
+            grid = grid.child(row_el);
+        }
+        grid
+    }
+
     pub fn agenda_view(&self, cx: &Cx) -> Div {
         let c = self.colors();
         let target = self.date.to_string();
-        let mut list = col().gap_2().child(
-            row()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(24.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(self.date.format("%d.%m.%Y").to_string()),
-                )
-                .child(
-                    btn(
-                        cx,
-                        "back-list",
-                        self.t("Wróć do notatek", "Back to notes"),
-                        |s, _, _| s.agenda = false,
-                    )
-                    .text_color(c.dim),
-                ),
-        );
-        let mut count = 0;
+        let mut entries = col().w_full();
+        let mut count = 0usize;
         for (i, hit) in self
             .events
             .iter()
@@ -413,50 +675,109 @@ impl Notebook {
             };
             count += 1;
             let hit = hit.clone();
-            let snippet = plain_snippet(&hit.text, &self.db.settings.language, true);
-            let label_text = if snippet.is_empty() {
-                if note.title.is_empty() {
-                    self.t("Bez tytułu", "Untitled").to_owned()
-                } else {
-                    note.title.clone()
-                }
+            let book_name = self
+                .book(&note.book_id)
+                .map_or("", |b| b.name.as_str())
+                .to_owned();
+            let title_str = if note.title.is_empty() {
+                self.t("Bez tytułu", "Untitled").to_owned()
             } else {
-                snippet
+                note.title.clone()
             };
-            let content = col()
-                .gap_1()
-                .child(self.caption(format!(
-                    "{} {}  ·  {}",
-                    note.emoji,
-                    note.title,
-                    self.book(&note.book_id).map_or("", |b| &b.name)
-                )))
-                .child(label_text);
-            list = list.child(
-                btn(cx, ("event", i), content, move |s, w, cx| {
+            let snippet = self.agenda_snippet(&hit.text, c);
+            let head_line = row()
+                .w_full()
+                .gap(px(8.))
+                .when(!note.emoji.is_empty(), |r| {
+                    r.child(div().text_size(px(18.)).child(note.emoji.clone()))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.ink)
+                        .child(title_str),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(13.))
+                        .text_color(c.dim)
+                        .child(book_name),
+                )
+                .child(icon(I::ChevronRight).size(px(14.)).text_color(c.dim));
+
+            let content = col().w_full().gap(px(6.)).child(head_line).child(
+                div()
+                    .w_full()
+                    .text_size(px(15.))
+                    .line_height(px(23.))
+                    .text_color(c.ink)
+                    .opacity(0.85)
+                    .child(snippet),
+            );
+
+            entries = entries.child(
+                btn_plain(cx, ("event", i), content, move |s, w, cx| {
                     s.jump(&hit, w, cx)
                 })
+                .w_full()
                 .h_auto()
-                .py_3()
+                .px_0()
+                .py(px(14.))
+                .rounded(px(0.))
                 .justify_start()
-                .border_b_1()
-                .border_color(c.line),
+                .when(count > 1, |b| b.border_t_1().border_color(c.line))
+                .hover(|h| h.opacity(0.78)),
             );
         }
+
         if count == 0 {
-            list = list.child(self.caption(self.t(
-                "Brak wpisów na ten dzień.",
-                "Nothing scheduled for this day.",
-            )));
+            entries = entries.child(
+                div()
+                    .w_full()
+                    .py_10()
+                    .text_center()
+                    .text_size(px(14.))
+                    .text_color(c.dim)
+                    .child(self.t(
+                        "Brak notatek z tą datą.",
+                        "No notes scheduled for this day.",
+                    )),
+            );
         }
-        col().size_full().child(
+
+        let body = col()
+            .w_full()
+            .max_w(px(720.))
+            .mx_auto()
+            .px_8()
+            .pt_4()
+            .pb_16()
+            .child(self.agenda_calendar(cx))
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(c.line)
+                    .mt_5()
+                    .pt_5()
+                    .pb_2()
+                    .text_size(px(19.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.ink)
+                    .child(self.format_agenda_heading(self.date)),
+            )
+            .child(entries);
+
+        col().flex_1().min_h_0().size_full().child(
             div()
                 .id("agenda")
                 .overflow_y_scroll()
                 .size_full()
-                .px_8()
-                .py_5()
-                .child(list),
+                .child(body),
         )
     }
 }

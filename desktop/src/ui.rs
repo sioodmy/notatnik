@@ -2,6 +2,65 @@ use super::*;
 pub use gpui_kit_assets::IconName as I;
 
 pub type Button = Stateful<Div>;
+
+pub struct ViewMotion {
+    started: Instant,
+    distance: f32,
+}
+
+impl ViewMotion {
+    pub fn new(distance: f32) -> Self {
+        Self {
+            started: Instant::now(),
+            distance,
+        }
+    }
+
+    fn progress(&self) -> Option<f32> {
+        motion_progress(self.started, 230.)
+    }
+
+    pub fn apply(&self, view: Div) -> Div {
+        view.when_some(self.progress(), |view, progress| {
+            view.relative()
+                .top(px(self.distance * (1. - progress)))
+                .opacity(0.25 + 0.75 * progress)
+        })
+    }
+}
+
+fn motion_progress(started: Instant, millis: f32) -> Option<f32> {
+    let t = started.elapsed().as_secs_f32() * 1000. / millis;
+    (t < 1.).then(|| gpui::ease_out_quint()(t))
+}
+
+pub struct NoteMove {
+    upper: String,
+    lower: String,
+    upper_height: Pixels,
+    lower_height: Pixels,
+    started: Option<Instant>,
+}
+
+impl NoteMove {
+    fn progress(&self) -> Option<f32> {
+        self.started
+            .and_then(|started| motion_progress(started, 320.))
+    }
+
+    fn offset(&self, id: &str) -> Option<Pixels> {
+        let progress = self.progress()?;
+        let distance = if id == self.upper {
+            -self.lower_height
+        } else if id == self.lower {
+            self.upper_height
+        } else {
+            return None;
+        };
+        Some(distance * (1. - progress))
+    }
+}
+
 pub fn row() -> Div {
     div().flex().flex_row().items_center()
 }
@@ -14,11 +73,66 @@ pub fn space() -> Div {
 pub fn icon(name: I) -> gpui_component::Icon {
     gpui_component::Icon::new(name).flex_none().size(px(17.))
 }
+
+/// Sputnik's spherical body and four swept antennas, matching the launcher mark.
+fn sputnik_icon(size: f32, color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let scale = size / 24.;
+            let point_at = |x: f32, y: f32| {
+                point(
+                    bounds.origin.x + px(x * scale),
+                    bounds.origin.y + px(y * scale),
+                )
+            };
+            let mut antennas = PathBuilder::stroke(px(1.5 * scale));
+            for (x, y, end_x, end_y) in [
+                (12.6, 11.4, 3.2, 16.4),
+                (13.2, 12.2, 5.4, 20.4),
+                (14.4, 12.6, 10.2, 21.2),
+                (12., 10.2, 2.6, 11.6),
+            ] {
+                antennas.move_to(point_at(x, y));
+                antennas.line_to(point_at(end_x, end_y));
+            }
+            if let Ok(path) = antennas.build() {
+                window.paint_path(path, color);
+            }
+            for (radius, filled) in [(6.3, false), (4.6, true)] {
+                let mut circle = if filled {
+                    PathBuilder::fill()
+                } else {
+                    PathBuilder::stroke(px(1.1 * scale))
+                };
+                for step in 0..=48 {
+                    let angle = step as f32 / 48. * std::f32::consts::TAU;
+                    let p = point_at(15.2 + radius * angle.cos(), 8.8 + radius * angle.sin());
+                    if step == 0 {
+                        circle.move_to(p);
+                    } else {
+                        circle.line_to(p);
+                    }
+                }
+                circle.close();
+                if let Ok(path) = circle.build() {
+                    let mut paint = color;
+                    if !filled {
+                        paint.a *= 0.32;
+                    }
+                    window.paint_path(path, paint);
+                }
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
+}
 pub fn label(name: I, text: &'static str) -> Div {
     row().gap_2().child(icon(name)).child(text)
 }
 
-pub fn btn(
+pub fn btn_plain(
     cx: &Cx,
     id: impl Into<ElementId>,
     content: impl IntoElement,
@@ -33,7 +147,6 @@ pub fn btn(
         .rounded(px(8.))
         .px(px(9.))
         .cursor_pointer()
-        .hover(|b| b.opacity(0.82))
         .active(|b| b.opacity(0.72))
         .child(content)
         .on_click(cx.listener(move |s, _, w, cx| {
@@ -44,6 +157,26 @@ pub fn btn(
                 cx.notify();
             }
         }))
+}
+
+pub fn btn(
+    cx: &Cx,
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    action: impl Fn(&mut Notebook, &mut Window, &mut Cx) + 'static,
+) -> Button {
+    btn_plain(cx, id, content, action).hover(|b| b.opacity(0.82))
+}
+
+pub fn tip_btn_plain(
+    cx: &Cx,
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    tip: &'static str,
+    action: impl Fn(&mut Notebook, &mut Window, &mut Cx) + 'static,
+) -> Button {
+    btn_plain(cx, id, content, action)
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
 }
 
 pub fn tip_btn(
@@ -113,10 +246,10 @@ impl Notebook {
                 0x19191b, 0xfaf9fa, 0xadadb2, 0x252527, 0x38383c, 0xff8b76, 0x482f2b,
             ],
             "rose" => [
-                0xfffbfb, 0x3d2631, 0x895e70, 0xf9eef1, 0xefdee4, 0xbb3e63, 0xffe3ea,
+                0xfff9fc, 0x543144, 0x98697f, 0xf6e8f0, 0xeed6e0, 0xa84c76, 0xf8e4ef,
             ],
             _ => [
-                0xffffff, 0x202022, 0x74747b, 0xf6f6f7, 0xe9e9eb, 0xd94b38, 0xfff0eb,
+                0xffffff, 0x202022, 0x74747b, 0xf6f6f7, 0xe9e9eb, 0x4263a6, 0xedf2fb,
             ],
         }
         .map(rgb);
@@ -144,6 +277,50 @@ impl Notebook {
             .text_color(c.paper)
             .font_weight(FontWeight::SEMIBOLD)
             .px_4()
+    }
+
+    pub fn move_note(&mut self, id: &str, direction: i32, cx: &mut Cx) {
+        let Some(index) = self.rows.iter().position(|&i| self.db.notes[i].id == id) else {
+            return;
+        };
+        let Some(other) = index
+            .checked_add_signed(direction as isize)
+            .filter(|&i| i < self.rows.len())
+        else {
+            return;
+        };
+        let (upper, lower) = (index.min(other), index.max(other));
+        self.note_move = self
+            .list_scroll
+            .bounds_for_item(upper)
+            .zip(self.list_scroll.bounds_for_item(lower))
+            .map(|(upper_bounds, lower_bounds)| NoteMove {
+                upper: self.db.notes[self.rows[upper]].id.clone(),
+                lower: self.db.notes[self.rows[lower]].id.clone(),
+                upper_height: upper_bounds.size.height,
+                lower_height: lower_bounds.size.height,
+                started: None,
+            });
+        self.command(
+            Effect::MoveNote,
+            json!({"op":"move","id":id,"direction":direction}),
+            cx,
+        );
+        if self.busy != Some(Effect::MoveNote) {
+            self.note_move = None;
+        }
+    }
+
+    pub fn finish_note_move(&mut self) {
+        let Some(mut motion) = self.note_move.take() else {
+            return;
+        };
+        if self.rows.windows(2).any(|pair| {
+            self.db.notes[pair[0]].id == motion.lower && self.db.notes[pair[1]].id == motion.upper
+        }) {
+            motion.started = Some(Instant::now());
+            self.note_move = Some(motion);
+        }
     }
 
     pub fn done(&self, cx: &Cx) -> Button {
@@ -206,6 +383,26 @@ impl Notebook {
             );
             if book.is_none() {
                 books = books.child(
+                    btn(
+                        cx,
+                        "calendar-nav",
+                        row()
+                            .gap_3()
+                            .w_full()
+                            .child(icon(I::Calendar))
+                            .child(div().flex_1().child(self.t("Kalendarz", "Calendar"))),
+                        |s, _, cx| {
+                            s.agenda = true;
+                            s.calendar(cx);
+                        },
+                    )
+                    .h(px(38.))
+                    .justify_start()
+                    .when(self.agenda, |b| {
+                        b.bg(c.paper).shadow_sm().font_weight(FontWeight::SEMIBOLD)
+                    }),
+                );
+                books = books.child(
                     row()
                         .justify_between()
                         .pl_2()
@@ -258,8 +455,8 @@ impl Notebook {
                     .gap_2()
                     .text_size(px(18.))
                     .font_weight(FontWeight::BOLD)
-                    .child(icon(I::NotebookPen).size(px(22.)).text_color(c.red))
-                    .child("Notatnik"),
+                    .child(sputnik_icon(28., c.red))
+                    .child("Sputnik"),
             )
             .child(
                 div()
@@ -269,7 +466,6 @@ impl Notebook {
                     .overflow_y_scroll()
                     .child(books.p_1()),
             )
-            .child(div().px_2().child(self.month_grid(false, cx)))
             .child(footer)
     }
 
@@ -326,6 +522,17 @@ impl Notebook {
             .w(relative(0.26))
             .min_w(px(129.)),
         );
+        if self.agenda {
+            return head.child(
+                btn_plain(cx, "agenda-today", self.t("Dziś", "Today"), |s, _, cx| {
+                    s.date = Local::now().date_naive();
+                    s.calendar(cx);
+                })
+                .text_color(c.red)
+                .font_weight(FontWeight::MEDIUM)
+                .hover(|b| b.opacity(0.75)),
+            );
+        }
         if let Some(book) = book {
             head = head
                 .child(
@@ -343,7 +550,7 @@ impl Notebook {
                     )
                     .when(book.unlocked, |b| b.text_color(c.red)),
                 )
-                .child(btn(cx, "share", icon(I::Share2), |s, w, cx| {
+                .child(btn(cx, "share", icon(I::Share), |s, w, cx| {
                     s.show(Panel::Share, w, cx)
                 }));
             if book.read_only {
@@ -351,9 +558,13 @@ impl Notebook {
             }
         }
         head.child(
-            self.strong(btn(cx, "new", icon(I::Plus).size(px(20.)), |s, w, cx| {
-                s.new_note(w, cx)
-            }))
+            self.strong(btn(
+                cx,
+                "new",
+                icon(I::SquarePen).size(px(18.)),
+                |s, w, cx| s.new_note(w, cx),
+            ))
+            .when(self.db.settings.theme == "rose", |button| button.bg(c.red))
             .rounded_full()
             .ml_1()
             .size(px(36.))
@@ -418,21 +629,83 @@ impl Notebook {
         let pages = gpui::list(
             self.list_scroll.clone(),
             cx.processor(|s, i: usize, _, cx| {
+                let note = &s.db.notes[s.rows[i]];
                 col()
+                    .w_full()
                     .px_8()
                     .items_center()
-                    .child(s.card(&s.db.notes[s.rows[i]], cx))
+                    .child(
+                        s.card(note, i, cx).when_some(
+                            s.note_move
+                                .as_ref()
+                                .and_then(|motion| motion.offset(&note.id)),
+                            |card, offset| card.relative().top(offset),
+                        ),
+                    )
                     .into_any_element()
             }),
         )
         .size_full();
-        col().flex_1().min_h_0().child(pages)
+        col().flex_1().min_h_0().child(
+            col()
+                .size_full()
+                .child(pages)
+                .when_some(self.view_motion.as_ref(), |view, motion| motion.apply(view)),
+        )
     }
 }
 
 impl Render for Notebook {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let c = self.colors();
+        let reading = self.draft.is_some();
+        if reading != self.was_reading {
+            self.was_reading = reading;
+            self.view_motion = Some(ViewMotion::new(if reading { 16. } else { -6. }));
+        }
+        let reduce_motion = cx.reduce_motion();
+        if reduce_motion
+            || self
+                .view_motion
+                .as_ref()
+                .is_some_and(|motion| motion.progress().is_none())
+        {
+            self.view_motion = None;
+        }
+        if reduce_motion
+            || self
+                .note_move
+                .as_ref()
+                .is_some_and(|motion| motion.started.is_some() && motion.progress().is_none())
+        {
+            self.note_move = None;
+        }
+        if reduce_motion
+            || self
+                .voice_wake
+                .as_ref()
+                .is_some_and(|(_, start)| start.elapsed() >= Duration::from_millis(1200))
+        {
+            self.voice_wake = None;
+        }
+        if reduce_motion
+            || self
+                .task_pulse
+                .as_ref()
+                .is_some_and(|(_, _, start)| start.elapsed() >= Duration::from_millis(230))
+        {
+            self.task_pulse = None;
+        }
+        if self.view_motion.is_some()
+            || self
+                .note_move
+                .as_ref()
+                .is_some_and(|motion| motion.started.is_some())
+            || self.voice_wake.is_some()
+            || self.task_pulse.is_some()
+        {
+            w.request_animation_frame();
+        }
         let mut root = row()
             .track_focus(&self.focus)
             .items_stretch()
@@ -445,9 +718,6 @@ impl Render for Notebook {
             .line_height(px(21.))
             .on_mouse_move(cx.listener(|s, _, _, _| s.last_input = Instant::now()))
             .on_scroll(cx.listener(|s, _, _, _| s.last_input = Instant::now()));
-        if self.sheet.is_some() {
-            self.sync_sheet_viewport(w);
-        }
         let morph_active = self.sheet_morph.as_ref().is_some_and(|m| !m.is_done());
         if morph_active {
             w.request_animation_frame();
@@ -457,56 +727,16 @@ impl Render for Notebook {
         if let Some(session) = &self.sheet {
             if let Some(morph) = &self.sheet_morph
                 && morph.opening
-                && (!morph.is_done() || !session.ready)
+                && !morph.is_done()
             {
                 if let Some(d) = &self.draft {
                     root = root.child(self.editor(d, w, cx));
                 }
                 return root.child(self.sheet_morph_overlay(morph, w, cx));
             }
-            if session.embedded {
-                return root.bg(rgb(0xeeece9));
-            }
             return root
                 .bg(rgb(0xeeece9))
-                .justify_center()
-                .items_center()
-                .child(
-                col()
-                    .items_center()
-                    .gap_3()
-                    .p_6()
-                    .rounded(px(14.))
-                    .bg(rgb(0xfffefa))
-                    .border_1()
-                    .border_color(rgb(0xe5dfd8))
-                    .shadow_md()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x242120))
-                            .child(session.title.clone()),
-                    )
-                    .child(self.caption(self.t(
-                        "Kartka jest aktywna (na Wayland system wyświetla ją w dopasowanym oknie).",
-                        "Sheet is active (Wayland presents it in a matched window).",
-                    )))
-                    .child(
-                        btn(
-                            cx,
-                            "sheet-close-req",
-                            self.t("Zapisz i wróć", "Save and return"),
-                            |s, _, _| {
-                                if let Some(sess) = &s.sheet {
-                                    sess.send_command(json!({"type": "close"}));
-                                }
-                            },
-                        )
-                        .bg(rgb(0xf9eae5))
-                        .text_color(rgb(0xb44635))
-                        .font_weight(FontWeight::SEMIBOLD),
-                    ),
-            );
+                .child(div().relative().size_full().child(session.view.clone()));
         }
         if let Some(d) = &self.draft {
             root = root.child(self.editor(d, w, cx));
@@ -523,6 +753,55 @@ impl Render for Notebook {
         }
         if self.panel == Panel::None && self.draft.is_some() && self.emoji_picker.open {
             root = root.child(self.emoji_popover(cx));
+        }
+        if self.panel == Panel::None
+            && let Some(progress) = self.proofreading.download_progress()
+        {
+            let caption = self.t("Wstrzymaj pobieranie Bielika", "Pause Bielik download");
+            root = root.child(
+                row()
+                    .absolute()
+                    .bottom(px(13.))
+                    .right(px(14.))
+                    .gap(px(6.))
+                    .h(px(25.))
+                    .pl(px(8.))
+                    .pr(px(3.))
+                    .rounded_full()
+                    .bg(c.paper)
+                    .border_1()
+                    .border_color(c.line)
+                    .text_size(px(10.))
+                    .text_color(c.dim)
+                    .child(
+                        div().w(px(23.)).h(px(2.)).rounded_full().bg(c.wash).child(
+                            div()
+                                .h_full()
+                                .w(px(0.23 * progress as f32))
+                                .rounded_full()
+                                .bg(c.red.opacity(0.6)),
+                        ),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(format!("Bielik {progress}%"))
+                    .child(
+                        tip_btn_plain(
+                            cx,
+                            "pause-bielik",
+                            icon(I::X).size(px(10.)),
+                            caption,
+                            |s, _, cx| {
+                                s.proofreading.pause_download();
+                                cx.notify();
+                            },
+                        )
+                        .size(px(18.))
+                        .px_0()
+                        .rounded_full()
+                        .text_color(c.dim)
+                        .hover(|b| b.bg(c.wash)),
+                    ),
+            );
         }
         if self.panel != Panel::None {
             root = root.child(self.dialog(w, cx));

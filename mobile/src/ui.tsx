@@ -1,16 +1,44 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { isLoaded, useFonts } from 'expo-font';
+import { createContext, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import {
-  AccessibilityInfo, Animated, BackHandler, Dimensions, Easing, Keyboard, Platform, Pressable, ScrollView,
-  StyleSheet, Text, TextInput, View, type KeyboardEvent, type TextInputProps, type TextProps, type ViewStyle,
+  AccessibilityInfo, Animated, BackHandler, Platform, Pressable, ScrollView,
+  StyleSheet, Text, TextInput, View, type TextInputProps, type TextProps, type TextStyle, type ViewStyle,
 } from 'react-native';
+import { KeyboardController, useGenericKeyboardHandler, type NativeEvent } from 'react-native-keyboard-controller';
+import Reanimated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { Settings } from './model';
+import { phosphor } from './phosphor';
 
-const palettes = {
-  light: { paper: '#ffffff', ink: '#212124', dim: '#707077', line: '#e9e9ec', wash: '#f5f5f7', tint: '#fff0eb', accent: '#cf402b', button: '#d74731' },
-  dark: { paper: '#19191b', ink: '#f5f5f6', dim: '#aaaab0', line: '#353538', wash: '#27272b', tint: '#472820', accent: '#ff8872', button: '#c63b25' },
-  rose: { paper: '#fff9fc', ink: '#472538', dim: '#846276', line: '#efdae4', wash: '#f9eaf2', tint: '#f9dee9', accent: '#af3466', button: '#b13668' },
+const inter = {
+  InterRegular: require('../assets/fonts/Inter-Regular.ttf'),
+  InterMedium: require('../assets/fonts/Inter-Medium.ttf'),
+  InterSemiBold: require('../assets/fonts/Inter-SemiBold.ttf'),
+  InterBold: require('../assets/fonts/Inter-Bold.ttf'),
+};
+const fonts = {
+  PhosphorNotatnik: require('../assets/fonts/Phosphor-Notatnik.ttf'),
+  ...(Platform.OS === 'android' ? inter : {}),
+};
+
+export function useInterfaceFonts() {
+  const [loaded, error] = useFonts(fonts);
+  return loaded || !!error;
+}
+
+export function typeface(weight: TextStyle['fontWeight'] = '400', italic = false): TextStyle {
+  if (Platform.OS !== 'android' || !isLoaded('InterRegular')) return { fontWeight: weight, fontStyle: italic ? 'italic' : 'normal' };
+  if (italic) return { fontFamily: 'sans-serif', fontWeight: weight, fontStyle: 'italic' };
+  const value = weight === 'bold' ? 700 : Number(weight) || 400;
+  const fontFamily = value >= 700 ? 'InterBold' : value >= 600 ? 'InterSemiBold' : value >= 500 ? 'InterMedium' : 'InterRegular';
+  return { fontFamily: isLoaded(fontFamily) ? fontFamily : 'InterRegular', fontWeight: 'normal', fontStyle: 'normal' };
+}
+
+export const palettes = {
+  light: { paper: '#ffffff', sheet: '#ffffff', ink: '#202022', copy: '#363639', dim: '#79797e', line: '#e9e9eb', wash: '#f6f6f7', tint: '#edf2fb', accent: '#4263a6', coral: '#5879bc', button: '#202022', onButton: '#ffffff' },
+  dark: { paper: '#19191b', sheet: '#252528', ink: '#faf9fa', copy: '#e3e2e4', dim: '#aaa9af', line: '#343436', wash: '#252527', tint: '#4b2b26', accent: '#ff907c', coral: '#ff705b', button: '#faf9fa', onButton: '#19191b' },
+  rose: { paper: '#fff9fc', sheet: '#fff5fa', ink: '#543144', copy: '#694557', dim: '#a17c8f', line: '#efdae4', wash: '#f6e8f0', tint: '#f8e4ef', accent: '#ad527b', coral: '#c26791', button: '#a85179', onButton: '#fff7fb' },
 };
 
 export const defaults: Settings = {
@@ -53,26 +81,43 @@ export function useBack(onBack?: () => void) {
   }, [active]);
 }
 
+export const pageInset = 23;
+export const dockClearance = 104;
+
 export const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   grow: { flex: 1 },
   pad: { paddingHorizontal: 20, paddingVertical: 12 },
   center: { justifyContent: 'center', alignItems: 'center' },
-  title: { fontSize: 32, fontWeight: '700', letterSpacing: -1 },
-  heading: { fontSize: 20, fontWeight: '600', letterSpacing: -0.4 },
+  title: { fontSize: 32, fontWeight: '700', letterSpacing: -1.44 },
+  heading: { fontSize: 20, fontWeight: '600', letterSpacing: -0.64 },
   small: { fontSize: 14, lineHeight: 20 },
   pane: { width: '100%', maxWidth: 760, alignSelf: 'center' },
+  top: { height: 56, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingBottom: 4, gap: 2 },
+  capsule: {
+    borderRadius: 28, borderWidth: StyleSheet.hairlineWidth,
+    shadowColor: '#17121b', shadowOpacity: 0.13, shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 }, elevation: 3,
+  },
 });
 
-export type IconName = ComponentProps<typeof Ionicons>['name'];
+type IoniconName = ComponentProps<typeof Ionicons>['name'];
+export type IconName = IoniconName | keyof typeof phosphor;
 export function Txt({ style, muted, ...props }: TextProps & { muted?: boolean }) {
   const { c } = useUI();
-  return <Text {...props} style={[{ color: muted ? c.dim : c.ink, fontSize: 16, letterSpacing: -0.2 }, style]} />;
+  const text = StyleSheet.flatten(style);
+  return <Text {...props} style={[{ color: muted ? c.dim : c.ink, fontSize: 16, letterSpacing: -0.25 }, text,
+    !text?.fontFamily && typeface(text?.fontWeight, text?.fontStyle === 'italic')]} />;
 }
 
 export function Icon({ name, color, size = 22 }: { name: IconName; color?: string; size?: number }) {
   const { c } = useUI();
-  return <Ionicons name={name} color={color ?? c.ink} size={size} />;
+  if (name in phosphor && isLoaded('PhosphorNotatnik')) return <Text accessible={false} allowFontScaling={false}
+    style={{ fontFamily: 'PhosphorNotatnik', fontSize: size, includeFontPadding: false, color: color ?? c.ink }}>
+    {phosphor[name as keyof typeof phosphor]}
+  </Text>;
+  const fallback = name === 'sidebar' ? 'albums-outline' : name === 'list-checks' ? 'checkmark-circle-outline' : name.startsWith('text-') ? 'text-outline' : name;
+  return <Ionicons name={fallback as IoniconName} color={color ?? c.ink} size={size} />;
 }
 
 type ButtonProps = {
@@ -87,7 +132,7 @@ type ButtonProps = {
 };
 export function Button({ label, icon, onPress, disabled, solid, quiet, active, style }: ButtonProps) {
   const { c } = useUI();
-  const color = solid ? '#fff' : quiet ? c.ink : c.accent;
+  const color = solid ? c.onButton : quiet ? c.ink : c.accent;
   return <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress}
     style={({ pressed }) => [styles.row, styles.center, {
       minHeight: 44, paddingHorizontal: solid ? 16 : 8, borderRadius: 14, gap: 6,
@@ -126,8 +171,10 @@ export function Row({ icon, label, detail, onPress, color, end, disabled }: {
 
 export function Field({ style, ...props }: TextInputProps) {
   const { c } = useUI();
+  const text = StyleSheet.flatten(style);
   return <TextInput placeholderTextColor={c.dim} selectionColor={c.accent} {...props}
-    style={[{ backgroundColor: c.wash, color: c.ink, fontSize: 17, borderRadius: 14, paddingHorizontal: 14, paddingVertical: 12, minHeight: 48 }, style]} />;
+    style={[{ backgroundColor: c.wash, color: c.ink, fontSize: 17, borderRadius: 14, paddingHorizontal: 14, paddingVertical: 12, minHeight: 48 }, text,
+      !text?.fontFamily && typeface(text?.fontWeight, text?.fontStyle === 'italic')]} />;
 }
 
 export function Group({ title, children }: { title: string; children: ReactNode }) {
@@ -163,150 +210,55 @@ export function Reveal({ children, style, side }: { children: ReactNode; style?:
   </Animated.View>;
 }
 
-export function useKeyboardAvoidance(
-  enabled: boolean,
-  bottomSafeInset: number,
-  onChange?: (visible: boolean, height: number) => void,
-) {
-  const { reduced } = useUI();
-  const containerRef = useRef<View>(null);
-  const containerBottom = useRef(0);
-  const lastEvent = useRef<KeyboardEvent | null>(null);
-  const visibleRef = useRef(false);
-  const [visible, setVisible] = useState(false);
-  const spacerHeight = useRef(new Animated.Value(bottomSafeInset)).current;
-  const currentTarget = useRef(bottomSafeInset);
-  const onChangeRef = useRef(onChange);
-  onChangeRef.current = onChange;
-
-  const animateTo = useCallback(
-    (target: number, duration: number, isVisible: boolean) => {
-      if (Math.abs(currentTarget.current - target) < 0.5 && isVisible === visibleRef.current) return;
-      currentTarget.current = target;
-      visibleRef.current = isVisible;
-      if (reduced || duration <= 0) {
-        spacerHeight.setValue(target);
-      } else {
-        Animated.timing(spacerHeight, {
-          toValue: target,
-          duration,
-          easing: Platform.OS === 'ios' ? Easing.bezier(0.38, 0.7, 0.125, 1) : Easing.out(Easing.cubic),
-          useNativeDriver: false,
-        }).start();
-      }
-      setVisible(isVisible);
-      onChangeRef.current?.(isVisible, isVisible ? target : 0);
-    },
-    [reduced, spacerHeight],
-  );
-
-  const computeOverlap = useCallback(
-    (event: KeyboardEvent | null): number => {
-      if (!event || !enabled) return bottomSafeInset;
-      const { screenY, height } = event.endCoordinates;
-      if (Platform.OS === 'ios' && screenY === 0) return bottomSafeInset;
-      const bottomEdge = containerBottom.current || Dimensions.get('window').height;
-      // When the OS already resized the window (e.g. Android adjustResize), bottomEdge <= screenY -> 0.
-      // When edge-to-edge or iOS keeps full window height, bottomEdge - screenY equals exact keyboard height.
-      const overlap = Math.max(0, bottomEdge - screenY);
-      if (overlap === 0 && height > 0 && Platform.OS === 'ios') {
-        return height;
-      }
-      return overlap;
-    },
-    [bottomSafeInset, enabled],
-  );
-
-  const measureContainer = useCallback(() => {
-    containerRef.current?.measureInWindow((_x, y, _w, h) => {
-      if (h > 0) {
-        containerBottom.current = y + h;
-        if (lastEvent.current && enabled) {
-          const target = computeOverlap(lastEvent.current);
-          animateTo(target, 0, true);
-        }
-      }
-    });
-  }, [animateTo, computeOverlap, enabled]);
-
-  useEffect(() => {
-    if (!enabled) {
-      lastEvent.current = null;
-      animateTo(bottomSafeInset, 0, false);
-      return;
-    }
-    if (!lastEvent.current) {
-      animateTo(bottomSafeInset, 0, false);
-    }
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const handleShow = (event: KeyboardEvent) => {
-      lastEvent.current = event;
-      const target = computeOverlap(event);
-      const duration = Platform.OS === 'ios' ? Math.max(120, event.duration || 250) : 140;
-      animateTo(target, duration, true);
-    };
-    const handleHide = (event: KeyboardEvent) => {
-      lastEvent.current = null;
-      const duration = Platform.OS === 'ios' ? Math.max(120, event.duration || 220) : 120;
-      animateTo(bottomSafeInset, duration, false);
-    };
-    const subs = [
-      Keyboard.addListener(showEvent, handleShow),
-      Keyboard.addListener(hideEvent, handleHide),
-    ];
-    if (Platform.OS === 'ios') {
-      subs.push(
-        Keyboard.addListener('keyboardWillChangeFrame', event => {
-          if (event.endCoordinates.height > 0 && lastEvent.current) {
-            handleShow(event);
-          }
-        }),
-      );
-    }
-    return () => subs.forEach(s => s.remove());
-  }, [animateTo, bottomSafeInset, computeOverlap, enabled]);
-
-  return { containerRef, onLayout: measureContainer, spacerHeight, keyboardVisible: visible };
+function KeyboardSpacer({ enabled, padding = 0 }: { enabled: boolean; padding?: number }) {
+  const { bottom } = useSafeAreaInsets();
+  const height = useSharedValue(KeyboardController.state().height);
+  const updateHeight = (event: NativeEvent) => {
+    'worklet';
+    height.value = event.height;
+  };
+  useGenericKeyboardHandler({ onMove: updateHeight, onInteractive: updateHeight, onEnd: updateHeight }, []);
+  const style = useAnimatedStyle(() => ({
+    // The native height includes the navigation bar when drawing edge-to-edge.
+    height: padding + (enabled ? Math.max(bottom, height.value) : bottom),
+  }));
+  return <Reanimated.View pointerEvents="none" style={style} />;
 }
 
 export function Layer({
   children,
   keyboard,
-  onKeyboardChange,
 }: {
   children: ReactNode;
   keyboard?: boolean;
-  onKeyboardChange?: (visible: boolean, height: number) => void;
 }) {
   const { c } = useUI();
-  const { top, bottom } = useSafeAreaInsets();
-  const { containerRef, onLayout, spacerHeight } = useKeyboardAvoidance(!!keyboard, bottom, onKeyboardChange);
-  return <View ref={containerRef} onLayout={onLayout} accessibilityViewIsModal
+  const { top } = useSafeAreaInsets();
+  return <View accessibilityViewIsModal
     style={[StyleSheet.absoluteFill, { backgroundColor: c.paper }]}>
     <Reveal side style={{ flex: 1, paddingTop: top }}>
       <View style={[styles.grow, styles.pane]}>{children}</View>
-      <Animated.View style={{ height: spacerHeight }} />
+      <KeyboardSpacer enabled={!!keyboard} />
     </Reveal>
   </View>;
 }
 
 export function Sheet({ title, close, children, footer }: { title: string; close: () => void; children: ReactNode; footer?: ReactNode }) {
   const { c, t } = useUI();
-  const { top, bottom } = useSafeAreaInsets();
-  const { containerRef, onLayout, spacerHeight } = useKeyboardAvoidance(true, bottom + 12);
+  const { top } = useSafeAreaInsets();
   useBack(close);
-  return <View ref={containerRef} onLayout={onLayout} accessibilityViewIsModal
+  return <View accessibilityViewIsModal
     style={[StyleSheet.absoluteFill, { justifyContent: 'flex-end', paddingTop: top + 10 }]}>
-    <Pressable accessibilityLabel={t('Zamknij', 'Close')} onPress={close} style={[StyleSheet.absoluteFill, { backgroundColor: '#14121755' }]} />
-    <Reveal style={{ maxHeight: '100%', width: '100%', maxWidth: 580, alignSelf: 'center', backgroundColor: c.paper, borderTopLeftRadius: 28, borderTopRightRadius: 28 }}>
-      <View style={[styles.row, { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 4 }]}>
-        <Txt numberOfLines={1} style={[styles.heading, styles.grow]}>{title}</Txt>
-        <Action icon="close" label={t('Zamknij', 'Close')} onPress={close} style={{ backgroundColor: c.wash, width: 34, height: 34 }} />
+    <Pressable accessibilityLabel={t('Zamknij', 'Close')} onPress={close} style={[StyleSheet.absoluteFill, { backgroundColor: '#14121226' }]} />
+    <Reveal style={{ maxHeight: '100%', width: '100%', maxWidth: 580, alignSelf: 'center', backgroundColor: c.sheet, borderTopLeftRadius: 28, borderTopRightRadius: 28 }}>
+      <View style={{ alignSelf: 'center', marginTop: 9, width: 40, height: 5, borderRadius: 3, backgroundColor: c.line }} />
+      <View style={[styles.row, { paddingHorizontal: 20, marginTop: 8, minHeight: 42 }]}>
+        <Txt numberOfLines={2} style={[styles.heading, styles.grow, { fontSize: 18 }]}>{title}</Txt>
+        <Action icon="close" label={t('Zamknij', 'Close')} onPress={close} color={c.dim} size={20} />
       </View>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingHorizontal: 20, paddingVertical: 12, gap: 12 }}>{children}</ScrollView>
       {footer && <View style={{ paddingHorizontal: 20, paddingTop: 6 }}>{footer}</View>}
-      <Animated.View style={{ height: spacerHeight }} />
+      <KeyboardSpacer enabled padding={24} />
     </Reveal>
   </View>;
 }

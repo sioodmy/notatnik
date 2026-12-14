@@ -1,10 +1,13 @@
+mod assistance;
+
 use crate::rich_doc::{
     Block, BlockKind, DateEditTarget, DateTag, DisplaySpanKind, DocPos, DocSelection, Mark, Marks,
     ProjectedBlock, RichDoc, project_runs,
 };
 use crate::ui::Colors;
+use assistance::Assistance;
 use gpui::{prelude::*, *};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,6 +16,7 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub enum RichEditorEvent {
     Change,
+    Suggestions,
     OpenDate {
         target: DateEditTarget,
         tag: Option<DateTag>,
@@ -41,7 +45,8 @@ pub struct RichEditor {
     goal_x: Option<Pixels>,
     caret_visible: bool,
     blink_epoch: u64,
-    cached_markdown: Option<String>,
+    cached_markdown: OnceCell<String>,
+    assistance: Option<Assistance>,
     pending_scroll_to_caret: bool,
 }
 
@@ -59,6 +64,7 @@ impl RichEditor {
         placeholder: impl Into<SharedString>,
         lang: &str,
         read_only: bool,
+        model: crate::proofreading::Model,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -78,7 +84,8 @@ impl RichEditor {
             goal_x: None,
             caret_visible: true,
             blink_epoch: 0,
-            cached_markdown: Some(body.to_owned()),
+            cached_markdown: OnceCell::from(body.to_owned()),
+            assistance: (!read_only).then(|| Assistance::new(model)),
             pending_scroll_to_caret: false,
         };
         cx.on_focus(&focus_handle, window, |s, w, cx| {
@@ -90,10 +97,15 @@ impl RichEditor {
             s.dragging = false;
             s.marked_range = None;
             s.caret_visible = false;
+            if let Some(state) = &mut s.assistance {
+                state.cancel_interaction();
+                cx.emit(RichEditorEvent::Suggestions);
+            }
             cx.notify();
         })
         .detach();
         this.reset_blink(window, cx);
+        this.start_assistance(window, cx);
         this
     }
 
@@ -109,27 +121,44 @@ impl RichEditor {
         }
     }
 
-    pub fn value_ref(&self) -> String {
-        if let Some(cached) = &self.cached_markdown {
-            return cached.clone();
-        }
-        self.doc.to_markdown()
+    pub fn value_ref(&self) -> &str {
+        self.cached_markdown.get_or_init(|| self.doc.to_markdown())
     }
 
     pub fn set_from_markdown(&mut self, body: &str, cx: &mut Context<Self>) {
-        if self.cached_markdown.as_deref() == Some(body) {
+        if self
+            .cached_markdown
+            .get()
+            .is_some_and(|cached| cached == body)
+        {
             return;
         }
         self.doc.replace_from_markdown(body, &self.lang);
         self.marked_range = None;
         self.block_layouts.resize(self.doc.blocks.len(), None);
-        self.cached_markdown = Some(body.to_owned());
+        self.cached_markdown = OnceCell::from(body.to_owned());
+        if let Some(state) = &mut self.assistance {
+            state.invalidate(None);
+        }
         cx.notify();
     }
 
     fn invalidate(&mut self, window: &mut Window, cx: &mut Context<Self>, emit_change: bool) {
-        self.cached_markdown = None;
+        self.invalidate_prose(window, cx, emit_change, None);
+    }
+
+    fn invalidate_prose(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        emit_change: bool,
+        changed_block: Option<usize>,
+    ) {
+        self.cached_markdown.take();
         self.block_layouts.resize(self.doc.blocks.len(), None);
+        if let Some(state) = &mut self.assistance {
+            state.invalidate(changed_block);
+        }
         self.pending_scroll_to_caret = true;
         self.reset_blink(window, cx);
         if emit_change {
@@ -268,9 +297,11 @@ impl RichEditor {
         } else {
             cleaned.to_owned()
         };
+        let first = self.doc.selection.ordered().0.block;
         let removed = self.doc.insert_text(&payload, &self.lang);
         self.focus_handle.focus(window, cx);
         self.invalidate(window, cx, true);
+        self.allow_punctuation(first);
         if !removed.is_empty() {
             cx.emit(RichEditorEvent::RemoveMedia(removed));
         }
@@ -291,10 +322,19 @@ impl RichEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_line(line_0based, utf16_col, cx);
+        self.focus(window, cx);
+    }
+
+    /// Scroll to a result without entering text editing.
+    pub fn reveal_line(
+        &mut self,
+        line_0based: usize,
+        utf16_col: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         self.doc.focus_line(line_0based, utf16_col, &self.lang);
-        self.focus_handle.focus(window, cx);
         self.pending_scroll_to_caret = true;
-        self.reset_blink(window, cx);
         cx.notify();
     }
 
@@ -314,6 +354,23 @@ impl RichEditor {
         let mods = event.keystroke.modifiers;
         let cmd = (mods.control || mods.platform) && !mods.alt;
         let shift = mods.shift;
+        self.dismiss_suggestion(cx);
+        if let Some(state) = &mut self.assistance {
+            let previous = state.before_backspace.take();
+            if key == "backspace"
+                && !cmd
+                && !shift
+                && !mods.alt
+                && let Some((from, pos, original)) = previous
+                && from == self.doc.selection.head
+                && self.doc.selection.is_collapsed()
+                && self.doc.undo()
+            {
+                state.rejected = Some((pos, original));
+                self.invalidate_prose(window, cx, true, Some(self.doc.selection.head.block));
+                return true;
+            }
+        }
 
         match key {
             "a" if cmd => {
@@ -347,8 +404,10 @@ impl RichEditor {
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                 {
+                    let first = self.doc.selection.ordered().0.block;
                     let removed = self.doc.insert_text(&text, &self.lang);
                     self.invalidate(window, cx, true);
+                    self.allow_punctuation(first);
                     if !removed.is_empty() {
                         cx.emit(RichEditorEvent::RemoveMedia(removed));
                     }
@@ -415,8 +474,10 @@ impl RichEditor {
             "enter" if !self.read_only => {
                 self.marked_range = None;
                 self.goal_x = None;
+                let first = self.doc.selection.ordered().0.block;
                 let removed = self.doc.insert_newline(&self.lang);
                 self.invalidate(window, cx, true);
+                self.allow_punctuation(first);
                 if !removed.is_empty() {
                     cx.emit(RichEditorEvent::RemoveMedia(removed));
                 }
@@ -703,6 +764,10 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
+        self.dismiss_suggestion(cx);
+        if let Some(state) = &mut self.assistance {
+            state.before_backspace = None;
+        }
         self.goal_x = None;
         let (pos, date_hit) = self.hit_test_point(event.position);
         if event.click_count == 1 && !event.modifiers.shift {
@@ -760,7 +825,8 @@ impl RichEditor {
         }
     }
 
-    pub fn handle_mouse_up(&mut self) {
+    pub fn handle_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.click_suggestion(event, cx);
         self.dragging = false;
     }
 
@@ -899,6 +965,9 @@ impl EntityInputHandler for RichEditor {
             return;
         }
         let b = self.doc.selection.head.block;
+        let was_collapsed = self.doc.selection.is_collapsed();
+        let direct = range_utf16.is_none() && self.marked_range.is_none() && was_collapsed;
+        let count = self.doc.blocks.len();
         if let Some(r_utf16) = range_utf16 {
             let cur = self.active_block_text();
             let s = Self::utf16_to_byte(&cur, r_utf16.start);
@@ -930,7 +999,21 @@ impl EntityInputHandler for RichEditor {
         self.marked_range = None;
         self.goal_x = None;
         let removed = self.doc.insert_text(text, &self.lang);
-        self.invalidate(window, cx, true);
+        let auto = if direct && matches!(text, " " | "," | "." | "!" | "?" | ";" | ":") {
+            self.autocorrect(text)
+        } else {
+            None
+        };
+        let same_block =
+            (was_collapsed && count == self.doc.blocks.len() && b == self.doc.selection.head.block)
+                .then_some(b);
+        self.invalidate_prose(window, cx, true, same_block);
+        if !text.is_empty() {
+            self.allow_punctuation(b);
+        }
+        if let Some(state) = &mut self.assistance {
+            state.before_backspace = auto;
+        }
         if !removed.is_empty() {
             cx.emit(RichEditorEvent::RemoveMedia(removed));
         }
@@ -1057,7 +1140,7 @@ pub struct RichTextBlockElement {
 struct MeasuredBlock {
     wrapped: WrappedLine,
     line_height: Pixels,
-    projected: ProjectedBlock,
+    projected: Arc<ProjectedBlock>,
     is_placeholder: bool,
 }
 
@@ -1097,7 +1180,7 @@ impl RichTextBlockElement {
         let font_size = px(if is_heading { 23. } else { 16.5 });
         let line_height = px(if is_heading { 32. } else { 26. });
 
-        let projected = project_runs(runs, &editor.lang);
+        let projected = Arc::new(project_runs(runs, &editor.lang));
         let is_placeholder = projected.text.is_empty() && show_placeholder;
 
         let (display_str, text_runs): (SharedString, Vec<TextRun>) = if is_placeholder {
@@ -1279,7 +1362,7 @@ impl Element for RichTextBlockElement {
                 window,
             ));
         }
-        let mut date_hitboxes = Vec::new();
+        let mut interactive_hitboxes = Vec::new();
         if let Some(m) = slot.as_ref() {
             if !m.is_placeholder {
                 for span in &m.projected.spans {
@@ -1291,8 +1374,26 @@ impl Element for RichTextBlockElement {
                             m.line_height,
                             px(2.),
                         ) {
-                            date_hitboxes.push(window.insert_hitbox(rect, HitboxBehavior::Normal));
+                            interactive_hitboxes
+                                .push(window.insert_hitbox(rect, HitboxBehavior::Normal));
                         }
+                    }
+                }
+            }
+            let editor = self.editor.read(cx);
+            if bounds.intersects(&window.content_mask().bounds)
+                && let Some(assistance) = &editor.assistance
+            {
+                for hint in assistance.hints(self.block_index, &m.projected.text) {
+                    for rect in range_rects(
+                        &m.wrapped,
+                        hint.range.clone(),
+                        bounds,
+                        m.line_height,
+                        px(0.),
+                    ) {
+                        interactive_hitboxes
+                            .push(window.insert_hitbox(rect, HitboxBehavior::Normal));
                     }
                 }
             }
@@ -1307,13 +1408,21 @@ impl Element for RichTextBlockElement {
                 if ed.block_layouts.len() <= idx {
                     ed.block_layouts.resize(idx + 1, None);
                 }
+                if let Some(state) = &mut ed.assistance {
+                    state.viewport(
+                        idx,
+                        &block_layout,
+                        &m.projected,
+                        window.content_mask().bounds,
+                    );
+                }
                 ed.block_layouts[idx] = Some(block_layout);
                 if ed.doc.selection.head.block == idx {
                     ed.ensure_caret_in_view(window);
                 }
             });
         }
-        date_hitboxes
+        interactive_hitboxes
     }
 
     fn paint(
@@ -1322,7 +1431,7 @@ impl Element for RichTextBlockElement {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        date_hitboxes: &mut Self::PrepaintState,
+        interactive_hitboxes: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1337,7 +1446,7 @@ impl Element for RichTextBlockElement {
         let caret_visible = editor_ref.caret_visible;
 
         if !read_only {
-            for hitbox in date_hitboxes.iter() {
+            for hitbox in interactive_hitboxes.iter() {
                 window.set_cursor_style(CursorStyle::PointingHand, hitbox);
             }
         }
@@ -1350,20 +1459,37 @@ impl Element for RichTextBlockElement {
             );
         }
 
-        // 1. Paint rounded date pill backgrounds
+        if !bounds.intersects(&window.content_mask().bounds) {
+            return;
+        }
+
+        // 1. Paint rounded date pill backgrounds + crisp calendar icon
         if !measured.is_placeholder {
             for span in &measured.projected.spans {
                 if matches!(span.kind, DisplaySpanKind::Date(_)) && !span.range.is_empty() {
-                    paint_range_rects(
+                    let rects = range_rects(
                         &measured.wrapped,
                         span.range.clone(),
                         bounds,
                         measured.line_height,
-                        self.colors.peach.into(),
-                        px(6.),
                         px(2.),
-                        window,
                     );
+                    for (ri, rect) in rects.iter().enumerate() {
+                        window.paint_quad(PaintQuad {
+                            corner_radii: Corners::all(px(7.)),
+                            ..fill(*rect, self.colors.peach)
+                        });
+                        if ri == 0 && rect.size.width > px(18.) {
+                            paint_calendar_icon(
+                                point(
+                                    rect.origin.x + px(6.),
+                                    rect.origin.y + (rect.size.height - px(12.)) / 2.,
+                                ),
+                                self.colors.red.into(),
+                                window,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1408,6 +1534,34 @@ impl Element for RichTextBlockElement {
             }
         }
 
+        if let Some(assistance) = &editor_ref.assistance
+            && !measured.is_placeholder
+        {
+            for hint in assistance.hints(self.block_index, &measured.projected.text) {
+                let tint = match hint.kind {
+                    crate::proofreading::Kind::Grammar | crate::proofreading::Kind::Punctuation => {
+                        self.colors.red.opacity(0.52)
+                    }
+                    crate::proofreading::Kind::Repetition => self.colors.dim.opacity(0.48),
+                };
+                for rect in range_rects(
+                    &measured.wrapped,
+                    hint.range.clone(),
+                    bounds,
+                    measured.line_height,
+                    px(3.),
+                ) {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(rect.left(), rect.bottom() - px(2.)),
+                            size(rect.size.width, px(1.)),
+                        ),
+                        tint,
+                    ));
+                }
+            }
+        }
+
         // 3. Paint text glyphs
         let _ = measured.wrapped.paint(
             bounds.origin,
@@ -1446,13 +1600,13 @@ impl Element for RichTextBlockElement {
 }
 
 fn range_rects(
-    wrapped: &WrappedLine,
+    wrapped: &WrappedLineLayout,
     range: Range<usize>,
     bounds: Bounds<Pixels>,
     line_height: Pixels,
     v_inset: Pixels,
 ) -> Vec<Bounds<Pixels>> {
-    let layout: &WrappedLineLayout = wrapped;
+    let layout = wrapped;
     let total_len = layout.len();
     let range_start = range.start.min(total_len);
     let range_end = range.end.min(total_len);
@@ -1461,14 +1615,23 @@ fn range_rects(
     }
 
     let mut rects = Vec::new();
-    let mut line_start_ix = 0usize;
-    let line_ends = layout
-        .wrap_boundaries
-        .iter()
-        .map(|wb| layout.unwrapped_layout.runs[wb.run_ix].glyphs[wb.glyph_ix].index)
+    let first_row = layout.wrap_boundaries.partition_point(|boundary| {
+        layout.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index <= range_start
+    });
+    let wrap_indices = layout.wrap_boundaries.iter().map(|boundary| {
+        layout.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
+    });
+    let mut line_start_ix = first_row
+        .checked_sub(1)
+        .and_then(|row| wrap_indices.clone().nth(row))
+        .unwrap_or(0);
+    let line_ends = wrap_indices
+        .skip(first_row)
         .chain(std::iter::once(total_len));
-
-    for (row, line_end_ix) in line_ends.enumerate() {
+    for (row, line_end_ix) in (first_row..).zip(line_ends) {
+        if line_start_ix >= range_end {
+            break;
+        }
         let seg_start = range_start.max(line_start_ix);
         let seg_end = range_end.min(line_end_ix);
         if seg_start < seg_end {
@@ -1489,6 +1652,34 @@ fn range_rects(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paint_calendar_icon(origin: Point<Pixels>, color: Hsla, window: &mut Window) {
+    // Outer rounded calendar frame
+    let frame = Bounds::new(origin + point(px(0.), px(1.5)), size(px(11.5), px(10.5)));
+    window.paint_quad(PaintQuad {
+        bounds: frame,
+        corner_radii: Corners::all(px(2.5)),
+        background: transparent_black().into(),
+        border_widths: Edges::all(px(1.2)),
+        border_color: color,
+        border_style: BorderStyle::Solid,
+    });
+    // Header divider bar
+    window.paint_quad(fill(
+        Bounds::new(origin + point(px(1.), px(4.8)), size(px(9.5), px(1.1))),
+        color,
+    ));
+    // Left & right top rings
+    for dx in [2.6, 7.6] {
+        window.paint_quad(PaintQuad {
+            corner_radii: Corners::all(px(0.6)),
+            ..fill(
+                Bounds::new(origin + point(px(dx), px(0.)), size(px(1.3), px(2.8))),
+                color,
+            )
+        });
+    }
+}
+
 fn paint_range_rects(
     wrapped: &WrappedLine,
     range: Range<usize>,

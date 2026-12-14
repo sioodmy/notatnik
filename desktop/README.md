@@ -1,4 +1,4 @@
-# Notatnik — Linux i Windows
+# Sputnik — Linux i Windows
 
 Natywna aplikacja Rust/GPUI. Nie wymaga przeglądarki, konta ani połączenia
 sieciowego do pracy lokalnej. `desktop/` jest samodzielnym pakietem; potrzebuje
@@ -12,22 +12,20 @@ są sterownik graficzny z obsługą Vulkan, Wayland lub X11, fontconfig, xkbcomm
 ALSA oraz portal plików XDG. Listę pakietów dla Ubuntu zawiera
 [workflow](../.github/workflows/desktop.yml).
 
-Przy budowaniu ze źródeł kartka potrzebuje Node 22 i Pythona z PySide6 oraz
-SymPy. W `nix-shell` te zależności są dostępne. W pozostałych środowiskach
-zainstaluj `python -m pip install -r sheet/requirements.txt` w środowisku
-wirtualnym. Możesz wskazać interpreter przez `NOTATNIK_SHEET_PYTHON`.
+Do obliczeń matematycznych i lokalnego OCR pisma odręcznego kartka korzysta
+opcjonalnie z Pythona z pakietem SymPy (`sheet/requirements.txt`). W `nix-shell`
+ta zależność jest dostępna od razu. Możesz wskazać interpreter przez
+`NOTATNIK_SHEET_PYTHON`.
 
 W katalogu `desktop/`:
 
 ```sh
-npm --prefix sheet ci
-npm --prefix sheet run build
 cargo check --locked --all-targets -j 2
 cargo run --locked --release -j 2
 ```
 
-Wydanie z CI zawiera edytor kartki w podkatalogu `sheet/`. Rozpakuj całe archiwum i uruchom `notatnik-desktop` (Linux) lub
-`notatnik-desktop.exe` (Windows). Dane lokalne trafiają do katalogu danych
+Wydanie z CI zawiera edytor kartki w podkatalogu `sheet/`. Rozpakuj całe archiwum i uruchom `sputnik-desktop` (Linux) lub
+`sputnik-desktop.exe` (Windows). Dane lokalne trafiają do katalogu danych
 użytkownika: `$XDG_DATA_HOME/notatnik` (domyślnie `~/.local/share/notatnik`)
 lub `%LOCALAPPDATA%\Notatnik\data`. Do przenoszenia używaj kopii JSON w
 Ustawieniach. Zwykłe notatki w kopii można odczytać bez hasła; sejf pozostaje
@@ -63,6 +61,19 @@ zaszyfrowany. Import dodaje oddzielne notatniki i przywraca preferencje.
 - **Magiczny ołówek (GLM-OCR)** na Kartce również automatycznie korzysta z
   `mlx-omarchy` na GPU (`mlx-community/GLM-OCR-4bit`, ~1,2 GB) z pełnym
   fallbackiem na wbudowany `llama-server` (`NOTATNIK_OCR_BACKEND=mlx|llama`).
+- Edytor automatycznie poprawia wybrane polskie literówki po wpisaniu spacji
+  lub interpunkcji. Oczywiste znaki przestankowe koryguje też po krótkiej pauzie.
+  Następny Backspace przywraca poprzedni zapis. Kliknięcie
+  podkreślenia pokazuje korektę lub synonimy odmienione do zdania.
+- Bielik 1.5B pobiera się przy edycji polskiego tekstu. Na komputerze
+  z `mlx-omarchy` domyślnie działa wariant MLX 4-bit (~1,13 GB). Wariant
+  Q4_K_M (~973 MB) działa przez llama.cpp, gdy runtime MLX nie jest dostępny.
+  Przyciskiem × w prawym dolnym rogu można wstrzymać pobieranie. Po załadowaniu
+  modelu pojawia się okrągły przycisk. Kliknięcie wyłącza Bielika do końca
+  sesji. Model zwalnia pamięć po bezczynności.
+  W dłuższym polskim dyktowaniu gotowe korekty mogą trafić do wyniku Whispera
+  przy wstawianiu tekstu. Dane słownikowe działają również offline.
+  [Źródła i licencje](assets/proofreading/README.md).
 - Kliknij kłódkę notatnika i ustaw osobne hasło lub 6-cyfrowy PIN. Kłódka
   przy tytule notatki zmienia jej widoczność. Ukrycie notatki, przejście do
   innej aplikacji lub 5 minut bezczynności zamyka sejf. Nie można w ten sposób
@@ -70,71 +81,58 @@ zaszyfrowany. Import dodaje oddzielne notatniki i przywraca preferencje.
 
 ## Kartka
 
-W edytorze notatki wybierz **Kartka**. Otworzy się pełnoekranowe okno z kartką
-szerokości A4 przewijaną bez końca w dół (z opcjonalnym tłem: kropki, kratka,
-linie lub czysta strona oraz delikatnymi liniami podziału stron A4). Pióro jest
-od razu aktywne i obsługuje próbkowanie nacisku i pochylenia rysika, stabilizację
-pisma, końcówki (pióro, pióro wieczne, pędzel, zakreślacz), prostowanie linii po
-przytrzymaniu oraz odrzucanie dłoni. **Gumka** na pasku obsługuje tryb usuwania
-całych kresek z podglądem na żywo oraz tryb precyzyjny (rozcina kreskę w miejscu
-przejścia jak w Rnote), a także tylną końcówkę i przycisk boczny rysika Wacom.
-**Cofnij** i **Ponów** działają z paska, skrótami `Ctrl+Z` / `Ctrl+Shift+Z` /
-`Ctrl+Y` oraz stuknięciem dwoma lub trzema palcami. Pod **Dodaj** znajdziesz
-obliczenia, tekst, obrazy (lub wklejanie `Ctrl+V`), kształty, tło kartki i pełny
-pasek Excalidraw.
+W edytorze notatki wybierz **Kartka**. Otworzy się natywny, pełnoekranowy
+edytor GPUI z kartką szerokości A4 przewijaną bez końca w dół (z opcjonalnym
+tłem: kropki, kratka, linie lub czysta strona oraz delikatnymi liniami podziału
+stron A4). Pióro jest od razu aktywne i obsługuje próbkowanie nacisku,
+stabilizację pisma, końcówki (pióro, pióro wieczne, pędzel, zakreślacz) oraz
+prostowanie linii po przytrzymaniu lub z `Shift`. **Gumka** na doku obsługuje
+tryb usuwania całych kresek z podglądem na żywo oraz tryb precyzyjny (rozcina
+kreskę w miejscu przejścia). **Cofnij** i **Ponów** działają z paska oraz
+skrótami `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`. Pod przyciskiem **+** znajdziesz
+obliczenia, tekst, obrazy (lub wklejanie `Ctrl+V`), kształty, tło kartki i
+znaczniki spisu treści.
 
-**ƒx** na pasku (lub klawisz `M` / `=` albo przycisk **ƒ Oblicz**) pozwala pisać
-matematykę bezpośrednio na kartce — bez wyskakujących okien dialogowych. Wpisz
-naturalne wyrażenie w stylu WolframAlpha i naciśnij `Enter` (lub `Shift+Enter`,
-aby od razu wpisać kolejny wiersz pod spodem). Zmienne (`R = 4 kOhm`,
-`U = 12 V`), funkcje (`f(x) = 2x^2 + 3x`) i równania (`U = I * R`,
-`x^2 - 5x + 6 = 0`, `2x + y = 5, x - y = 1`, `y' = -2y`) są rozpoznawane
-automatycznie. Silnik SymPy automatycznie upraszcza jednostki SI i elektryczne
-(`12V / 4kOhm`, `47Ω + j*(2π*1kHz*10mH - 1/(2π*1kHz*1uF))`, `1kΩ || 500Ω`,
-`230 ∠ 30°`, `36 km/h in m/s`), liczy pochodne i całki (`d/dx sin(x)^2`,
-`int_0^3 x^2 dx`, `lim x->0 sin(x)/x`, `sum k=1..oo 1/k^2`, `laplace exp(-2t)`),
-macierze (`[[2,1],[1,2]]^-1`, `det [[2,1],[1,2]]`) i wykresy (`plot sin(x),
-cos(x) from -pi to pi`). Dwuklik w obliczenie edytuje je na miejscu. Przy
-zmianie wzoru oraz kończeniu edycji SymPy przelicza pola od góry (limit 15 s).
+**ƒx** na pasku (lub klawisz `M` / `=` albo wstawienie obliczenia) pozwala
+pisać matematykę bezpośrednio na kartce — bez wyskakujących okien dialogowych.
+Wpisz naturalne wyrażenie w stylu WolframAlpha i naciśnij `Enter` (lub
+`Shift+Enter`, aby od razu wpisać kolejny wiersz pod spodem). Zmienne
+(`R = 4 kOhm`, `U = 12 V`), funkcje (`f(x) = 2x^2 + 3x`) i równania
+(`U = I * R`, `x^2 - 5x + 6 = 0`, `2x + y = 5, x - y = 1`, `y' = -2y`) są
+rozpoznawane automatycznie. Silnik SymPy automatycznie upraszcza jednostki SI i
+elektryczne (`12V / 4kOhm`, `47Ω + j*(2π*1kHz*10mH - 1/(2π*1kHz*1uF))`,
+`1kΩ || 500Ω`, `230 ∠ 30°`, `36 km/h in m/s`), liczy pochodne i całki
+(`d/dx sin(x)^2`, `int_0^3 x^2 dx`, `lim x->0 sin(x)/x`, `sum k=1..oo 1/k^2`,
+`laplace exp(-2t)`), macierze (`[[2,1],[1,2]]^-1`, `det [[2,1],[1,2]]`) i
+wykresy (`plot sin(x), cos(x) from -pi to pi`). Dwuklik w obliczenie edytuje je
+na miejscu. Przy zmianie wzoru oraz kończeniu edycji SymPy przelicza pola od
+góry (limit 15 s).
 
-### Magiczny ołówek (pismo odręczne → tekst i obliczenia)
+### Magiczny ołówek (lasso OCR: zakreśl pismo → tekst lub obliczenia)
 
-Ikona **Magicznego ołówka** obok pióra w doku (skrót `K` lub `Ctrl+Shift+O`)
-uruchamia wbudowany model [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR)
-bez żadnych wyskakujących okien opcji. Do rozpoznawania trafiają wyłącznie
-kreski napisane Magicznym ołówkiem — zwykłe pióro pozostaje czystym rysunkiem.
+Pisanie odręczne odbywa się zawsze zwykłym piórem. Ikona **Magicznego ołówka**
+obok pióra w doku (skrót `K` lub `Ctrl+Shift+O`) uruchamia tryb lassa OCR:
+zakreśl pętlą dowolne napisane wcześniej fragmenty (tekst albo wzór), aby
+przekazać je do wbudowanego modelu [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR).
 Silnik startuje sam w tle (~1,4 GB wagi do `~/.cache/notatnik/models/glm-ocr`),
 a po 8 minutach bezczynności automatycznie zwalnia pamięć RAM.
 
-- Możesz pisać bez przerwy. Każda linia lub blok (ułamek, całka z granicami,
-  macierz, układ równań) jest rozpoznawany osobno, gdy przestaniesz go
-  dotykać. Gdy zaczniesz pisać w innym miejscu, poprzedni blok zamienia się od
-  razu. Zakreślacz, wyprostowane linie i duże szkice nie są zamieniane.
-- Rozpoznane obliczenia trafiają do silnika SymPy razem ze zmiennymi
+- Rozpoznany tekst zastępuje zakreślone kreski odręcznym krojem pisma
+  (`Kalam`), a rozpoznane wzory trafiają do silnika SymPy razem ze zmiennymi
   zdefiniowanymi wyżej na kartce (`R = 4 kΩ`, potem odręczne `U = I·R`).
-  Otwarte `12V / 4kΩ =` liczy wynik. Dopisanie `in mA` obok bloku przelicza
-  jednostkę. „Etykieta: wzór” rozdziela się na tekst i blok obliczeń. Blok
-  wyrównuje się do kolumny wzorów lub tekstu powyżej, a tekst w prostokącie
-  ląduje na środku ramki.
 - Polski tekst przechodzi lokalną korektę typowych pomyłek liter i znaków
   diakrytycznych na podstawie [listy słów KWJP100](sheet/ocr_data/README.md).
   Gdy aplikacja nie może odczytać wzoru, zachowuje odręczne kreski.
-- Zamiana jest animowana. Dopisanie kreski przy rozpoznawanym bloku, gumka lub
-  `Esc` przerywa ją bez zmian w piśmie. Jedno `Ctrl+Z` (albo **Cofnij** w
-  powiadomieniu) przywraca wszystkie kreski bloku, a cofnięte pismo nie jest
-  zamieniane ponownie. `Ctrl+Shift+O` rozpoznaje zaznaczone kreski lub
-  przełącza OCR.
-- Na laptopach z ≤ 12 GB RAM model liczy na rdzeniach wydajnościowych CPU
-  (np. 4 rdzenie Firestorm w M1: ok. 0,4–0,8 s na linię) i nie wymaga osobnej
-  karty graficznej.
+- `Esc` przerywa aktywne rozpoznawanie bez zmian w piśmie. Jedno `Ctrl+Z`
+  (albo **Cofnij** w powiadomieniu) przywraca wszystkie zakreślone kreski.
 
 **Gotowe** przenosi kartkę do szkicu notatki. Podczas pracy edytor przekazuje
 zmienioną scenę i jej podgląd do otwartego szkicu co pięć sekund. Zamknięcie
-notatki zapisuje ją zwykłą ścieżką Notatnika. Edytowalna scena i obrazy
+notatki zapisuje ją zwykłą ścieżką Sputnika. Edytowalna scena i obrazy
 kolejnych stron podlegają temu samemu limitowi multimediów, szyfrowaniu,
 synchronizacji i eksportowi co pozostałe załączniki. Telefon wyświetla
 strony pionowo w trybie odczytu. Do synchronizacji kartek potrzebna jest
-wersja Notatnika z obsługą tego rodzaju załącznika na obu urządzeniach.
+wersja Sputnika z obsługą tego rodzaju załącznika na obu urządzeniach.
 
 ## Połączenie dwóch urządzeń
 
@@ -147,7 +145,7 @@ wersja Notatnika z obsługą tego rodzaju załącznika na obu urządzeniach.
 3. Wybierz „Tylko odczyt” lub „Z edycją”, skopiuj prywatny kod i przekaż go
    wyłącznie zaufanej osobie. Kod zapewnia dostęp do **całego notatnika**,
    ale nie zawiera hasła do sejfu. Nie publikuj go i usuń z historii schowka.
-4. Na drugim urządzeniu wybierz „Dołącz z kodem” i wklej kod. Notatnik
+4. Na drugim urządzeniu wybierz „Dołącz z kodem” i wklej kod. Sputnik
    zostanie pobrany przez bezpośrednie szyfrowane połączenie. Obie aplikacje
    muszą działać w czasie wymiany. W razie problemu sprawdź adres, łączność
    i zezwolenie zapory dla wybranego portu wyłącznie w zaufanej sieci.

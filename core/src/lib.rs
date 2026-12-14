@@ -757,7 +757,7 @@ impl Engine {
             }
             Import { json } => {
                 let backup: Backup =
-                    serde_json::from_str(&json).map_err(|_| anyhow!("Invalid Notatnik backup"))?;
+                    serde_json::from_str(&json).map_err(|_| anyhow!("Invalid Sputnik backup"))?;
                 ensure!(
                     backup.version == 1 && !backup.books.is_empty(),
                     "Unsupported backup"

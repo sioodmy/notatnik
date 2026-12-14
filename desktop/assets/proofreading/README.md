@@ -1,0 +1,13 @@
+# Dane polskiej korekty
+
+- Fleksja i rozpoznawanie form pochodzą z danych Morfeusza 2 / SGJP
+  `pl.sgjp.sgjp-2026.12.14` ([źródło](https://download.sgjp.pl/morfeusz/current/), [licencja](SGJP-LICENSE.txt)).
+- Grupy synonimów i glosy pochodzą ze Słowosieci 5.0 (Politechnika Wrocławska),
+  z eksportu WN-LMF z 28.10.2026 ([źródło](https://hdl.handle.net/11321/1019),
+  [licencja](plWordNet-LICENSE.txt)).
+- Ranking i autokorekta używają liczby wystąpień form z KWJP100
+  (Instytut Podstaw Informatyki PAN, CC BY 4.0).
+  [Źródło i atrybucja](../../sheet/ocr_data/README.md).
+
+Tabele zawierają wybrane jednowyrazowe hasła oraz ich formy. Generuje je
+`python3 desktop/scripts/proofreading-data.py SGJP.tsv.gz Słowosieć.xml.gz desktop/sheet/ocr_data/kwjp-words.tsv.gz`.

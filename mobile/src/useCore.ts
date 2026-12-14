@@ -12,7 +12,7 @@ function explain(op: Command['op'], english: boolean) {
     case 'sync': return t('Otwórz obie aplikacje. Sprawdź sieć i ważność zaproszenia, a następnie ponów.', 'Keep both apps open, check your network and invitation, then retry.');
     case 'unlock': return t('Sprawdź hasło lub PIN i spróbuj ponownie.', 'Check your password or PIN and try again.');
     case 'protect': return t('Odblokuj notatnik i sprawdź, czy masz aktualną wersję notatki.', 'Unlock the notebook and make sure the note is up to date.');
-    case 'import': return t('Sprawdź, czy to poprawna kopia JSON z Notatnika i czy urządzenie ma wolne miejsce.', 'Check that this is a valid Notatnik JSON backup and the device has free space.');
+    case 'import': return t('Sprawdź, czy to poprawna kopia JSON z Sputnika i czy urządzenie ma wolne miejsce.', 'Check that this is a valid Sputnik JSON backup and the device has free space.');
     case 'saveNote': return t('Nie zapisano zmian. Sprawdź limit mediów (24 MiB na notatnik), wolne miejsce i wersję notatki. Twój szkic pozostaje w edytorze.', 'Could not save. Check the 24 MiB notebook media limit, free space and note revision. The draft is still in the editor.');
     default: return t('Sprawdź dostęp do notatnika, wolne miejsce i spróbuj ponownie.', 'Check notebook access and free space, then try again.');
   }

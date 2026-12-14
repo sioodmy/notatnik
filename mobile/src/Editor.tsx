@@ -18,6 +18,7 @@ import {
   type TextInputSelectionChangeEventData,
   type TextStyle,
 } from 'react-native';
+import { useKeyboardState } from 'react-native-keyboard-controller';
 import { Playback } from './Audio';
 import { DateSheet } from './Calendar';
 import type { Tag } from './dates';
@@ -32,7 +33,6 @@ import {
   applyVisibleEdit,
   cleanMarks,
   dateAtSelection,
-  formatDatePill,
   insertRichTextAt,
   mapRawColumnToVisible,
   marksAtSelection,
@@ -52,7 +52,7 @@ import {
   type TextBlock,
 } from './richText';
 import { caret, toggleTask, type Range } from './text';
-import { Action, Button, Field, Icon, Layer, Sheet, Txt, styles, useBack, useUI } from './ui';
+import { Action, Button, Field, Icon, Layer, Sheet, Txt, pageInset, styles, typeface, useBack, useUI } from './ui';
 import { useVoiceCapture } from './VoiceCapture';
 
 export type Session = {
@@ -136,7 +136,7 @@ const BlockRow = memo(function BlockRow({
       <View
         ref={node => registerRow(block.id, node)}
         onLayout={onRowLayout}
-        style={{ marginVertical: 10, backgroundColor: highlighted ? c.tint : undefined, borderRadius: 12 }}>
+        style={{ marginVertical: 9, backgroundColor: highlighted ? c.tint : undefined, borderRadius: 14 }}>
         <MediaBlock
           block={media}
           showStory={showStory}
@@ -147,9 +147,8 @@ const BlockRow = memo(function BlockRow({
         />
         {!readOnly && media.kind !== 'sheet' && (
           <View style={[styles.row, { justifyContent: 'flex-end', marginTop: 4 }]}>
-            {media.kind === 'album' && onEditAlbum && (
-              <Button icon="pencil-outline" quiet label={t('Edytuj album', 'Edit album')} onPress={() => onEditAlbum(media)} />
-            )}
+            {media.kind === 'album' && onEditAlbum && <Action icon="pencil-outline"
+              label={t('Edytuj album', 'Edit album')} onPress={() => onEditAlbum(media)} color={c.dim} size={19} />}
             {onRemoveMedia && (
               <Action icon="trash-outline" label={t('Usuń załącznik', 'Remove attachment')} onPress={() => onRemoveMedia(media)} color={c.dim} />
             )}
@@ -181,11 +180,12 @@ const BlockRow = memo(function BlockRow({
   const { spans } = projectBlock(block.runs, language);
 
   const baseTextStyle: TextStyle = {
-    color: done ? c.dim : c.ink,
-    fontSize: isHeading ? 22 : 18,
-    lineHeight: isHeading ? 30 : 27,
-    fontWeight: isHeading ? '700' : '400',
-    letterSpacing: isHeading ? -0.4 : -0.2,
+    color: done ? c.dim : isHeading ? c.ink : c.copy,
+    fontSize: isHeading ? 21 : 17,
+    lineHeight: isHeading ? 29 : 27,
+    ...typeface(isHeading ? '700' : '400'),
+    letterSpacing: isHeading ? -0.65 : -0.25,
+    includeFontPadding: false,
     textDecorationLine: done ? 'line-through' : 'none',
   };
 
@@ -236,12 +236,12 @@ const BlockRow = memo(function BlockRow({
           accessibilityLabel={t('Zadanie', 'Task')}
           onPress={() => onToggleTaskBlock(block.id)}
           hitSlop={8}
-          style={{ paddingTop: 2, paddingRight: 1 }}>
-          <Icon name={done ? 'checkmark-circle' : 'ellipse-outline'} color={done ? c.accent : c.dim} size={23} />
+          style={[styles.center, { marginTop: 4, width: 20, height: 20, borderRadius: 10, borderWidth: 1.5, borderColor: done ? c.coral : `${c.dim}88`, backgroundColor: done ? c.coral : undefined }]}>
+          {done && <Icon name="checkmark" size={14} color="#fff" />}
         </Pressable>
       ) : isBullet ? (
-        <View style={{ width: 20, alignItems: 'center', paddingTop: 1 }}>
-          <Txt muted style={{ fontSize: 18, lineHeight: 27, fontWeight: '700' }}>•</Txt>
+        <View style={{ width: 18, alignItems: 'center' }}>
+          <Txt muted style={{ fontSize: 13, lineHeight: 27 }}>•</Txt>
         </View>
       ) : null}
       <TextInput
@@ -283,9 +283,9 @@ const BlockRow = memo(function BlockRow({
                     key={`${span.runIndex}:${span.start}`}
                     style={{
                       backgroundColor: selectedDateStart === span.start ? c.button : c.tint,
-                      color: selectedDateStart === span.start ? '#fff' : c.accent,
+                      color: selectedDateStart === span.start ? c.onButton : c.accent,
                       fontSize: isHeading ? 17 : 15,
-                      fontWeight: '600',
+                      ...typeface('600'),
                     }}>
                     {span.text}
                   </Text>
@@ -293,9 +293,8 @@ const BlockRow = memo(function BlockRow({
                   <Text
                     key={`${span.runIndex}:${span.start}`}
                     style={{
-                      color: done ? c.dim : c.ink,
-                      fontWeight: isHeading || span.marks?.bold ? '700' : '400',
-                      fontStyle: span.marks?.italic ? 'italic' : 'normal',
+                      color: done ? c.dim : isHeading || span.marks?.bold ? c.ink : c.copy,
+                      ...typeface(isHeading || span.marks?.bold ? '700' : '400', !!span.marks?.italic),
                       textDecorationLine: done || span.marks?.strike ? 'line-through' : 'none',
                     }}>
                     {span.text}
@@ -342,7 +341,10 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
   pendingMarksRef.current = pendingMarks;
 
   const [syncGens, setSyncGens] = useState<Record<string, number>>({});
-  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const keyboardHeight = useKeyboardState(state => state.height);
+  const keyboardVisible = keyboardHeight > 0;
+  const [editing, setEditing] = useState(!original && !book.readOnly);
+  const titleInputRef = useRef<TextInput>(null);
 
   const [tool, setTool] = useState<Tool>();
   const [finishPending, setFinishPending] = useState(false);
@@ -430,7 +432,7 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
         if (ch <= 0) return;
         row.measureInWindow((_rx, ry, _rw, rh) => {
           const listTop = cy + 8;
-          const listBottom = cy + ch - 32;
+          const listBottom = cy + ch - 10;
           const rowBottom = ry + rh;
           if (rowBottom > listBottom) {
             const delta = rowBottom - listBottom;
@@ -456,6 +458,7 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
   }, []);
 
   const focusBlock = useCallback((id: string, start: number, end = start) => {
+    setEditing(true);
     selectionsRef.current.set(id, { start, end });
     setFocusedBlockId(id);
     setActiveSelection({ start, end });
@@ -517,20 +520,20 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
   }, []);
 
   const endEdit = useCallback(() => {
+    titleInputRef.current?.blur();
+    inputRefs.current.forEach(input => input.blur());
     Keyboard.dismiss();
+    setEditing(false);
     setFocusedBlockId(undefined);
     setPendingMarks(undefined);
   }, []);
 
-  const handleKeyboardChange = useCallback((visible: boolean) => {
-    setKeyboardVisible(visible);
-    if (visible && focusedBlockIdRef.current) {
-      // Wait briefly for keyboard spacer + layout to settle, then scroll active line cleanly into view.
-      ensureBlockVisible(focusedBlockIdRef.current, Platform.OS === 'ios' ? 280 : 120);
-    }
-  }, [ensureBlockVisible]);
+  useEffect(() => {
+    if (keyboardHeight > 0 && !tool) ensureBlockVisible();
+  }, [keyboardHeight, tool, ensureBlockVisible]);
 
   const onFocusBlock = useCallback((id: string) => {
+    setEditing(true);
     setHighlight(undefined);
     setFocusedBlockId(id);
     setPendingMarks(undefined);
@@ -851,10 +854,14 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
     const res = insertRichTextAt(block, target.selection, text, language);
     const nextBlocks = [...currentBlocks];
     nextBlocks[index] = res.block;
+    selectionsRef.current.set(block.id, caret(res.caretOffset));
+    setFocusedBlockId(block.id);
+    setActiveSelection(caret(res.caretOffset));
+    setPendingMarks(undefined);
+    pendingFocusRef.current = { id: block.id, start: res.caretOffset, end: res.caretOffset };
     commitBlocks(nextBlocks);
     bumpSyncGen(block.id);
-    focusBlock(block.id, res.caretOffset);
-  }, [getActiveTarget, language, commitBlocks, bumpSyncGen, focusBlock]);
+  }, [getActiveTarget, language, commitBlocks, bumpSyncGen]);
 
   const handleConvertAudioToText = useCallback((media: Media) => {
     if (!media.transcript?.trim()) return;
@@ -1010,12 +1017,12 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
   }, [highlight, session.column, draft.body, language]);
 
   return (
-    <Layer keyboard={!tool} onKeyboardChange={handleKeyboardChange}>
-      <View style={[styles.row, { paddingHorizontal: 10, minHeight: 52, gap: 4 }]}>
-        <Action icon="chevron-back" label={t('Wróć', 'Back')} onPress={() => done()} disabled={saving} />
-        <Icon name={original?.hidden ? 'lock-closed' : 'book'} size={16} color={book.color} />
+    <Layer keyboard={!tool}>
+      <View style={styles.top}>
+        <Action icon="chevron-back" label={t('Wróć', 'Back')} onPress={() => done()} disabled={saving} size={20} color={c.dim} />
+        {original?.hidden && <Icon name="lock-closed-outline" size={15} color={c.dim} />}
         <Txt muted numberOfLines={1} style={[styles.grow, styles.small]}>
-          {book.name}{live && !book.readOnly ? t(' · Autozapis', ' · Autosave') : ''}
+          {book.name}
         </Txt>
         {dirty && !book.readOnly && (
           <Action label={t('Odrzuć zmiany', 'Discard changes')} icon="arrow-undo-outline" disabled={saving} onPress={discard} />
@@ -1054,19 +1061,20 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
           }}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="interactive"
-          contentContainerStyle={{ paddingHorizontal: 22, paddingTop: 14, paddingBottom: 120 }}
+          contentContainerStyle={{ paddingHorizontal: pageInset, paddingTop: 31, paddingBottom: editing ? 12 : 110 }}
           ListHeaderComponent={
-            <View style={[styles.row, { marginBottom: 18, alignItems: 'flex-start', backgroundColor: highlight === 0 ? c.tint : undefined, borderRadius: 10 }]}>
+            <View style={[styles.row, { marginBottom: 24, gap: 8, alignItems: 'flex-start', backgroundColor: highlight === 0 ? c.tint : undefined, borderRadius: 10 }]}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={t('Zmień emoji', 'Change emoji')}
                 disabled={readOnly}
-                style={[styles.center, { height: 46, minWidth: 36 }]}
+                style={[styles.center, { height: 42, minWidth: 37, marginLeft: -2 }]}
                 onPress={() => openTool({ type: 'emoji' })}>
-                {draft.emoji ? <Txt style={{ fontSize: 32 }}>{draft.emoji}</Txt> : <Icon name="happy-outline" color={c.dim} size={30} />}
+                {draft.emoji ? <Txt style={{ fontSize: 34, includeFontPadding: false }}>{draft.emoji}</Txt> : <Icon name="happy-outline" color={c.dim} size={28} />}
               </Pressable>
               <TextInput
-                style={[styles.title, styles.grow, { color: c.ink, paddingVertical: 3 }]}
+                ref={titleInputRef}
+                style={[styles.title, styles.grow, typeface('700'), { color: c.ink, paddingVertical: 0, lineHeight: 40, includeFontPadding: false }]}
                 placeholderTextColor={c.dim}
                 selectionColor={c.accent}
                 cursorColor={c.accent}
@@ -1078,7 +1086,7 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
                 submitBehavior="submit"
                 returnKeyType={Platform.OS === 'ios' ? 'default' : 'next'}
                 onChangeText={title => patch({ title: title.replace(/\n/g, ' ') })}
-                onFocus={() => { setFocusedBlockId(undefined); setHighlight(undefined); setPendingMarks(undefined); }}
+                onFocus={() => { setEditing(true); setFocusedBlockId(undefined); setHighlight(undefined); setPendingMarks(undefined); }}
                 onSubmitEditing={() => {
                   stopSeeking();
                   const current = blocksRef.current;
@@ -1152,125 +1160,116 @@ export function Editor({ remote, acknowledge, session, book, otherBytes, change,
         />
       </View>
 
-      {!book.readOnly && (
+      {!book.readOnly && editing && !tool && (
         <View
+          onLayout={voiceCapture.onToolbarLayout}
           pointerEvents={saving ? 'none' : 'auto'}
-          style={{
-            position: 'relative',
-            borderTopColor: c.line,
-            borderTopWidth: StyleSheet.hairlineWidth,
-            backgroundColor: c.paper,
-            overflow: 'visible',
-          }}>
-          <View
-            style={[
-              styles.row,
-              {
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                gap: 4,
-              },
-            ]}>
-            <ScrollView
-              horizontal
-              keyboardShouldPersistTaps="always"
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={[styles.row, { gap: 4, paddingRight: 6 }]}>
-              {activeDateSpan?.tag && (
-                <Button
-                  icon="calendar"
-                  active
-                  label={formatDatePill(activeDateSpan.tag, language).trim()}
-                  onPress={chooseDate}
-                  style={{ minHeight: 38, borderRadius: 12 }}
-                />
-              )}
-              <ToolbarToggle
-                active={activeBlock?.kind === 'task'}
-                icon={activeBlock?.kind === 'task' ? 'checkmark-circle' : 'checkmark-circle-outline'}
-                label={t('Zadanie', 'Task')}
-                onPress={() => applyBlockStyle('task')}
-              />
-              <ToolbarToggle
-                active={activeBlock?.kind === 'bullet'}
-                icon="list"
-                label={t('Lista', 'Bullets')}
-                onPress={() => applyBlockStyle('bullet')}
-              />
-              <ToolbarTextToggle
-                active={activeBlock?.kind === 'heading'}
-                label={t('Nagłówek', 'Heading')}
-                text="Aa"
-                textStyle={{ fontSize: 16, fontWeight: '700' }}
-                onPress={() => applyBlockStyle('heading')}
-              />
-              <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line, marginHorizontal: 2 }} />
-              <ToolbarTextToggle
-                active={!!activeMarks.bold}
-                label={t('Pogrubienie', 'Bold')}
-                text="B"
-                textStyle={{ fontSize: 18, fontWeight: '700' }}
-                onPress={() => applyInlineMark('bold')}
-              />
-              <ToolbarTextToggle
-                active={!!activeMarks.italic}
-                label={t('Kursywa', 'Italic')}
-                text="I"
-                textStyle={{ fontSize: 18, fontStyle: 'italic', fontWeight: '500' }}
-                onPress={() => applyInlineMark('italic')}
-              />
-              <ToolbarTextToggle
-                active={!!activeMarks.strike}
-                label={t('Przekreślenie', 'Strike')}
-                text="S"
-                textStyle={{ fontSize: 18, textDecorationLine: 'line-through' }}
-                onPress={() => applyInlineMark('strike')}
-              />
-              <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line, marginHorizontal: 2 }} />
-              <ToolbarToggle
-                active={!!activeDateSpan}
-                icon="calendar-outline"
-                label={t('Data', 'Date')}
-                onPress={chooseDate}
-              />
-              <ToolbarToggle
-                active={false}
-                icon="images-outline"
-                label={t('Album', 'Album')}
-                onPress={() => openTool({ type: 'album', target: getActiveTarget() })}
-              />
-            </ScrollView>
-            {/* Pinned right action area: Mic is outside ScrollView so left/right/up gestures never conflict! */}
-            <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line }} />
-            {voiceCapture.trigger}
+          style={[
+            styles.row, styles.capsule,
+            {
+              marginHorizontal: 12,
+              marginBottom: 8,
+              padding: 4,
+              gap: 0,
+              borderColor: c.line,
+              backgroundColor: c.sheet,
+            },
+          ]}>
+          <ScrollView
+            horizontal
+            keyboardShouldPersistTaps="always"
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={[styles.row, { gap: 0 }]}>
+            <ToolbarToggle
+              active={activeBlock?.kind === 'task'}
+              icon="list-checks"
+              label={t('Zadanie', 'Task')}
+              onPress={() => applyBlockStyle('task')}
+            />
+            <ToolbarToggle
+              active={activeBlock?.kind === 'bullet'}
+              icon="list"
+              label={t('Lista', 'Bullets')}
+              onPress={() => applyBlockStyle('bullet')}
+            />
+            <ToolbarToggle
+              active={activeBlock?.kind === 'heading'}
+              label={t('Nagłówek', 'Heading')}
+              icon="text-h-two"
+              onPress={() => applyBlockStyle('heading')}
+            />
+            <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line, marginHorizontal: 2 }} />
+            <ToolbarToggle
+              active={!!activeMarks.bold}
+              label={t('Pogrubienie', 'Bold')}
+              icon="text-b"
+              onPress={() => applyInlineMark('bold')}
+            />
+            <ToolbarToggle
+              active={!!activeMarks.italic}
+              label={t('Kursywa', 'Italic')}
+              icon="text-italic"
+              onPress={() => applyInlineMark('italic')}
+            />
+            <ToolbarToggle
+              active={!!activeMarks.strike}
+              label={t('Przekreślenie', 'Strike')}
+              icon="text-strikethrough"
+              onPress={() => applyInlineMark('strike')}
+            />
+            <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line, marginHorizontal: 2 }} />
+            <ToolbarToggle
+              active={!!activeDateSpan}
+              icon="calendar-clear-outline"
+              label={t('Data', 'Date')}
+              onPress={chooseDate}
+            />
             <ToolbarToggle
               active={false}
-              icon="document-text-outline"
-              label="PDF"
-              onPress={() => void attachPdf()}
+              icon="images-outline"
+              label={t('Album', 'Album')}
+              onPress={() => openTool({ type: 'album', target: getActiveTarget() })}
             />
-            {keyboardVisible && (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t('Ukryj klawiaturę', 'Dismiss keyboard')}
-                onPress={endEdit}
-                style={({ pressed }) => [
-                  styles.center,
-                  {
-                    width: 38,
-                    height: 38,
-                    borderRadius: 12,
-                    backgroundColor: c.wash,
-                    opacity: pressed ? 0.6 : 1,
-                  },
-                ]}>
-                <Icon name="chevron-down" size={20} color={c.ink} />
-              </Pressable>
-            )}
-          </View>
-          {voiceCapture.overlay}
+          </ScrollView>
+          {/* Pinned right action area: Mic is outside ScrollView so left/right/up gestures never conflict! */}
+          <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line }} />
+          {voiceCapture.trigger}
+          <ToolbarToggle
+            active={false}
+            icon="document-text-outline"
+            label="PDF"
+            onPress={() => void attachPdf()}
+          />
+          {keyboardVisible && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t('Ukryj klawiaturę', 'Dismiss keyboard')}
+              onPress={endEdit}
+              style={({ pressed }) => [
+                styles.center,
+                {
+                  width: 38,
+                  height: 38,
+                  borderRadius: 12,
+                  backgroundColor: c.wash,
+                  opacity: pressed ? 0.6 : 1,
+                },
+              ]}>
+              <Icon name="chevron-down" size={20} color={c.ink} />
+            </Pressable>
+          )}
         </View>
       )}
+
+      {!readOnly && !editing && !tool && !voiceCapture.active &&
+        <View style={[styles.row, styles.capsule, { position: 'absolute', bottom: 12, alignSelf: 'center', gap: 2, padding: 4, backgroundColor: c.sheet, borderColor: c.line }]}>
+          <Button icon="image-outline" quiet label={t('Album', 'Album')}
+            style={{ paddingHorizontal: 15, borderRadius: 22 }} onPress={() => openTool({ type: 'album', target: getActiveTarget() })} />
+          <Button icon="mic-outline" label={t('Nagraj', 'Record')}
+            style={{ paddingHorizontal: 15, borderRadius: 22 }} onPress={voiceCapture.startVoice} />
+        </View>}
+
+      {!book.readOnly && voiceCapture.overlay}
 
       {book.readOnly && <Txt muted style={{ textAlign: 'center', padding: 12 }}>{t('Tylko odczyt', 'Read only')}</Txt>}
       {tool?.type === 'date' && <DateSheet value={tool.tag} apply={applyDate} close={closeTool} />}
@@ -1323,50 +1322,14 @@ function ToolbarToggle({
       style={({ pressed }) => [
         styles.center,
         {
-          width: 40,
-          height: 38,
-          borderRadius: 11,
+          width: 34,
+          height: 42,
+          borderRadius: 20,
           backgroundColor: active ? c.tint : 'transparent',
           opacity: pressed ? 0.55 : 1,
         },
       ]}>
-      <Icon name={icon} color={active ? c.accent : c.ink} size={21} />
-    </Pressable>
-  );
-}
-
-function ToolbarTextToggle({
-  text,
-  label,
-  active,
-  textStyle,
-  onPress,
-}: {
-  text: string;
-  label: string;
-  active: boolean;
-  textStyle: TextStyle;
-  onPress: () => void;
-}) {
-  const { c } = useUI();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ selected: active }}
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.center,
-        {
-          minWidth: 38,
-          height: 38,
-          paddingHorizontal: 6,
-          borderRadius: 11,
-          backgroundColor: active ? c.tint : 'transparent',
-          opacity: pressed ? 0.55 : 1,
-        },
-      ]}>
-      <Txt style={[textStyle, { color: active ? c.accent : c.ink }]}>{text}</Txt>
+      <Icon name={icon} color={active ? c.accent : c.ink} size={20} />
     </Pressable>
   );
 }

@@ -1745,13 +1745,21 @@ def _finalize_value(value, input_tex, rhs_tex, imag_unit, name, is_assign, scope
     return entry
 
 
+def calculate_scoped(groups):
+    return [calculate(group) for group in groups]
+
+
 def main():
     if sys.platform.startswith("linux"):
         import resource
 
         resource.setrlimit(resource.RLIMIT_CPU, (14, 15))
         resource.setrlimit(resource.RLIMIT_AS, (768 << 20, 768 << 20))
-    print(json.dumps(calculate(json.load(sys.stdin)), ensure_ascii=True))
+    payload = json.load(sys.stdin)
+    if isinstance(payload, dict) and isinstance(payload.get("scopes"), list):
+        print(json.dumps(calculate_scoped(payload["scopes"]), ensure_ascii=True))
+    else:
+        print(json.dumps(calculate(payload), ensure_ascii=True))
 
 
 if __name__ == "__main__":

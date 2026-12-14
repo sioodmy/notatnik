@@ -66,7 +66,7 @@ impl Invite {
         let raw = text
             .trim()
             .strip_prefix(PREFIX)
-            .context("Not a Notatnik invitation")?;
+            .context("Not a Sputnik invitation")?;
         let invite: Self = serde_json::from_slice(&B64.decode(raw)?)?;
         transport::validate(invite.address)?;
         Ok(invite)

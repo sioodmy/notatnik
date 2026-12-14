@@ -1,6 +1,8 @@
+import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, Keyboard, Pressable, StyleSheet, View } from 'react-native';
+import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Playback } from './src/Audio';
 import { Calendar } from './src/Calendar';
@@ -14,13 +16,14 @@ import { PdfViewer } from './src/PdfViewer';
 import { Search } from './src/Search';
 import { toggleTask } from './src/text';
 import {
-  Action, Button, Icon, Preferences, ReducedMotion, Reveal, Row, Sheet, Txt, defaults, styles, useMotionPreference, useUI, type IconName,
+  Action, Button, Icon, Preferences, ReducedMotion, Reveal, Row, Sheet, Txt, defaults, dockClearance, pageInset, palettes, styles, useInterfaceFonts, useMotionPreference, useUI, type IconName,
 } from './src/ui';
 import { useCore } from './src/useCore';
 import { enqueueLazyVoiceNotes, onWhisperTranscript, releaseWhisper } from './src/whisperRuntime';
 
 export default function App() {
   const reduced = useMotionPreference();
+  const fontsReady = useInterfaceFonts();
   const [session, setSession] = useState<Session>();
   const [searching, search] = useState(false);
   const [panel, navigate] = useState<Panel>();
@@ -45,7 +48,7 @@ export default function App() {
   const settings = data?.settings ?? defaults;
   const en = settings.language === 'en';
   const dark = settings.theme === 'dark';
-  const paper = dark ? '#19191b' : settings.theme === 'rose' ? '#fff9fc' : '#fff';
+  const { paper } = palettes[settings.theme];
   const open = (target?: Session) => {
     select(undefined);
     navigate(undefined);
@@ -63,35 +66,37 @@ export default function App() {
     <Preferences.Provider value={settings}>
       <ReducedMotion.Provider value={reduced}>
         <Playback.Provider value={playback}>
-          <View style={[styles.grow, { backgroundColor: paper }]} onTouchStart={touch} onTouchMove={touch}>
-            <StatusBar style={story || dark ? 'light' : 'dark'} />
-            {failed ? <SafeAreaView style={[styles.grow, styles.center, styles.pad]}>
-              <Txt style={styles.heading}>{en ? 'Cannot open Notatnik' : 'Nie można otworzyć Notatnika'}</Txt>
-              <Txt muted style={[styles.pad, { textAlign: 'center' }]}>{en ? 'Use a native app build and check free storage.' : 'Użyj natywnej wersji aplikacji i sprawdź wolne miejsce.'}</Txt>
-              <Button label={en ? 'Try again' : 'Spróbuj ponownie'} onPress={lock} solid />
-            </SafeAreaView> : !data ? <ActivityIndicator style={styles.grow} /> : <>
-              <Workspace data={data} core={core} panel={panel} close={close} navigate={next => {
-                select(undefined);
-                navigate(next);
-              }} searching={searching} search={value => { select(undefined); search(value); }}
-                session={session} acknowledge={acknowledge} change={updated => { touch(); setSession(updated); }} edit={open} resume={note => {
-                  const pending = privateDraft.current;
-                  if (note.hidden && pending?.draft.id === note.id && pending.draft.bookId === note.bookId) {
-                    privateDraft.current = undefined;
-                    return pending;
-                  }
-                }}
-                showStory={(album, start) => { select(undefined); setStory({ album, start }); }} />
-              {story?.album.kind === 'sheet'
-                ? <SheetPreview sheet={story.album} close={() => setStory(undefined)} />
-                : story?.album.kind === 'pdf'
-                  ? <PdfViewer pdf={story.album} initialPage={story.start + 1} close={() => setStory(undefined)} />
-                  : story && <Story album={story.album} start={story.start} close={() => setStory(undefined)} />}
-            </>}
-            {covered && <View accessibilityViewIsModal style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: paper }]}>
-              <Icon name="lock-closed-outline" size={42} />
-            </View>}
-          </View>
+          <KeyboardProvider navigationBarTranslucent statusBarTranslucent preserveEdgeToEdge preload={false}>
+            <View style={[styles.grow, { backgroundColor: paper }]} onTouchStart={touch} onTouchMove={touch}>
+              <StatusBar style={story || dark ? 'light' : 'dark'} />
+              {failed ? <SafeAreaView style={[styles.grow, styles.center, styles.pad]}>
+                <Txt style={styles.heading}>{en ? 'Cannot open Sputnik' : 'Nie można otworzyć Sputnika'}</Txt>
+                <Txt muted style={[styles.pad, { textAlign: 'center' }]}>{en ? 'Use a native app build and check free storage.' : 'Użyj natywnej wersji aplikacji i sprawdź wolne miejsce.'}</Txt>
+                <Button label={en ? 'Try again' : 'Spróbuj ponownie'} onPress={lock} solid />
+              </SafeAreaView> : !data || !fontsReady ? <ActivityIndicator style={styles.grow} /> : <>
+                <Workspace data={data} core={core} panel={panel} close={close} navigate={next => {
+                  select(undefined);
+                  navigate(next);
+                }} searching={searching} search={value => { select(undefined); search(value); }}
+                  session={session} acknowledge={acknowledge} change={updated => { touch(); setSession(updated); }} edit={open} resume={note => {
+                    const pending = privateDraft.current;
+                    if (note.hidden && pending?.draft.id === note.id && pending.draft.bookId === note.bookId) {
+                      privateDraft.current = undefined;
+                      return pending;
+                    }
+                  }}
+                  showStory={(album, start) => { select(undefined); setStory({ album, start }); }} />
+                {story?.album.kind === 'sheet'
+                  ? <SheetPreview sheet={story.album} close={() => setStory(undefined)} />
+                  : story?.album.kind === 'pdf'
+                    ? <PdfViewer pdf={story.album} initialPage={story.start + 1} close={() => setStory(undefined)} />
+                    : story && <Story album={story.album} start={story.start} close={() => setStory(undefined)} />}
+              </>}
+              {covered && <View accessibilityViewIsModal style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: paper }]}>
+                <Icon name="lock-closed-outline" size={42} />
+              </View>}
+            </View>
+          </KeyboardProvider>
         </Playback.Provider>
       </ReducedMotion.Provider>
     </Preferences.Provider>
@@ -177,48 +182,52 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
   return <>
     <SafeAreaView style={styles.grow} accessibilityElementsHidden={!!(session || searching || panel)} importantForAccessibility={session || searching || panel ? 'no-hide-descendants' : 'auto'}>
       <View style={[styles.pane, styles.grow]}>
-        <View style={[styles.row, { paddingHorizontal: 14, paddingTop: 6, gap: 2 }]}>
-          <Button label={t('Biblioteka', 'Library')} icon="library-outline" onPress={() => navigate({ kind: 'library' })} />
-          <View style={styles.grow} />
-          {book && !calendar && <Action icon={book.connected ? 'sync-circle-outline' : 'share-social-outline'}
-            color={book.connected ? c.accent : c.dim} label={t('Urządzenia', 'Devices')} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />}
+        <View style={styles.top}>
+          <Action icon="sidebar" label={t('Biblioteka', 'Library')} onPress={() => navigate({ kind: 'library' })} size={24} />
+          {calendar ? <Txt numberOfLines={1} accessibilityRole="header" style={[styles.heading, styles.grow]}>{section}</Txt> :
+            <Pressable accessibilityRole="button" onPress={() => navigate({ kind: 'library' })}
+              style={[styles.row, styles.grow, { gap: 6, minHeight: 44 }]}>
+              <Txt numberOfLines={1} style={[styles.heading, { flexShrink: 1 }]}>{section}</Txt>
+              <Icon name="chevron-down" color={c.dim} size={13} />
+            </Pressable>}
           {(!locked || (book && !calendar && (!book.readOnly || book.protected))) && <Action
-            icon={locked ? 'lock-closed-outline' : 'lock-open'} color={locked ? c.dim : c.accent}
+            icon={locked ? 'lock-closed-outline' : 'lock-open-outline'} color={locked ? c.ink : c.accent}
             label={locked ? t('Odblokuj prywatne', 'Unlock private notes') : t('Zablokuj prywatne', 'Lock private notes')}
             onPress={() => { if (!locked) lock(); else if (book) navigate({ kind: 'unlock', bookId: book.id }); }} />}
+          {book && !calendar && <Action icon={book.connected ? 'sync-outline' : 'share-outline'}
+            color={book.connected ? c.accent : c.ink} label={t('Urządzenia', 'Devices')} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />}
+          {calendar && <Action icon="create-outline" label={t('Nowa notatka', 'New note')} onPress={add} />}
         </View>
-        <View style={[styles.row, { paddingHorizontal: 22, paddingTop: 8, paddingBottom: 10 }]}>
-          {!calendar && book && <View style={{ width: 6, height: 29, borderRadius: 3, backgroundColor: book.color }} />}
-          <Txt numberOfLines={2} style={[styles.title, styles.grow]}>{section}</Txt>
-          {book?.readOnly && !calendar && <Txt muted style={styles.small}>{t('Tylko odczyt', 'Read only')}</Txt>}
-        </View>
+        {book?.readOnly && !calendar && <Txt muted style={[styles.small, { paddingHorizontal: pageInset }]}>{t('Tylko odczyt', 'Read only')}</Txt>}
         {book && syncErrors.includes(book.id) && !calendar && <Button icon="sync-outline" active
           label={t('Brak połączenia · ponów', 'Offline · retry')} onPress={refresh} disabled={refreshing} style={{ marginHorizontal: 20 }} />}
         {calendar ? <Reveal style={{ flex: 1 }}><Calendar notes={notes} open={open} /></Reveal>
           : <Reveal key={book?.id ?? 'all'} style={{ flex: 1 }}>
-            <FlatList ref={list} data={shown} keyExtractor={note => note.id} contentContainerStyle={{ paddingHorizontal: 22, flexGrow: 1, paddingBottom: 24 }}
+            <FlatList ref={list} data={shown} keyExtractor={note => note.id} contentContainerStyle={{ paddingHorizontal: pageInset, flexGrow: 1, paddingBottom: dockClearance }}
               refreshing={refreshing} onRefresh={refresh} initialNumToRender={5} maxToRenderPerBatch={4} windowSize={5}
-              ListEmptyComponent={<View style={[styles.grow, styles.center, { gap: 16, paddingVertical: 44 }]}>
-                <View style={[styles.center, { width: 80, height: 80, backgroundColor: c.tint, borderRadius: 26, transform: [{ rotate: '-6deg' }] }]}>
-                  <Icon name="reader-outline" color={c.accent} size={40} />
-                </View>
-                <Txt style={styles.heading}>{t('Tu pojawią się notatki', 'Your notes will appear here')}</Txt>
-                {!book?.readOnly && <Button label={t('Napisz pierwszą notatkę', 'Write your first note')} icon="create-outline" onPress={add} />}
+              ListEmptyComponent={<View style={[styles.center, { paddingVertical: 58 }]}>
+                <Txt muted>{t('Tutaj jest jeszcze pusto.', 'No notes here yet.')}</Txt>
+                {!book?.readOnly && <Button label={t('Napisz pierwszą notatkę', 'Write your first note')} onPress={add} />}
               </View>}
-              renderItem={({ item }) => {
+              renderItem={({ item, index }) => {
                 const owner = book ?? books.find(b => b.id === item.bookId);
-                return owner ? <Preview note={item} book={owner} showBook={!book} open={() => open(item)}
+                return owner ? <Preview note={item} book={owner} first={index === 0} showBook={!book} open={() => open(item)}
                   menu={() => navigate({ kind: 'note', id: item.id })} showStory={showStory}
                   toggle={index => void mutate(saveCommand({ ...item, body: toggleTask(item.body, index) }))}
                   onConvertAudioToText={media => void mutate({ op: 'convertAudioToText', noteId: item.id, mediaId: media.id })}
                   onSetAudioPolicy={(media, policy) => void mutate({ op: 'setAudioPolicy', noteId: item.id, mediaId: media.id, policy })} /> : null;
               }} />
           </Reveal>}
-        <View style={[styles.row, { paddingHorizontal: 14, paddingVertical: 8, justifyContent: 'space-between', borderTopWidth: StyleSheet.hairlineWidth, borderColor: c.line }]}>
-          <Tab label={t('Notatki', 'Notes')} icon="reader-outline" active={mode === 'notes'} onPress={() => mode !== 'notes' ? setMode('notes') : list.current?.scrollToOffset({ offset: 0 })} />
-          <Tab label={t('Kalendarz', 'Calendar')} icon="calendar-outline" active={calendar} onPress={() => setMode('calendar')} />
-          <Tab label={t('Szukaj', 'Search')} icon="search-outline" onPress={() => search(true)} />
-          <Action icon="add" size={28} label={t('Nowa notatka', 'New note')} color="#fff" onPress={add} style={{ width: 46, height: 46, borderRadius: 16, backgroundColor: c.button }} />
+        <View pointerEvents="box-none" style={[styles.row, { position: 'absolute', left: 0, right: 0, bottom: 0, paddingHorizontal: 22, paddingTop: 24, paddingBottom: 12, justifyContent: 'center', gap: 12 }]}>
+          <LinearGradient pointerEvents="none" colors={[`${c.paper}00`, c.paper]} locations={[0, 0.62]} style={StyleSheet.absoluteFill} />
+          <View style={[styles.row, styles.capsule, { gap: 0, flex: calendar ? 1 : undefined, flexShrink: 1, borderColor: c.line, backgroundColor: c.sheet }]}>
+            <DockButton fill={calendar} label={t('Szukaj', 'Search')} icon="search-outline" onPress={() => search(true)} />
+            <View style={{ width: StyleSheet.hairlineWidth, height: 20, backgroundColor: c.line }} />
+            <DockButton fill={calendar} label={calendar ? t('Notatki', 'Notes') : t('Kalendarz', 'Calendar')}
+              icon={calendar ? 'albums-outline' : 'calendar-clear-outline'} onPress={() => setMode(calendar ? 'notes' : 'calendar')} />
+          </View>
+          {!calendar && <Action icon="create-outline" size={25} label={t('Nowa notatka', 'New note')} color={c.onButton} onPress={add}
+            style={{ ...styles.capsule, marginLeft: 'auto', width: 54, height: 54, borderColor: c.line, backgroundColor: c.button }} />}
         </View>
       </View>
     </SafeAreaView>
@@ -242,11 +251,11 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
   </>;
 }
 
-function Tab({ icon, label, active, onPress }: { icon: IconName; label: string; active?: boolean; onPress: () => void }) {
+function DockButton({ icon, label, fill, onPress }: { icon: IconName; label: string; fill: boolean; onPress: () => void }) {
   const { c } = useUI();
-  const color = active ? c.accent : c.dim;
-  return <Pressable onPress={onPress} accessibilityRole="tab" accessibilityState={{ selected: active }} style={[styles.center, { minHeight: 50, minWidth: 52, gap: 3 }]}>
-    <Icon name={icon} color={color} size={23} />
-    <Txt style={{ color, fontSize: 12, fontWeight: '500' }}>{label}</Txt>
+  return <Pressable onPress={onPress} accessibilityRole="button"
+    style={({ pressed }) => [styles.row, styles.center, { flex: fill ? 1 : undefined, flexShrink: 1, minHeight: 52, paddingHorizontal: 16, gap: 8, borderRadius: 26, backgroundColor: pressed ? c.wash : undefined }]}>
+    <Icon name={icon} size={21} />
+    <Txt style={{ fontWeight: '500', flexShrink: 1 }}>{label}</Txt>
   </Pressable>;
 }

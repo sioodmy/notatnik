@@ -109,8 +109,8 @@ def _pick_free_port():
 
 def _run_sandboxed_math(lines):
     """Run math_engine.py inside an isolated short-lived subprocess with CPU/RAM limits."""
-    host_script = Path(__file__).resolve().parent / "host.py"
-    args = [sys.executable] + ([] if getattr(sys, "frozen", False) else [str(host_script)]) + ["--math"]
+    math_script = Path(__file__).resolve().parent / "math_engine.py"
+    args = [sys.executable, str(math_script)]
     try:
         res = subprocess.run(
             args,
@@ -297,7 +297,7 @@ class OcrManager:
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_suffix(dest.suffix + ".part")
         existing = part.stat().st_size if part.is_file() else 0
-        headers = {"User-Agent": "Notatnik-GLM-OCR/1.0"}
+        headers = {"User-Agent": "Sputnik-GLM-OCR/1.0"}
         if existing > 0:
             headers["Range"] = f"bytes={existing}-"
         req = urllib.request.Request(url, headers=headers)

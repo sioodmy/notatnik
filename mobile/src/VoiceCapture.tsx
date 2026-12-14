@@ -19,6 +19,7 @@ import {
   StyleSheet,
   Vibration,
   View,
+  type LayoutChangeEvent,
 } from 'react-native';
 import { readAudio, removeCached } from './files';
 import type { Media } from './model';
@@ -30,17 +31,10 @@ export type CaptureMode = 'voice' | 'dictate';
 type Phase = 'idle' | 'picker' | 'holding' | 'locked' | 'finishing' | 'transcribing';
 
 const HOLD_DELAY_MS = 145;
-const LOCK_DRAG_Y = 72;
-const MODE_DRAG_X = 26;
+const LOCK_DRAG_Y = 70;
+const MODE_LEFT_X = -24;
+const MODE_RIGHT_X = -4;
 const BAR_COUNT = 12;
-
-function hapticTick(pattern: number | number[] = 12) {
-  try {
-    Vibration.vibrate(pattern);
-  } catch {
-    // Ignore on platforms without vibrator permission
-  }
-}
 
 export type VoiceCaptureProps = {
   disabled?: boolean;
@@ -52,11 +46,11 @@ export type VoiceCaptureProps = {
 
 /**
  * Apple-grade morphing microphone control for the mobile editor toolbar.
- * - Quick tap: morphs open a 2-option floating capsule (Voice Note vs Dictation + Attach audio file).
+ * - Quick tap: morphs open a minimalist 2-option floating capsule (Voice Note / Dictation / Attach).
  * - Press & hold: immediately starts recording with sound-reactive waveform & floating orb.
  *   - Slide LEFT: switches to Dictation (speech -> text + auto date tags).
- *   - Slide RIGHT: switches to Voice Note (compressed audio + transcript).
- *   - Slide UP into the floating Padlock: locks recording hands-free (ideal for lectures).
+ *   - Slide RIGHT: switches back to Voice Note (compressed audio + transcript).
+ *   - Slide UP into the floating Padlock: locks recording hands-free.
  *   - Release without lock: finishes immediately.
  */
 export function useVoiceCapture({
@@ -71,8 +65,6 @@ export function useVoiceCapture({
   const dictateAccent = dark ? '#88a4ff' : '#4a66e0';
   const dictateTint = dark ? '#222a47' : '#edf1ff';
 
-  // Mono 22.05 kHz AAC @ 24 kbps (~180 KB/min = 10.8 MB/hr). Recordings >= 5 min get
-  // further crushed to 16 kHz @ 12-16 kbps (~5.4-7.2 MB/hr) on finish.
   const recorder = useAudioRecorder({
     ...RecordingPresets.HIGH_QUALITY,
     numberOfChannels: 1,
@@ -88,15 +80,17 @@ export function useVoiceCapture({
   const [bars, setBars] = useState<number[]>(() => new Array(BAR_COUNT).fill(0.12));
   const [whisper, setWhisper] = useState<WhisperStatus>({ kind: 'idle' });
   const [lockProximity, setLockProximity] = useState(0);
+  const [toolbarWidth, setToolbarWidth] = useState(360);
+  const [micFrame, setMicFrame] = useState({ x: 290, width: 40 });
 
   const phaseRef = useRef<Phase>('idle');
-  phaseRef.current = phase;
   const modeRef = useRef<CaptureMode>('voice');
-  modeRef.current = mode;
   const pausedRef = useRef(false);
-  pausedRef.current = paused;
   const disabledRef = useRef(!!disabled);
   disabledRef.current = !!disabled;
+
+  const durationMillisRef = useRef(0);
+  durationMillisRef.current = recState.durationMillis || 0;
 
   const preparedRef = useRef(false);
   const startingRef = useRef(false);
@@ -107,6 +101,10 @@ export function useVoiceCapture({
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pressStartMsRef = useRef(0);
   const recordStartMsRef = useRef(0);
+  const gestureIdRef = useRef(0);
+  const holdStartedGestureRef = useRef(-1);
+  const dismissedPickerOnGrantRef = useRef(false);
+  const lastHapticMsRef = useRef(0);
   const levelsRef = useRef<number[]>([]);
   const liveLevelRef = useRef(0.12);
   const mountedRef = useRef(true);
@@ -117,8 +115,10 @@ export function useVoiceCapture({
   onDictateRef.current = onDictationReady;
   const onActiveRef = useRef(onActiveChange);
   onActiveRef.current = onActiveChange;
+  const recorderRef = useRef(recorder);
+  recorderRef.current = recorder;
 
-  // Native-driver animated values for buttery 60-120fps morphing
+  // Native-driver animated values
   const micScale = useRef(new Animated.Value(1)).current;
   const pickerAnim = useRef(new Animated.Value(0)).current;
   const hudAnim = useRef(new Animated.Value(0)).current;
@@ -129,6 +129,32 @@ export function useVoiceCapture({
   const pulseAnim = useRef(new Animated.Value(0)).current;
   const haloAnim = useRef(new Animated.Value(1)).current;
 
+  const updatePhase = useCallback((next: Phase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
+  const updateMode = useCallback((next: CaptureMode) => {
+    modeRef.current = next;
+    setMode(next);
+  }, []);
+
+  const updatePaused = useCallback((next: boolean) => {
+    pausedRef.current = next;
+    setPaused(next);
+  }, []);
+
+  const fireHaptic = useCallback((pattern: number | number[] = 12, force = false) => {
+    const now = Date.now();
+    if (!force && now - lastHapticMsRef.current < 55) return;
+    lastHapticMsRef.current = now;
+    try {
+      Vibration.vibrate(pattern);
+    } catch {
+      // Ignore on devices without vibrator
+    }
+  }, []);
+
   useEffect(() => {
     onActiveRef.current?.(phase !== 'idle');
   }, [phase]);
@@ -138,7 +164,6 @@ export function useVoiceCapture({
     return onWhisperStatus(setWhisper);
   }, [phase]);
 
-  // Breathing pulse loop while recording or transcribing
   useEffect(() => {
     if (reduced || (phase !== 'holding' && phase !== 'locked' && phase !== 'transcribing') || paused) {
       pulseAnim.setValue(0);
@@ -154,12 +179,11 @@ export function useVoiceCapture({
     return () => loop.stop();
   }, [phase, paused, reduced, pulseAnim]);
 
-  // Spring-morph the tap picker in/out
   useEffect(() => {
     if (phase === 'picker') {
       Animated.spring(pickerAnim, {
         toValue: 1,
-        tension: 300,
+        tension: 320,
         friction: 22,
         useNativeDriver: true,
       }).start();
@@ -168,12 +192,11 @@ export function useVoiceCapture({
     }
   }, [phase, pickerAnim]);
 
-  // Spring-morph the active HUD in/out
   useEffect(() => {
     if (phase === 'holding' || phase === 'locked' || phase === 'transcribing' || phase === 'finishing') {
       Animated.spring(hudAnim, {
         toValue: 1,
-        tension: 280,
+        tension: 300,
         friction: 22,
         useNativeDriver: true,
       }).start();
@@ -182,12 +205,11 @@ export function useVoiceCapture({
     }
   }, [phase, hudAnim]);
 
-  // Spring-morph the floating Padlock Track while holding
   useEffect(() => {
     if (phase === 'holding') {
       Animated.spring(lockRevealAnim, {
         toValue: 1,
-        tension: 260,
+        tension: 280,
         friction: 20,
         useNativeDriver: true,
       }).start();
@@ -197,7 +219,6 @@ export function useVoiceCapture({
     }
   }, [phase, lockRevealAnim]);
 
-  // Real-time metering -> rolling equalizer bars & sound-reactive halo
   useEffect(() => {
     if ((phase === 'holding' || phase === 'locked') && recState.isRecording && !paused && recState.metering !== undefined) {
       const db = recState.metering;
@@ -219,33 +240,40 @@ export function useVoiceCapture({
   }, [phase, paused, recState.durationMillis, recState.isRecording, recState.metering, reduced, haloAnim]);
 
   const releaseRecorder = useCallback(async (): Promise<string | null> => {
+    const rec = recorderRef.current;
     let uri: string | null = null;
     try {
-      uri = recorder.uri;
+      uri = rec.uri;
     } catch {
-      // Native view already released
+      // Native recorder already released
     }
     if (preparedRef.current) {
       preparedRef.current = false;
       try {
-        await recorder.stop();
+        await rec.stop();
       } catch {
         // Already stopped
       }
+      try {
+        uri = rec.uri ?? uri;
+      } catch {
+        // Ignore
+      }
     }
+    recordStartMsRef.current = 0;
     await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }).catch(() => {});
     return uri;
-  }, [recorder]);
+  }, []);
 
   const resetToIdle = useCallback(() => {
     dragX.setValue(0);
     dragY.setValue(0);
     haloAnim.setValue(1);
-    setPaused(false);
+    updatePaused(false);
     setBars(new Array(BAR_COUNT).fill(0.12));
     setLockProximity(0);
-    setPhase('idle');
-  }, [dragX, dragY, haloAnim]);
+    updatePhase('idle');
+  }, [dragX, dragY, haloAnim, updatePaused, updatePhase]);
 
   const finishRecording = useCallback(
     async (cancel: boolean, chosenMode: CaptureMode) => {
@@ -257,9 +285,11 @@ export function useVoiceCapture({
       }
       finishingRef.current = true;
       ++attemptRef.current;
-      const elapsedMs = Math.max(recState.durationMillis || 0, Date.now() - recordStartMsRef.current);
 
-      if (cancel) {
+      const recordedSinceStart = recordStartMsRef.current > 0 ? Date.now() - recordStartMsRef.current : 0;
+      const elapsedMs = Math.max(durationMillisRef.current, recordedSinceStart);
+
+      if (cancel || !preparedRef.current) {
         try {
           removeCached(await releaseRecorder());
         } finally {
@@ -269,27 +299,27 @@ export function useVoiceCapture({
         return;
       }
 
-      // Guard against accidental micro-holds (< 320ms)
-      if (elapsedMs < 320 && !preparedRef.current) {
-        try {
-          removeCached(await releaseRecorder());
-        } finally {
-          finishingRef.current = false;
-          if (mountedRef.current) resetToIdle();
-        }
-        return;
+      // Guard against Android MediaRecorder throwing RuntimeException on ultra-short (<480ms) clips
+      if (recordedSinceStart > 0 && recordedSinceStart < 480) {
+        await new Promise(resolve => setTimeout(resolve, 480 - recordedSinceStart));
       }
 
-      setPhase(chosenMode === 'dictate' ? 'transcribing' : 'finishing');
+      const finalElapsedMs = Math.max(
+        durationMillisRef.current,
+        recordStartMsRef.current > 0 ? Date.now() - recordStartMsRef.current : elapsedMs,
+      );
+
+      updatePhase(chosenMode === 'dictate' ? 'transcribing' : 'finishing');
       try {
         const uri = await releaseRecorder();
         if (!uri) {
           if (mountedRef.current) resetToIdle();
           return;
         }
-        const durationSecs = Math.max(1, Math.round(elapsedMs / 1000));
+        const durationSecs = Math.max(1, Math.round(finalElapsedMs / 1000));
         if (chosenMode === 'dictate') {
-          const clip = await readAudio(uri, Math.min(limit, 24 * 1024 * 1024), 'audio/mp4');
+          // Dictation stores text only, so never cap it by remaining notebook media quota.
+          const clip = await readAudio(uri, 24 * 1024 * 1024, 'audio/mp4');
           const text = await transcribeDictation(clip.data, clip.mime, language);
           if (!mountedRef.current) return;
           if (text.trim()) {
@@ -346,29 +376,29 @@ export function useVoiceCapture({
         finishingRef.current = false;
       }
     },
-    [language, limit, recState.durationMillis, releaseRecorder, resetToIdle, t],
+    [language, limit, releaseRecorder, resetToIdle, t, updatePhase],
   );
 
   const startRecording = useCallback(
     async (initialMode: CaptureMode, startLocked: boolean) => {
+      if (finishingRef.current || startingRef.current) return;
       const id = ++attemptRef.current;
       startingRef.current = true;
       cancelledStartRef.current = false;
       pendingFinishRef.current = null;
+      recordStartMsRef.current = 0;
       levelsRef.current = [];
-      setPaused(false);
+      updatePaused(false);
       setBars(new Array(BAR_COUNT).fill(0.14));
-      setMode(initialMode);
-      modeRef.current = initialMode;
-      setPhase(startLocked ? 'locked' : 'holding');
-      phaseRef.current = startLocked ? 'locked' : 'holding';
+      updateMode(initialMode);
+      updatePhase(startLocked ? 'locked' : 'holding');
 
       const aborted = () => !mountedRef.current || attemptRef.current !== id || cancelledStartRef.current;
       try {
         const perm = await requestRecordingPermissionsAsync();
         if (aborted()) {
           startingRef.current = false;
-          if (mountedRef.current) resetToIdle();
+          if (mountedRef.current && phaseRef.current !== 'picker') resetToIdle();
           return;
         }
         if (!perm.granted) {
@@ -377,8 +407,8 @@ export function useVoiceCapture({
           Alert.alert(
             t('Brak dostępu do mikrofonu', 'Microphone permission needed'),
             t(
-              'Zezwól aplikacji Notatnik na dostęp do mikrofonu w ustawieniach.',
-              'Allow Notatnik to access the microphone in device settings.',
+              'Zezwól aplikacji Sputnik na dostęp do mikrofonu w ustawieniach.',
+              'Allow Sputnik to access the microphone in device settings.',
             ),
             perm.canAskAgain
               ? [{ text: 'OK' }]
@@ -396,7 +426,7 @@ export function useVoiceCapture({
           if (mountedRef.current) resetToIdle();
           return;
         }
-        await recorder.prepareToRecordAsync();
+        await recorderRef.current.prepareToRecordAsync();
         preparedRef.current = true;
         if (aborted()) {
           startingRef.current = false;
@@ -405,10 +435,9 @@ export function useVoiceCapture({
           return;
         }
         recordStartMsRef.current = Date.now();
-        recorder.record();
+        recorderRef.current.record();
         startingRef.current = false;
 
-        // If user already released their finger while the OS was preparing audio, handle cleanly!
         const queued = pendingFinishRef.current as { cancel: boolean; mode: CaptureMode } | null;
         pendingFinishRef.current = null;
         if (queued) {
@@ -426,16 +455,16 @@ export function useVoiceCapture({
         }
       }
     },
-    [finishRecording, recorder, releaseRecorder, resetToIdle, t],
+    [finishRecording, releaseRecorder, resetToIdle, t, updateMode, updatePaused, updatePhase],
   );
 
   const pickAudioFile = useCallback(async () => {
-    setPhase('idle');
+    updatePhase('idle');
     try {
       const result = await DocumentPicker.getDocumentAsync({ type: 'audio/*', copyToCacheDirectory: true });
       if (result.canceled || !result.assets.length) return;
       const item = result.assets[0];
-      setPhase('finishing');
+      updatePhase('finishing');
       const file = await readAudio(item.uri, limit, item.mimeType || 'audio/mp4');
       if (!mountedRef.current) return;
       onVoiceRef.current({
@@ -458,52 +487,62 @@ export function useVoiceCapture({
         ),
       );
     }
-  }, [limit, resetToIdle, t]);
+  }, [limit, resetToIdle, t, updatePhase]);
 
-  // Protect long locked lectures on background instead of discarding them!
+  const finishRecRef = useRef(finishRecording);
+  finishRecRef.current = finishRecording;
+  const startRecRef = useRef(startRecording);
+  startRecRef.current = startRecording;
+
+  // App backgrounding pauses long locked lectures instead of discarding them.
   useEffect(() => {
-    mountedRef.current = true;
     const sub = AppState.addEventListener('change', next => {
       if (next === 'background' && preparedRef.current) {
         if (phaseRef.current === 'holding') {
-          void finishRecording(true, modeRef.current);
+          void finishRecRef.current(true, modeRef.current);
         } else if (phaseRef.current === 'locked' && !pausedRef.current) {
           try {
-            recorder.pause();
-            setPaused(true);
+            recorderRef.current.pause();
+            updatePaused(true);
           } catch {
             // Ignore OS pause refusal
           }
         }
       }
     });
+    return () => sub.remove();
+  }, [updatePaused]);
+
+  // Strict mount-only lifecycle cleanup — NEVER tie this to recState.durationMillis!
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       clearTimeout(holdTimerRef.current);
-      sub.remove();
       ++attemptRef.current;
       void releaseRecorder().then(removeCached);
     };
-  }, [finishRecording, recorder, releaseRecorder]);
-
-  // Ref wrappers so PanResponder never holds stale callbacks
-  const startRecRef = useRef(startRecording);
-  startRecRef.current = startRecording;
-  const finishRecRef = useRef(finishRecording);
-  finishRecRef.current = finishRecording;
+  }, [releaseRecorder]);
 
   const panResponder = useMemo(
     () =>
       PanResponder.create({
-        onStartShouldSetPanResponder: () => !disabledRef.current && (phaseRef.current === 'idle' || phaseRef.current === 'picker'),
-        onMoveShouldSetPanResponder: () => !disabledRef.current && (phaseRef.current === 'idle' || phaseRef.current === 'holding'),
+        onStartShouldSetPanResponder: () =>
+          !disabledRef.current && (phaseRef.current === 'idle' || phaseRef.current === 'picker'),
+        onMoveShouldSetPanResponder: () =>
+          !disabledRef.current && (phaseRef.current === 'idle' || phaseRef.current === 'holding'),
         onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
         onPanResponderGrant: () => {
           if (disabledRef.current) return;
           if (phaseRef.current === 'picker') {
-            setPhase('idle');
+            dismissedPickerOnGrantRef.current = true;
+            updatePhase('idle');
             return;
           }
+          dismissedPickerOnGrantRef.current = false;
+          const gid = ++gestureIdRef.current;
+          holdStartedGestureRef.current = -1;
           pressStartMsRef.current = Date.now();
           dragX.setValue(0);
           dragY.setValue(0);
@@ -511,55 +550,59 @@ export function useVoiceCapture({
 
           clearTimeout(holdTimerRef.current);
           holdTimerRef.current = setTimeout(() => {
-            if (phaseRef.current === 'idle') {
-              hapticTick(14);
-              Animated.spring(micScale, { toValue: 1.12, tension: 260, friction: 16, useNativeDriver: true }).start();
+            if (
+              gestureIdRef.current === gid &&
+              phaseRef.current === 'idle' &&
+              holdStartedGestureRef.current !== gid
+            ) {
+              holdStartedGestureRef.current = gid;
+              fireHaptic(14, true);
+              Animated.spring(micScale, { toValue: 1.1, tension: 260, friction: 16, useNativeDriver: true }).start();
               void startRecRef.current('voice', false);
             }
           }, HOLD_DELAY_MS);
         },
         onPanResponderMove: (_evt, g) => {
-          if (disabledRef.current) return;
+          if (disabledRef.current || dismissedPickerOnGrantRef.current) return;
+          const gid = gestureIdRef.current;
           const dist = Math.hypot(g.dx, g.dy);
-          // Immediate hold promotion if user drags before HOLD_DELAY_MS
-          if (phaseRef.current === 'idle' && dist > 9) {
+
+          // Promote immediately when user starts dragging (at most once per gesture!)
+          if (phaseRef.current === 'idle' && dist > 10 && holdStartedGestureRef.current !== gid) {
             clearTimeout(holdTimerRef.current);
-            hapticTick(14);
-            const initial: CaptureMode = g.dx < -14 ? 'dictate' : 'voice';
-            Animated.spring(micScale, { toValue: 1.12, tension: 260, friction: 16, useNativeDriver: true }).start();
+            holdStartedGestureRef.current = gid;
+            fireHaptic(14, true);
+            const initial: CaptureMode = g.dx <= -16 ? 'dictate' : 'voice';
+            Animated.spring(micScale, { toValue: 1.1, tension: 260, friction: 16, useNativeDriver: true }).start();
             void startRecRef.current(initial, false);
             return;
           }
           if (phaseRef.current !== 'holding') return;
 
-          // Rubber-banded orb tracking
-          const clampedX = Math.max(-72, Math.min(54, g.dx * 0.78));
-          const clampedY = Math.max(-LOCK_DRAG_Y - 10, Math.min(10, g.dy * 0.85));
+          const clampedX = Math.max(-90, Math.min(28, g.dx * 0.72));
+          const clampedY = Math.max(-LOCK_DRAG_Y - 10, Math.min(8, g.dy * 0.85));
           dragX.setValue(clampedX);
           dragY.setValue(clampedY);
 
-          // Horizontal slide LEFT -> Dictate, RIGHT -> Voice Note (latches cleanly!)
-          if (g.dx <= -MODE_DRAG_X && modeRef.current !== 'dictate') {
-            modeRef.current = 'dictate';
-            setMode('dictate');
-            hapticTick(10);
-          } else if (g.dx >= MODE_DRAG_X && modeRef.current !== 'voice') {
-            modeRef.current = 'voice';
-            setMode('voice');
-            hapticTick(10);
+          // Left switches to Dictation; sliding right past -4 returns cleanly to Voice Note
+          if (g.dx <= MODE_LEFT_X && modeRef.current !== 'dictate') {
+            updateMode('dictate');
+            fireHaptic(10);
+          } else if (g.dx >= MODE_RIGHT_X && modeRef.current !== 'voice') {
+            updateMode('voice');
+            fireHaptic(10);
           }
 
-          // Vertical slide UP -> Padlock proximity & snap-to-lock!
+          // Up slides onto padlock and locks hands-free recording
           const prox = Math.max(0, Math.min(1, -g.dy / LOCK_DRAG_Y));
           setLockProximity(prox);
           if (g.dy <= -LOCK_DRAG_Y) {
-            hapticTick([0, 14, 34, 18]);
-            phaseRef.current = 'locked';
-            setPhase('locked');
+            updatePhase('locked');
+            fireHaptic([0, 12, 32, 16], true);
             dragX.setValue(0);
             dragY.setValue(0);
             Animated.sequence([
-              Animated.spring(lockSnapAnim, { toValue: 1.24, tension: 340, friction: 14, useNativeDriver: true }),
+              Animated.spring(lockSnapAnim, { toValue: 1.16, tension: 340, friction: 15, useNativeDriver: true }),
               Animated.spring(lockSnapAnim, { toValue: 1, tension: 260, friction: 18, useNativeDriver: true }),
             ]).start();
           }
@@ -567,38 +610,42 @@ export function useVoiceCapture({
         onPanResponderRelease: () => {
           clearTimeout(holdTimerRef.current);
           Animated.spring(micScale, { toValue: 1, tension: 280, friction: 20, useNativeDriver: true }).start();
+          if (dismissedPickerOnGrantRef.current) {
+            dismissedPickerOnGrantRef.current = false;
+            return;
+          }
           if (phaseRef.current === 'idle') {
-            // Quick tap -> open Apple 2-option floating capsule!
-            hapticTick(8);
-            setPhase('picker');
-          } else if (phaseRef.current === 'holding') {
+            fireHaptic(8);
+            updatePhase('picker');
+            return;
+          }
+          if (phaseRef.current === 'holding') {
             const heldMs = Date.now() - pressStartMsRef.current;
-            if (heldMs < 360) {
-              // Too short -> cancel cleanly without noisy empty clip
+            if (heldMs < 240) {
               void finishRecRef.current(true, modeRef.current);
             } else {
               void finishRecRef.current(false, modeRef.current);
             }
           }
-          // If phaseRef.current === 'locked', finger lift does nothing (hands-free mode!)
         },
         onPanResponderTerminate: () => {
           clearTimeout(holdTimerRef.current);
+          dismissedPickerOnGrantRef.current = false;
           Animated.spring(micScale, { toValue: 1, tension: 280, friction: 20, useNativeDriver: true }).start();
           if (phaseRef.current === 'holding') {
             void finishRecRef.current(true, modeRef.current);
           }
         },
       }),
-    [dragX, dragY, lockSnapAnim, micScale],
+    [dragX, dragY, fireHaptic, lockSnapAnim, micScale, updateMode, updatePhase],
   );
 
   const dismissPicker = useCallback(() => {
-    if (phase === 'picker') setPhase('idle');
-  }, [phase]);
+    if (phaseRef.current === 'picker') updatePhase('idle');
+  }, [updatePhase]);
 
   const confirmDiscardLocked = useCallback(() => {
-    const secs = Math.floor((recState.durationMillis || 0) / 1000);
+    const secs = Math.floor(durationMillisRef.current / 1000);
     if (secs >= 15) {
       Alert.alert(
         t('Odrzucić nagranie?', 'Discard recording?'),
@@ -615,17 +662,28 @@ export function useVoiceCapture({
     } else {
       void finishRecording(true, modeRef.current);
     }
-  }, [finishRecording, recState.durationMillis, t]);
+  }, [finishRecording, t]);
 
   const togglePause = useCallback(() => {
-    if (paused) {
-      recorder.record();
-      setPaused(false);
+    if (pausedRef.current) {
+      recorderRef.current.record();
+      updatePaused(false);
     } else {
-      recorder.pause();
-      setPaused(true);
+      recorderRef.current.pause();
+      updatePaused(true);
     }
-  }, [paused, recorder]);
+  }, [updatePaused]);
+
+  const onMicLayout = useCallback((e: LayoutChangeEvent) => {
+    const { x, width } = e.nativeEvent.layout;
+    setMicFrame(prev => (Math.abs(prev.x - x) < 1 && Math.abs(prev.width - width) < 1 ? prev : { x, width }));
+  }, []);
+
+  const onToolbarLayout = useCallback((e: LayoutChangeEvent) => {
+    const { width, x } = e.nativeEvent.layout;
+    const w = width + x;
+    setToolbarWidth(prev => (Math.abs(prev - w) < 1 ? prev : w));
+  }, []);
 
   const isVoice = mode === 'voice';
   const activeColor = isVoice ? c.accent : dictateAccent;
@@ -633,11 +691,16 @@ export function useVoiceCapture({
   const secs = Math.floor((recState.durationMillis || 0) / 1000);
   const dotOpacity = pulseAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 0.28] });
 
+  // Center the floating padlock above the mic button cleanly regardless of keyboard-dismiss icon
+  const micCenterFromRight = Math.max(24, toolbarWidth - (micFrame.x + micFrame.width / 2));
+  const lockRight = Math.max(12, Math.round(micCenterFromRight - 24));
+
   const trigger = (
     <Animated.View
+      onLayout={onMicLayout}
       {...panResponder.panHandlers}
       accessibilityRole="button"
-      accessibilityLabel={t('Nagraj głosówkę lub dyktuj (przytrzymaj dla gestów)', 'Record voice note or dictate (hold for gestures)')}
+      accessibilityLabel={t('Mikrofon', 'Microphone')}
       style={[
         styles.center,
         {
@@ -656,55 +719,47 @@ export function useVoiceCapture({
     </Animated.View>
   );
 
+  // Mounted in full-screen overlay layer inside Editor so Android never clips touches outside toolbar bounds!
   const overlay = phase === 'idle' ? null : (
-    <>
+    <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, { zIndex: 40 }]}>
       {/* Tap-outside backdrop for picker */}
       {phase === 'picker' && (
         <Pressable
           accessibilityLabel={t('Zamknij', 'Close')}
           onPress={dismissPicker}
-          style={{
-            position: 'absolute',
-            top: -1200,
-            left: 0,
-            right: 0,
-            bottom: 54,
-            zIndex: 18,
-          }}
+          style={[StyleSheet.absoluteFill, { backgroundColor: '#00000018' }]}
         />
       )}
 
-      {/* State 1: Quick-Tap Floating 2-Mode Apple Capsule */}
+      {/* Quick-Tap Floating 2-Mode Apple Capsule */}
       {phase === 'picker' && (
         <Animated.View
           style={{
             position: 'absolute',
             right: 12,
             bottom: 58,
-            zIndex: 25,
             backgroundColor: c.paper,
             borderRadius: 22,
             borderWidth: StyleSheet.hairlineWidth,
             borderColor: c.line,
             padding: 8,
-            gap: 8,
-            width: 304,
+            width: 288,
             shadowColor: '#000',
             shadowOffset: { width: 0, height: 10 },
-            shadowOpacity: dark ? 0.45 : 0.14,
+            shadowOpacity: dark ? 0.45 : 0.16,
             shadowRadius: 22,
-            elevation: 12,
+            elevation: 14,
             opacity: pickerAnim,
             transform: [
               { translateY: pickerAnim.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }) },
-              { scale: pickerAnim.interpolate({ inputRange: [0, 1], outputRange: [0.9, 1] }) },
+              { scale: pickerAnim.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) },
             ],
           }}>
           <View style={[styles.row, { gap: 8 }]}>
             <Pressable
               accessibilityRole="button"
               onPress={() => {
-                hapticTick(12);
+                fireHaptic(12, true);
                 void startRecording('voice', true);
               }}
               style={({ pressed }) => ({
@@ -728,7 +783,7 @@ export function useVoiceCapture({
             <Pressable
               accessibilityRole="button"
               onPress={() => {
-                hapticTick(12);
+                fireHaptic(12, true);
                 void startRecording('dictate', true);
               }}
               style={({ pressed }) => ({
@@ -748,12 +803,7 @@ export function useVoiceCapture({
                 <Txt muted style={{ fontSize: 11.5 }}>{t('Tekst + daty', 'Text + dates')}</Txt>
               </View>
             </Pressable>
-          </View>
 
-          <View style={[styles.row, { justifyContent: 'space-between', paddingHorizontal: 4 }]}>
-            <Txt muted style={{ fontSize: 11, flex: 1 }}>
-              {t('Przytrzymaj 🎙  ·  ← dyktuj  ·  głosówka →  ·  ↑ blokada', 'Hold 🎙  ·  ← dictate  ·  voice →  ·  ↑ lock')}
-            </Txt>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t('Dodaj plik audio', 'Attach audio file')}
@@ -761,28 +811,27 @@ export function useVoiceCapture({
               style={({ pressed }) => [
                 styles.center,
                 {
-                  width: 30,
-                  height: 30,
-                  borderRadius: 15,
+                  width: 42,
+                  alignSelf: 'stretch',
+                  borderRadius: 16,
                   backgroundColor: c.wash,
                   opacity: pressed ? 0.65 : 1,
                 },
               ]}>
-              <Icon name="attach" size={16} color={c.ink} />
+              <Icon name="attach" size={19} color={c.ink} />
             </Pressable>
           </View>
         </Animated.View>
       )}
 
-      {/* State 2A: Floating Slide-Up Padlock Track (while holding) */}
+      {/* Floating Slide-Up Padlock Track (while holding) */}
       {phase === 'holding' && (
         <Animated.View
           pointerEvents="none"
           style={{
             position: 'absolute',
-            right: 48,
+            right: lockRight,
             bottom: 66,
-            zIndex: 30,
             width: 48,
             height: 92,
             borderRadius: 24,
@@ -796,7 +845,7 @@ export function useVoiceCapture({
             shadowOffset: { width: 0, height: 8 },
             shadowOpacity: dark ? 0.45 : 0.16,
             shadowRadius: 16,
-            elevation: 10,
+            elevation: 12,
             opacity: lockRevealAnim,
             transform: [
               {
@@ -833,7 +882,7 @@ export function useVoiceCapture({
         </Animated.View>
       )}
 
-      {/* State 2B: Active Morphing Hold Capsule + Floating Sound-Reactive Orb */}
+      {/* Active Morphing Hold Capsule + Sound-Reactive Orb */}
       {phase === 'holding' && (
         <Animated.View
           pointerEvents="none"
@@ -843,7 +892,6 @@ export function useVoiceCapture({
             right: 8,
             bottom: 4,
             minHeight: 50,
-            zIndex: 28,
             borderRadius: 25,
             backgroundColor: c.paper,
             borderWidth: 1.25,
@@ -858,13 +906,10 @@ export function useVoiceCapture({
             shadowOffset: { width: 0, height: 6 },
             shadowOpacity: dark ? 0.35 : 0.16,
             shadowRadius: 16,
-            elevation: 10,
+            elevation: 12,
             opacity: hudAnim,
-            transform: [
-              { scale: hudAnim.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) },
-            ],
+            transform: [{ scale: hudAnim.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] }) }],
           }}>
-          {/* Live Dot + Timer + Mini Equalizer */}
           <Animated.View
             style={{
               width: 9,
@@ -878,7 +923,6 @@ export function useVoiceCapture({
             {formatDuration(secs)}
           </Txt>
 
-          {/* Sliding Left/Right Mode Indicator Track */}
           <View
             style={[
               styles.row,
@@ -941,7 +985,6 @@ export function useVoiceCapture({
             </View>
           </View>
 
-          {/* Floating Glowing Sound-Reactive Orb tracking finger */}
           <Animated.View
             style={[
               styles.center,
@@ -982,7 +1025,7 @@ export function useVoiceCapture({
         </Animated.View>
       )}
 
-      {/* State 3: Locked Hands-Free Recording Capsule */}
+      {/* Locked Hands-Free Recording Capsule */}
       {phase === 'locked' && (
         <Animated.View
           style={{
@@ -990,8 +1033,7 @@ export function useVoiceCapture({
             left: 8,
             right: 8,
             bottom: 4,
-            minHeight: 54,
-            zIndex: 28,
+            minHeight: 52,
             borderRadius: 24,
             backgroundColor: c.paper,
             borderWidth: 1.25,
@@ -1005,19 +1047,16 @@ export function useVoiceCapture({
             shadowOffset: { width: 0, height: 6 },
             shadowOpacity: dark ? 0.42 : 0.14,
             shadowRadius: 16,
-            elevation: 10,
+            elevation: 14,
             opacity: hudAnim,
             transform: [{ scale: lockSnapAnim }],
           }}>
-          {/* Tappable mode switch pill + lock badge */}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t('Przełącz tryb nagrywania', 'Switch capture mode')}
             onPress={() => {
-              hapticTick(10);
-              const next: CaptureMode = isVoice ? 'dictate' : 'voice';
-              modeRef.current = next;
-              setMode(next);
+              fireHaptic(10, true);
+              updateMode(isVoice ? 'dictate' : 'voice');
             }}
             style={[
               styles.row,
@@ -1042,7 +1081,6 @@ export function useVoiceCapture({
             <Icon name="lock-closed" size={11} color={activeColor} />
           </Pressable>
 
-          {/* Live Scrolling Sound-Reactive Equalizer + Timer */}
           <View style={[styles.row, styles.grow, { gap: 2.5, height: 28, alignItems: 'center' }]}>
             {bars.map((lvl, idx) => (
               <View
@@ -1068,7 +1106,6 @@ export function useVoiceCapture({
             )}
           </View>
 
-          {/* Trash / Pause / Done */}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t('Odrzuć', 'Discard')}
@@ -1095,7 +1132,7 @@ export function useVoiceCapture({
             accessibilityRole="button"
             accessibilityLabel={t('Zatrzymaj i zapisz', 'Stop and finish')}
             onPress={() => {
-              hapticTick(12);
+              fireHaptic(12, true);
               void finishRecording(false, modeRef.current);
             }}
             style={({ pressed }) => [
@@ -1113,7 +1150,7 @@ export function useVoiceCapture({
         </Animated.View>
       )}
 
-      {/* State 4: Finishing / Transcribing Dictation Capsule */}
+      {/* Finishing / Transcribing Dictation Capsule */}
       {(phase === 'finishing' || phase === 'transcribing') && (
         <Animated.View
           style={{
@@ -1122,7 +1159,6 @@ export function useVoiceCapture({
             right: 12,
             bottom: 6,
             minHeight: 46,
-            zIndex: 28,
             borderRadius: 23,
             backgroundColor: phase === 'transcribing' ? dictateTint : c.tint,
             borderWidth: 1,
@@ -1131,6 +1167,7 @@ export function useVoiceCapture({
             flexDirection: 'row',
             alignItems: 'center',
             gap: 10,
+            elevation: 14,
             opacity: hudAnim,
           }}>
           <ActivityIndicator size="small" color={phase === 'transcribing' ? dictateAccent : c.accent} />
@@ -1143,16 +1180,22 @@ export function useVoiceCapture({
           </Txt>
         </Animated.View>
       )}
-    </>
+    </View>
   );
 
   return {
     trigger,
     overlay,
+    onToolbarLayout,
+    startVoice: () => {
+      if (!disabledRef.current && phaseRef.current === 'idle') void startRecording('voice', true);
+    },
     active: phase !== 'idle',
     cancel: () => {
-      if (phase === 'picker') setPhase('idle');
-      else if (phase === 'holding' || phase === 'locked') void finishRecording(true, modeRef.current);
+      if (phaseRef.current === 'picker') updatePhase('idle');
+      else if (phaseRef.current === 'holding' || phaseRef.current === 'locked') {
+        void finishRecording(true, modeRef.current);
+      }
     },
   };
 }

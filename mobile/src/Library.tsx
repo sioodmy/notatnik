@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Alert, Pressable, View } from 'react-native';
+import { Alert, Image, Pressable, View } from 'react-native';
 import { pickBackup, shareBackup } from './files';
 import { execute } from './native';
 import type { Book, Mutate, Note, Settings, Snapshot } from './model';
@@ -19,20 +19,28 @@ export function Library({ data, bookId, select, navigate, close }: {
   const { c, t } = useUI();
   const counts = new Map<string, number>();
   data.notes.forEach(note => counts.set(note.bookId, (counts.get(note.bookId) ?? 0) + 1));
-  return <Sheet title={t('Biblioteka', 'Library')} close={close}>
-    <Row icon="albums-outline" label={t('Wszystkie', 'All notes')} onPress={() => select()}
-      end={<Txt muted>{data.notes.length}</Txt>} color={!bookId ? c.accent : c.dim} />
+  return <Sheet title="Sputnik" close={close}>
+    <View style={[styles.row, { gap: 12, marginBottom: 8 }]}>
+      <Image source={require('../assets/icon.png')} accessibilityIgnoresInvertColors
+        style={{ width: 40, height: 40, borderRadius: 10 }} />
+      <Txt muted>{t('Biblioteka', 'Library')}</Txt>
+    </View>
+    <View style={{ paddingHorizontal: 10, borderRadius: 10, backgroundColor: !bookId ? c.wash : undefined }}>
+      <Row icon="albums-outline" label={t('Wszystkie', 'All notes')} onPress={() => select()}
+        end={<Txt muted style={styles.small}>{data.notes.length}</Txt>} color={!bookId ? c.accent : c.dim} />
+    </View>
     <Group title={t('Notatniki', 'Notebooks')}>
-      {data.books.map(book => <View key={book.id} style={[styles.row, { gap: 3 }]}>
+      {data.books.map(book => <View key={book.id} style={[styles.row, { gap: 0, paddingHorizontal: 10, borderRadius: 10,
+        backgroundColor: book.id === bookId ? c.wash : undefined }]}>
         <View style={styles.grow}>
           <Row label={book.name} icon="book" color={book.color} onPress={() => select(book.id)}
             detail={book.readOnly ? t('Tylko odczyt', 'Read only') : undefined}
-            end={book.id === bookId ? <Icon name="checkmark" color={c.accent} /> : <Txt muted>{counts.get(book.id) ?? 0}</Txt>} />
+            end={<Txt muted style={styles.small}>{counts.get(book.id) ?? 0}</Txt>} />
         </View>
         <Action icon={book.connected ? 'sync-circle' : 'share-social-outline'} color={book.connected ? c.accent : c.dim}
-          label={`${t('Urządzenia', 'Devices')} · ${book.name}`} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />
+          label={`${t('Urządzenia', 'Devices')} · ${book.name}`} size={18} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />
         {!book.readOnly && <Action icon="pencil-outline" label={`${t('Edytuj', 'Edit')} · ${book.name}`}
-          color={c.dim} onPress={() => navigate({ kind: 'rename', bookId: book.id })} />}
+          color={c.dim} size={18} onPress={() => navigate({ kind: 'rename', bookId: book.id })} />}
       </View>)}
       <Row icon="add-circle-outline" label={t('Nowy notatnik', 'New notebook')} color={c.accent} onPress={() => navigate({ kind: 'create' })} />
     </Group>
@@ -43,7 +51,7 @@ export function Library({ data, bookId, select, navigate, close }: {
   </Sheet>;
 }
 
-const colors = ['#e05a42', '#577ec4', '#319372', '#e7a336', '#ab76bb', '#d6638b', '#596172'];
+const colors = ['#577ec4', '#e05a42', '#319372', '#e7a336', '#ab76bb', '#d6638b', '#596172'];
 export function BookSheet({ book, mutate, close, select }: { book?: Book; mutate: Mutate; close: () => void; select: (id: string) => void }) {
   const { t } = useUI();
   const [name, setName] = useState(book?.name ?? '');

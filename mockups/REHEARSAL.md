@@ -1,4 +1,4 @@
-# Notatnik — próba interakcji
+# Sputnik — próba interakcji
 
 Otwórz `notatnik.html` bez serwera. Trzy widoki mają wspólne dane w pamięci
 jednej karty. Odświeżenie przywraca przykłady. Dzień demonstracyjny: 14.04.2027.

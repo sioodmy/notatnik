@@ -1,5 +1,5 @@
 use super::*;
-use audio::{Action, Event};
+use audio::{Action, Event, PlaybackStart};
 use std::sync::Arc;
 use store::Attachment;
 
@@ -33,7 +33,12 @@ fn styled_transcript_text(
                 plain.push_str(&text);
             }
             Run::Date(tag) => {
-                plain.push_str(&tag.display_label(lang));
+                plain.push('\u{00A0}');
+                plain.push_str(&tag.short_text(lang));
+                if tag.repeat.is_some() {
+                    plain.push_str(" ↻");
+                }
+                plain.push('\u{00A0}');
                 highlights.push((
                     start..plain.len(),
                     HighlightStyle {
@@ -73,11 +78,23 @@ fn styled_transcript_text(
     StyledText::new(plain).with_highlights(highlights)
 }
 
-type PhotoKey = (std::sync::Arc<Image>, Option<bool>);
+const MEDIA_CARD_RADIUS: Pixels = px(17.);
+const MEDIA_THUMB_RADIUS: Pixels = px(11.);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PhotoSize {
+    Full,
+    Cover,
+    Thumbnail,
+    Sleeping,
+}
+
+type PhotoKey = (Arc<Image>, PhotoSize);
 
 #[derive(Default)]
 struct PhotoCache {
     thumbnails: std::collections::VecDeque<PhotoKey>,
+    covers: std::collections::VecDeque<PhotoKey>,
     full: std::collections::VecDeque<PhotoKey>,
 }
 impl Global for PhotoCache {}
@@ -87,46 +104,60 @@ impl Asset for AlbumImage {
     type Source = PhotoKey;
     type Output = Result<std::sync::Arc<RenderImage>, ImageCacheError>;
     fn load(
-        (source, thumbnail): Self::Source,
+        (source, size): Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
         async move {
-            let image = match thumbnail {
-                Some(cold) => store::thumbnail(&source, cold)
-                    .ok_or_else(|| ImageCacheError::Asset("Invalid photo".into()))?,
-                None => source,
+            let image = match size {
+                PhotoSize::Full => Some(source),
+                PhotoSize::Cover => store::thumbnail(&source, 640, false),
+                PhotoSize::Thumbnail => store::thumbnail(&source, 200, false),
+                PhotoSize::Sleeping => store::thumbnail(&source, 48, true),
             };
-            Ok(image.to_image_data(renderer)?)
+            Ok(image
+                .ok_or_else(|| ImageCacheError::Asset("Invalid photo".into()))?
+                .to_image_data(renderer)?)
         }
     }
 }
 
 pub fn clear_image_cache(cx: &mut App) {
     let cache = std::mem::take(cx.default_global::<PhotoCache>());
-    for key in cache.thumbnails.into_iter().chain(cache.full) {
+    for key in cache
+        .thumbnails
+        .into_iter()
+        .chain(cache.covers)
+        .chain(cache.full)
+    {
         cx.remove_asset::<AlbumImage>(&key);
     }
 }
 
 fn photo(file: &Attachment, fit: ObjectFit) -> AnyElement {
-    photo_preview(file, fit, None)
+    photo_preview(file, fit, PhotoSize::Full, Corners::default())
 }
 
-fn photo_preview(file: &Attachment, fit: ObjectFit, thumbnail: Option<bool>) -> AnyElement {
+fn photo_preview(
+    file: &Attachment,
+    fit: ObjectFit,
+    size: PhotoSize,
+    corners: Corners<Pixels>,
+) -> AnyElement {
     if let Some(full) = file.image.as_ref() {
-        let source = if thumbnail.is_some() {
-            file.preview_image.as_ref().unwrap_or(full)
-        } else {
-            full
+        let source = match size {
+            PhotoSize::Thumbnail | PhotoSize::Sleeping => {
+                file.preview_image.as_ref().unwrap_or(full)
+            }
+            PhotoSize::Full | PhotoSize::Cover => full,
         };
-        let key = (source.clone(), thumbnail);
+        let key = (source.clone(), size);
         let source = ImageSource::from(move |window: &mut Window, cx: &mut App| {
             let cache = cx.default_global::<PhotoCache>();
-            let (entries, limit) = if key.1.is_some() {
-                (&mut cache.thumbnails, 128)
-            } else {
-                (&mut cache.full, 3)
+            let (entries, limit) = match key.1 {
+                PhotoSize::Full => (&mut cache.full, 3),
+                PhotoSize::Cover => (&mut cache.covers, 24),
+                PhotoSize::Thumbnail | PhotoSize::Sleeping => (&mut cache.thumbnails, 128),
             };
             if let Some(i) = entries
                 .iter()
@@ -145,13 +176,19 @@ fn photo_preview(file: &Attachment, fit: ObjectFit, thumbnail: Option<bool>) -> 
             }
             window.use_asset::<AlbumImage>(&key, cx)
         });
-        img(source)
-            .size_full()
-            .object_fit(fit)
-            .with_loading(|| {
-                gpui_component::skeleton::Skeleton::new()
-                    .size_full()
-                    .into_any_element()
+        let corners = CornersRefinement {
+            top_left: Some(corners.top_left.into()),
+            top_right: Some(corners.top_right.into()),
+            bottom_left: Some(corners.bottom_left.into()),
+            bottom_right: Some(corners.bottom_right.into()),
+        };
+        let mut photo = img(source).size_full().object_fit(fit);
+        photo.style().corner_radii = corners.clone();
+        photo
+            .with_loading(move || {
+                let mut loading = gpui_component::skeleton::Skeleton::new().size_full();
+                loading.style().corner_radii = corners.clone();
+                loading.into_any_element()
             })
             .with_fallback(|| icon(I::ImageOff).into_any_element())
             .into_any_element()
@@ -191,8 +228,36 @@ impl Notebook {
 
     pub fn sound_event(&mut self, event: Event, w: &mut Window, cx: &mut Cx) {
         match event {
-            Event::Status(status) => self.player = status,
+            Event::Status(status) => {
+                if status.recording
+                    && status.position >= 31.0
+                    && self.mic_mode == MicUiMode::Recording(MicCaptureKind::Dictate)
+                    && self.dictation_preview.is_none()
+                    && self.db.settings.language != "en"
+                {
+                    self.dictation_seq += 1;
+                    let id = self.dictation_seq;
+                    self.dictation_preview = Some((id, std::sync::Arc::new(())));
+                    if self.proofreading.dictation_available() {
+                        self.sound(audio::Action::DictationPrefix(id));
+                    }
+                }
+                self.player = status;
+            }
+            Event::DictationPrefix(id, pcm) => {
+                if self.mic_mode == MicUiMode::Recording(MicCaptureKind::Dictate)
+                    && let Some((active, current)) = &self.dictation_preview
+                    && *active == id
+                {
+                    self.whisper.enqueue(whisper::WhisperRequest::Preview {
+                        id,
+                        pcm,
+                        current: std::sync::Arc::downgrade(current),
+                    });
+                }
+            }
             Event::Error(err) => {
+                self.dictation_preview = None;
                 self.player = Default::default();
                 self.mic_mode = MicUiMode::Idle;
                 self.message = Some(format!(
@@ -250,13 +315,20 @@ impl Notebook {
             }
             Event::DictationPcm(pcm) => {
                 self.player = Default::default();
-                self.dictation_seq += 1;
-                let id = self.dictation_seq;
+                if self.mic_mode != MicUiMode::Recording(MicCaptureKind::Dictate) {
+                    return;
+                }
+                let (id, current) = self.dictation_preview.get_or_insert_with(|| {
+                    self.dictation_seq += 1;
+                    (self.dictation_seq, std::sync::Arc::new(()))
+                });
+                let (id, current) = (*id, std::sync::Arc::downgrade(current));
                 self.mic_mode = MicUiMode::TranscribingDictation(id);
                 self.whisper.enqueue(whisper::WhisperRequest::Dictate {
                     id,
                     pcm,
                     language: self.db.settings.language.clone(),
+                    current,
                 });
             }
         }
@@ -372,7 +444,12 @@ impl Notebook {
                 btn(
                     cx,
                     ("thumb", i),
-                    photo_preview(file, ObjectFit::Cover, Some(false)),
+                    photo_preview(
+                        file,
+                        ObjectFit::Cover,
+                        PhotoSize::Thumbnail,
+                        Corners::default(),
+                    ),
                     move |s, _, _| {
                         s.photo = i;
                         s.zoom = false;
@@ -730,7 +807,6 @@ impl Notebook {
             let mut seg_row = row().w_full().items_start().gap_2();
             if let (Some(secs), Some(label_text)) = (seg.time_secs, seg.time_label.as_ref()) {
                 if is_audio && let Some(file) = audio_file.clone() {
-                    let pid = player_id.clone();
                     let note_id_seek = note.id.clone();
                     let block_id_seek = block.id.clone();
                     seg_row = seg_row.child(
@@ -743,11 +819,17 @@ impl Notebook {
                                 .child(label_text.clone()),
                             self.t("Przejdź do tego momentu nagrania", "Jump to this timestamp"),
                             move |s, _, cx| {
-                                s.touch_media(&block_id_seek, &note_id_seek, cx);
                                 if active_player {
+                                    s.touch_media(&block_id_seek, &note_id_seek, cx);
                                     s.sound(Action::SeekSeconds(secs));
                                 } else {
-                                    s.sound(Action::PlayAt(pid.clone(), file.clone(), secs));
+                                    s.play_voice(
+                                        &note_id_seek,
+                                        &block_id_seek,
+                                        &file,
+                                        PlaybackStart::Seconds(secs),
+                                        cx,
+                                    );
                                 }
                             },
                         )
@@ -954,168 +1036,423 @@ impl Notebook {
         drawer.child(footer)
     }
 
-    fn audio_controls(&self, block: &Media, note: &Note, cx: &Cx) -> Div {
-        let note_id = note.id.clone();
-        let Some(file) = block.files.first().cloned() else {
-            return row();
-        };
-        let id = block.id.clone();
-        let p = &self.player;
-        let player_id = format!("{note_id}/{}", block.id);
-        let active = player_id == p.id;
-        let c = self.colors();
-        let bytes = file.byte_size();
-        let now_ms = Local::now().timestamp_millis().max(0) as u64;
-        let cleanup_days = transcript::effective_cleanup_days(
-            block.audio_policy.as_deref(),
-            self.db.settings.audio_cleanup_days,
-            self.db.settings.audio_cleanup_min_mb,
-            bytes,
-        );
-        let mut meta_parts = Vec::new();
-        if let Some(secs) = block.duration_secs {
-            meta_parts.push(transcript::format_duration(secs));
-        }
-        meta_parts.push(format_bytes(bytes));
-        if let Some(days) = cleanup_days {
-            let rem =
-                transcript::days_until_cleanup(block.recorded_at, note.modified, days, now_ms);
-            meta_parts.push(if self.db.settings.language == "en" {
-                format!("→ text in {rem}d")
-            } else {
-                format!("→ tekst za {rem}d")
-            });
-        }
-        let meta_line = meta_parts.join(" · ");
-
-        let mut controls = row().gap_2().flex_1().min_w_0().child(
-            self.strong(btn(
-                cx,
-                format!("play-{}", block.id),
-                icon(if active && !p.paused {
-                    I::Pause
-                } else {
-                    I::Play
-                }),
-                move |s, _, cx| {
-                    if !active || s.player.paused {
-                        s.touch_media(&id, &note_id, cx);
-                    }
-                    s.sound(if active {
-                        Action::Toggle
-                    } else {
-                        Action::Play(player_id.clone(), file.clone())
-                    });
-                },
-            ))
-            .rounded_full()
-            .size(px(34.))
-            .px_0(),
-        );
-        let mut waveform = row().h(px(28.)).gap(px(2.)).min_w_0().flex_1();
-        let bars = 40usize;
-        let progress = if active && p.duration > 0. {
-            (p.position / p.duration).clamp(0., 1.) * bars as f32
-        } else {
-            0.
-        };
-        for i in 0..bars {
-            let part = i as f32 / bars as f32;
-            let fill = (progress - i as f32).clamp(0., 1.);
-            let peak = if !block.peaks.is_empty() {
-                f32::from(block.peaks[i * block.peaks.len() / bars]) / 255.
-            } else if active {
-                p.peaks.get(i).copied().unwrap_or(0.1)
-            } else {
-                0.
-            };
-            let bar = div()
-                .relative()
-                .overflow_hidden()
-                .w_full()
-                .h(px(4. + peak.min(1.) * 21.))
-                .rounded_full()
-                .bg(c.dim.opacity(0.35))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(relative(fill))
-                        .bg(c.red),
-                );
-            waveform = waveform.child(
-                div()
-                    .id(format!("seek-{}-{i}", block.id))
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .child(bar)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        cx.stop_propagation();
-                        if active && s.player.duration > 0. {
-                            s.sound(Action::Seek(part));
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        controls = controls.child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c.ink)
-                                .truncate()
-                                .child(block.title.clone()),
-                        )
-                        .child(self.caption(meta_line).text_size(px(11.5)).truncate()),
-                )
-                .child(waveform),
-        );
-        if active {
-            controls = controls
-                .child(self.caption(format!(
-                    "{} / {}",
-                    duration(p.position),
-                    duration(p.duration)
-                )))
-                .child(
-                    btn(
-                        cx,
-                        format!("speed-{}", block.id),
-                        format!("{}×", p.speed),
-                        |s, _, _| s.sound(Action::Speed),
-                    )
-                    .bg(c.paper),
-                );
-        }
-        controls
-    }
-
-    pub fn media_card(&self, block: &Media, note: &Note, full: bool, cx: &Cx) -> Stateful<Div> {
-        let c = self.colors();
-        let album = block.kind == "album";
+    fn media_asleep(&self, note: &Note) -> bool {
         let days = self.db.settings.sleep_days;
-        let asleep = days > 0
+        days > 0
             && note.modified > 0
             && Local::now()
                 .timestamp_millis()
                 .saturating_sub(note.modified.max(note.last_media_use))
-                >= days * 86_400_000;
+                >= days * 86_400_000
+    }
+
+    fn play_voice(
+        &mut self,
+        note_id: &str,
+        media_id: &str,
+        file: &Attachment,
+        start: PlaybackStart,
+        cx: &mut Cx,
+    ) {
+        let id = format!("{note_id}/{media_id}");
+        if !cx.reduce_motion()
+            && self
+                .note(note_id)
+                .is_some_and(|note| self.media_asleep(note))
+        {
+            self.voice_wake = Some((id.clone(), Instant::now()));
+        }
+        let speed = self.playback_speeds.get(&id).copied().unwrap_or(1.);
+        self.touch_media(media_id, note_id, cx);
+        self.sound(Action::Play {
+            id,
+            file: file.clone(),
+            start,
+            speed,
+        });
+    }
+
+    fn audio_controls(
+        &self,
+        block: &Media,
+        note: &Note,
+        transcript: Option<Button>,
+        cx: &Cx,
+    ) -> Div {
+        let Some(file) = block.files.first().cloned() else {
+            return row().children(transcript);
+        };
+        let player_id = format!("{}/{}", note.id, block.id);
+        let player = &self.player;
+        let active = player_id == player.id;
+        let playing = active && !player.paused;
+        let asleep = !active && self.media_asleep(note);
+        let speed = self.playback_speeds.get(&player_id).copied().unwrap_or(1.);
+        let c = self.colors();
+
+        let bytes = file.byte_size();
+        let cleanup = transcript::effective_cleanup_days(
+            block.audio_policy.as_deref(),
+            self.db.settings.audio_cleanup_days,
+            self.db.settings.audio_cleanup_min_mb,
+            bytes,
+        )
+        .map(|days| {
+            let now = Local::now().timestamp_millis().max(0) as u64;
+            let remaining =
+                transcript::days_until_cleanup(block.recorded_at, note.modified, days, now);
+            if self.db.settings.language == "en" {
+                format!("Auto-text in {remaining}d")
+            } else {
+                format!("Zamiana na tekst za {remaining} dni")
+            }
+        });
+        let file_info: SharedString = if block.title.trim().is_empty() {
+            format_bytes(bytes)
+        } else {
+            format!("{} · {}", block.title, format_bytes(bytes))
+        }
+        .into();
+        let seconds = if active && player.duration > 0. {
+            Some((player.duration - player.position).max(0.))
+        } else {
+            block.duration_secs.map(|secs| secs as f32)
+        };
+        let time_left = seconds.map_or_else(|| "–:––".into(), duration);
+
+        let play = {
+            let (note_id, media_id, file) = (note.id.clone(), block.id.clone(), file.clone());
+            self.strong(tip_btn_plain(
+                cx,
+                format!("play-{}", block.id),
+                icon(if playing { I::Pause } else { I::Play }).size(px(19.)),
+                if playing {
+                    self.t("Pauza", "Pause")
+                } else {
+                    self.t("Odtwórz", "Play")
+                },
+                move |s, _, cx| {
+                    if active {
+                        if !playing {
+                            s.touch_media(&media_id, &note_id, cx);
+                        }
+                        s.sound(Action::Toggle);
+                    } else {
+                        s.play_voice(&note_id, &media_id, &file, PlaybackStart::Beginning, cx);
+                    }
+                },
+            ))
+            .rounded_full()
+            .size(px(39.))
+            .px_0()
+            .when(asleep, |play| play.bg(c.ink.opacity(0.6)))
+            .hover(|play| play.bg(c.red))
+        };
+
+        let wake = self
+            .voice_wake
+            .as_ref()
+            .and_then(|(id, start)| (id == &player_id).then(|| start.elapsed().as_secs_f32()));
+        let bars = 42;
+        let progress = if active && player.duration > 0. {
+            (player.position / player.duration).clamp(0., 1.) * bars as f32
+        } else {
+            0.
+        };
+        let mut waveform = row().h(px(32.)).min_w_0().flex_1().opacity(if asleep {
+            0.55
+        } else {
+            wake.map_or(1., |t| (0.55 + t).min(1.))
+        });
+        for i in 0..bars {
+            let part = (i as f32 + 0.5) / bars as f32;
+            let fill = (progress - i as f32).clamp(0., 1.);
+            let peak = if !block.peaks.is_empty() {
+                f32::from(block.peaks[i * block.peaks.len() / bars]) / 255.
+            } else if active && !player.peaks.is_empty() {
+                player.peaks[i * player.peaks.len() / bars]
+            } else {
+                0.
+            };
+            let rise = wake.map_or(1., |elapsed| {
+                let t = ((elapsed - (i % 3) as f32 * 0.1) / 0.8).clamp(0., 1.);
+                1. - 0.5 * (std::f32::consts::PI * t).sin()
+            });
+            let note_id = note.id.clone();
+            let media_id = block.id.clone();
+            let file = file.clone();
+            waveform = waveform.child(
+                row()
+                    .id(format!("seek-{}-{i}", block.id))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .relative()
+                            .overflow_hidden()
+                            .w(relative(0.56))
+                            .h(px(3. + peak.clamp(0., 1.).sqrt() * 22. * rise))
+                            .rounded_full()
+                            .bg(c.dim)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(relative(fill))
+                                    .bg(c.red),
+                            ),
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.stop_propagation();
+                        if s.busy.is_some() {
+                            return;
+                        }
+                        if active {
+                            if s.player.duration > 0. {
+                                s.sound(Action::Seek(part));
+                            }
+                        } else {
+                            s.play_voice(
+                                &note_id,
+                                &media_id,
+                                &file,
+                                PlaybackStart::Fraction(part),
+                                cx,
+                            );
+                        }
+                    })),
+            );
+        }
+
+        let speed_button = tip_btn_plain(
+            cx,
+            format!("speed-{}", block.id),
+            if speed == 1.5 && self.db.settings.language != "en" {
+                "1,5×".into()
+            } else {
+                format!("{speed}×")
+            },
+            self.t("Prędkość odtwarzania", "Playback speed"),
+            move |s, _, _| {
+                let current = s.playback_speeds.get(&player_id).copied().unwrap_or(1.);
+                let next = if current >= 2. { 1. } else { current + 0.5 };
+                if next == 1. {
+                    s.playback_speeds.remove(&player_id);
+                } else {
+                    s.playback_speeds.insert(player_id.clone(), next);
+                }
+                s.sound(Action::Speed {
+                    id: player_id.clone(),
+                    speed: next,
+                });
+            },
+        )
+        .h(px(28.))
+        .w(px(32.))
+        .px_0()
+        .rounded_full()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c.dim)
+        .hover(|button| button.bg(c.paper).text_color(c.ink));
+
+        col()
+            .w_full()
+            .max_w(px(380.))
+            .gap_1()
+            .child(
+                row()
+                    .w_full()
+                    .min_h(px(57.))
+                    .pl(px(9.))
+                    .pr(px(10.))
+                    .gap_2()
+                    .rounded_full()
+                    .bg(c.wash)
+                    .child(play)
+                    .child(waveform)
+                    .child(
+                        self.caption(time_left)
+                            .id("voice-duration")
+                            .flex_none()
+                            .min_w(px(29.))
+                            .text_right()
+                            .text_size(px(12.))
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(file_info.clone())
+                                    .build(w, cx)
+                            }),
+                    )
+                    .child(speed_button)
+                    .children(transcript),
+            )
+            .when_some(cleanup, |voice, label| {
+                voice.child(self.caption(label).pl(px(12.)).text_size(px(11.)))
+            })
+    }
+
+    fn album_card(&self, block: &Media, note: &Note, full: bool, cx: &Cx) -> Stateful<Div> {
+        let c = self.colors();
+        let count = block.files.len();
+        let cover_count = count.min(if full { 3 } else { 1 });
+        let asleep = self.media_asleep(note);
+        let size = if asleep {
+            PhotoSize::Sleeping
+        } else if full {
+            PhotoSize::Cover
+        } else {
+            PhotoSize::Thumbnail
+        };
+        let open = {
+            let album = block.clone();
+            let note_id = note.id.clone();
+            move |index, s: &mut Self, w: &mut Window, cx: &mut Cx| {
+                s.touch_media(&album.id, &note_id, cx);
+                s.media = Some(album.clone());
+                s.photo = index;
+                s.zoom = false;
+                s.panel = Panel::Gallery;
+                s.focus.focus(w, cx);
+            }
+        };
+
+        let mut strip = row().gap(px(3.)).h(px(if full { 156. } else { 76. }));
+        strip = if full {
+            strip.w_full()
+        } else {
+            strip.w(px(106.)).flex_none()
+        };
+        for (index, file) in block.files.iter().take(cover_count).enumerate() {
+            let corners = Corners {
+                top_left: if index == 0 {
+                    MEDIA_CARD_RADIUS
+                } else {
+                    px(0.)
+                },
+                top_right: if full && index + 1 == cover_count {
+                    MEDIA_CARD_RADIUS
+                } else {
+                    px(0.)
+                },
+                bottom_left: if full { px(0.) } else { MEDIA_CARD_RADIUS },
+                bottom_right: px(0.),
+            };
+            let open = open.clone();
+            strip = strip.child(
+                btn_plain(
+                    cx,
+                    ("open-photo", index),
+                    photo_preview(file, ObjectFit::Cover, size, corners),
+                    move |s, w, cx| open(index, s, w, cx),
+                )
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px_0()
+                .rounded_none()
+                .when(asleep, |image| image.opacity(0.83)),
+            );
+        }
+
+        let noun = if self.db.settings.language == "en" {
+            if count == 1 { "photo" } else { "photos" }
+        } else if count == 1 {
+            "zdjęcie"
+        } else if (2..=4).contains(&(count % 10)) && !(12..=14).contains(&(count % 100)) {
+            "zdjęcia"
+        } else {
+            "zdjęć"
+        };
+        let caption = col()
+            .min_w_0()
+            .gap(px(if full { 4. } else { 2. }))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(if block.title.is_empty() {
+                        self.t("Album ze zdjęciami", "Photo album").to_owned()
+                    } else {
+                        block.title.clone()
+                    }),
+            )
+            .child(
+                row()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .line_height(px(20.))
+                    .text_color(c.dim)
+                    .child(icon(I::Image).size(px(13.)))
+                    .child(format!("{count} {noun}"))
+                    .when(count > 0, |row| {
+                        row.child(icon(I::ChevronRight).size(px(13.)))
+                    }),
+            );
+        let label = if count > 0 {
+            btn_plain(cx, "open-album", caption, move |s, w, cx| open(0, s, w, cx))
+                .flex_1()
+                .min_w_0()
+                .h_auto()
+                .justify_start()
+                .px_0()
+                .hover(|button| button.text_color(c.red))
+                .into_any_element()
+        } else {
+            caption.flex_1().into_any_element()
+        };
+        let mut footer = row()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .px(px(if full { 15. } else { 13. }))
+            .py(px(if full { 14. } else { 10. }))
+            .child(label);
+        if full && self.draft.as_ref().is_some_and(|draft| !draft.read_only) {
+            let album = block.clone();
+            footer = footer.child(
+                tip_btn_plain(
+                    cx,
+                    "edit-media",
+                    icon(I::Pencil).size(px(16.)),
+                    self.t("Edytuj album", "Edit album"),
+                    move |s, w, cx| s.media_editor(Some(album.clone()), true, w, cx),
+                )
+                .size(px(32.))
+                .px_0()
+                .rounded(px(9.))
+                .bg(c.paper)
+                .text_color(c.dim)
+                .hover(|button| button.text_color(c.red)),
+            );
+        }
+        let card = if full { col() } else { row() };
+        card.id(format!("media-{}", block.id))
+            .w_full()
+            .flex_none()
+            .rounded(MEDIA_CARD_RADIUS)
+            .bg(c.wash)
+            .my(px(if full { 10. } else { 6. }))
+            .when(count > 0, |card| card.child(strip))
+            .child(if full { footer } else { footer.flex_1() })
+    }
+
+    pub fn media_card(&self, block: &Media, note: &Note, full: bool, cx: &Cx) -> Stateful<Div> {
+        let c = self.colors();
+        if block.kind == "album" {
+            return self.album_card(block, note, full, cx);
+        }
+        let asleep = self.media_asleep(note);
         let mut card = row()
             .id(format!("media-{}", block.id))
             .bg(c.wash)
-            .rounded_lg()
+            .rounded(MEDIA_CARD_RADIUS)
             .w_full()
             .gap_3()
             .p_2()
@@ -1132,13 +1469,18 @@ impl Notebook {
                         .flex_none()
                         .w(px(52.))
                         .h(px(72.))
-                        .rounded_md()
+                        .rounded(MEDIA_THUMB_RADIUS)
                         .overflow_hidden()
                         .bg(rgb(0xfffefa))
                         .border_1()
                         .border_color(c.line)
                         .shadow_sm()
-                        .child(photo(file, ObjectFit::Cover)),
+                        .child(photo_preview(
+                            file,
+                            ObjectFit::Cover,
+                            PhotoSize::Full,
+                            MEDIA_THUMB_RADIUS.into(),
+                        )),
                 );
             }
             let title = if block.title.is_empty() {
@@ -1233,7 +1575,7 @@ impl Notebook {
                         .flex_none()
                         .w(px(50.))
                         .h(px(66.))
-                        .rounded_md()
+                        .rounded(MEDIA_THUMB_RADIUS)
                         .overflow_hidden()
                         .bg(rgb(0xffffff))
                         .border_1()
@@ -1242,7 +1584,8 @@ impl Notebook {
                         .child(
                             img(ImageSource::Image(img_arc))
                                 .size_full()
-                                .object_fit(ObjectFit::Cover),
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(MEDIA_THUMB_RADIUS),
                         )
                         .into_any_element()
                 } else {
@@ -1250,7 +1593,7 @@ impl Notebook {
                         .flex_none()
                         .w(px(50.))
                         .h(px(66.))
-                        .rounded_md()
+                        .rounded(MEDIA_THUMB_RADIUS)
                         .bg(c.paper)
                         .border_1()
                         .border_color(c.line)
@@ -1461,53 +1804,7 @@ impl Notebook {
                         ),
                 );
             }
-            return card.border_1().border_color(c.line).p_3().child(box_col);
-        }
-        if album {
-            let mut strip = row().gap_1();
-            for (i, file) in block
-                .files
-                .iter()
-                .take(if full { 3 } else { 1 })
-                .enumerate()
-            {
-                let block = block.clone();
-                let note_id = note.id.clone();
-                strip = strip.child(
-                    btn(
-                        cx,
-                        ("open-photo", i),
-                        photo_preview(file, ObjectFit::Cover, Some(asleep)),
-                        move |s, w, cx| {
-                            s.touch_media(&block.id, &note_id, cx);
-                            s.media = Some(block.clone());
-                            s.photo = i;
-                            s.zoom = false;
-                            s.panel = Panel::Gallery;
-                            s.focus.focus(w, cx);
-                        },
-                    )
-                    .w(px(if full { 98. } else { 76. }))
-                    .h(px(if full { 76. } else { 58. }))
-                    .px_0()
-                    .overflow_hidden(),
-                );
-            }
-            card = card.child(strip).child(
-                col()
-                    .flex_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(block.title.clone()),
-                    )
-                    .child(self.caption(format!(
-                        "{}: {}",
-                        self.t("Zdjęcia", "Photos"),
-                        block.files.len()
-                    ))),
-            );
+            card.border_1().border_color(c.line).p_3().child(box_col)
         } else {
             let key = (note.id.clone(), block.id.clone());
             let open = self.expanded_transcripts.contains(&key);
@@ -1524,59 +1821,82 @@ impl Notebook {
             let bytes = block.files.first().map_or(0, Attachment::byte_size);
             let is_large = bytes >= 1_500_000 || block.duration_secs.unwrap_or(0) >= 180;
 
-            let mut audio_col = col().flex_1().min_w_0().gap_2().child(
-                row()
-                    .w_full()
-                    .gap_2()
-                    .child(self.audio_controls(block, note, cx))
-                    .child(
-                        tip_btn(
-                            cx,
-                            format!("transcript-toggle-{}", block.id),
-                            icon(I::Captions).size(px(15.)),
-                            self.t("Transkrypcja i grep", "Transcript & grep"),
-                            move |s, w, cx| {
-                                let k = (toggle_note_id.clone(), toggle_block.id.clone());
-                                if s.expanded_transcripts.contains(&k) {
-                                    s.expanded_transcripts.remove(&k);
-                                } else {
-                                    s.expanded_transcripts.insert(k.clone());
-                                    if toggle_block
-                                        .transcript
-                                        .as_deref()
-                                        .is_some_and(|t| t.len() > 220)
-                                    {
-                                        s.transcript_search_open.insert(k.clone());
-                                        s.ensure_transcript_search(k, w, cx);
-                                    }
-                                    if toggle_block
-                                        .transcript
-                                        .as_deref()
-                                        .is_none_or(|t| t.trim().is_empty())
-                                        && !toggle_note_id.is_empty()
-                                    {
-                                        s.request_urgent_transcription(
-                                            &toggle_note_id,
-                                            &toggle_block,
-                                            cx,
-                                        );
-                                    }
-                                }
-                                s.invalidate_note(&toggle_note_id);
-                                cx.notify();
-                            },
-                        )
-                        .size(px(30.))
-                        .px_0()
-                        .rounded_md()
-                        .bg(if open { c.peach } else { c.paper })
-                        .text_color(if open || has_transcript { c.ink } else { c.dim }),
-                    ),
-            );
+            let transcript_button = tip_btn_plain(
+                cx,
+                format!("transcript-toggle-{}", block.id),
+                icon(I::Captions).size(px(15.)),
+                self.t("Transkrypcja i grep", "Transcript & grep"),
+                move |s, w, cx| {
+                    let k = (toggle_note_id.clone(), toggle_block.id.clone());
+                    if s.expanded_transcripts.contains(&k) {
+                        s.expanded_transcripts.remove(&k);
+                    } else {
+                        s.expanded_transcripts.insert(k.clone());
+                        if toggle_block
+                            .transcript
+                            .as_deref()
+                            .is_some_and(|t| t.len() > 220)
+                        {
+                            s.transcript_search_open.insert(k.clone());
+                            s.ensure_transcript_search(k, w, cx);
+                        }
+                        if toggle_block
+                            .transcript
+                            .as_deref()
+                            .is_none_or(|t| t.trim().is_empty())
+                            && !toggle_note_id.is_empty()
+                        {
+                            s.request_urgent_transcription(&toggle_note_id, &toggle_block, cx);
+                        }
+                    }
+                    s.invalidate_note(&toggle_note_id);
+                    cx.notify();
+                },
+            )
+            .size(px(30.))
+            .px_0()
+            .rounded_full()
+            .bg(if open { c.peach } else { c.wash })
+            .text_color(if open || busy {
+                c.red
+            } else if has_transcript {
+                c.ink
+            } else {
+                c.dim
+            })
+            .hover(|button| button.bg(c.paper).text_color(c.red));
+            let mut controls = row().min_w_0().gap_1().child(self.audio_controls(
+                block,
+                note,
+                Some(transcript_button),
+                cx,
+            ));
+            if full && self.draft.as_ref().is_some_and(|draft| !draft.read_only) {
+                let block = block.clone();
+                controls = controls.child(
+                    tip_btn(
+                        cx,
+                        "edit-media",
+                        icon(I::Pencil).size(px(15.)),
+                        self.t("Edytuj głosówkę", "Edit voice note"),
+                        move |s, w, cx| s.media_editor(Some(block.clone()), false, w, cx),
+                    )
+                    .size(px(30.))
+                    .px_0()
+                    .text_color(c.dim),
+                );
+            }
+            let mut audio_col = col()
+                .w_full()
+                .min_w_0()
+                .max_w(px(560.))
+                .gap_2()
+                .child(controls);
             if open {
-                if let Some(t) = block.transcript.as_deref().filter(|s| !s.trim().is_empty()) {
-                    audio_col =
-                        audio_col.child(self.transcript_drawer(block, note, t, true, writable, cx));
+                let panel = if let Some(t) =
+                    block.transcript.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    self.transcript_drawer(block, note, t, true, writable, cx)
                 } else if busy {
                     let (pct_opt, partial) = match live_prog {
                         Some((p, part)) => (Some(*p), part.as_str()),
@@ -1627,22 +1947,42 @@ impl Notebook {
                                 .child(partial.to_owned()),
                         );
                     }
-                    audio_col = audio_col.child(prog_box);
+                    prog_box
                 } else {
-                    audio_col = audio_col.child(
-                        div()
-                            .w_full()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(c.line)
-                            .text_size(px(12.5))
-                            .text_color(c.dim)
-                            .child(self.t(
-                                "Zapisz notatkę, aby wykonać transkrypcję.",
-                                "Save note to transcribe this recording.",
-                            )),
-                    );
-                }
+                    div()
+                        .w_full()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(c.line)
+                        .text_size(px(12.5))
+                        .text_color(c.dim)
+                        .child(self.t(
+                            "Zapisz notatkę, aby wykonać transkrypcję.",
+                            "Save note to transcribe this recording.",
+                        ))
+                };
+                audio_col = audio_col.child(
+                    col()
+                        .id("voice-transcript")
+                        .w_full()
+                        .rounded(MEDIA_CARD_RADIUS)
+                        .p_3()
+                        .bg(c.wash)
+                        .cursor_default()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(panel)
+                        .with_animation(
+                            "voice-transcript-reveal",
+                            Animation::new(Duration::from_millis(230))
+                                .with_easing(ease_out_quint()),
+                            |panel, t| {
+                                panel
+                                    .relative()
+                                    .top(px(6. * (1. - t)))
+                                    .opacity(0.25 + 0.75 * t)
+                            },
+                        ),
+                );
             }
             // Non-intrusive lecture storage decision strip when large recording is transcribed and policy unset
             if is_large && has_transcript && writable && block.audio_policy.is_none() {
@@ -1718,15 +2058,12 @@ impl Notebook {
                         ),
                 );
             }
-            card = card.child(audio_col);
+            col()
+                .id(format!("media-{}", block.id))
+                .w_full()
+                .py_1()
+                .child(audio_col)
         }
-        if full && self.draft.as_ref().is_some_and(|d| !d.read_only) {
-            let block = block.clone();
-            card = card.child(btn(cx, "edit-media", icon(I::Pencil), move |s, w, cx| {
-                s.media_editor(Some(block.clone()), album, w, cx)
-            }));
-        }
-        card
     }
 
     pub fn media_panel(&self, cx: &Cx) -> Div {
@@ -1803,7 +2140,7 @@ impl Notebook {
                     .draft
                     .as_ref()
                     .map_or(&placeholder, |draft| &draft.original);
-                pane = pane.child(self.audio_controls(block, target_note, cx));
+                pane = pane.child(self.audio_controls(block, target_note, None, cx));
             }
             pane = pane.child(
                 btn(
@@ -1987,6 +2324,7 @@ impl Notebook {
             }
             whisper::WhisperEvent::DictationResult { id, text } => {
                 if self.mic_mode == MicUiMode::TranscribingDictation(id) {
+                    self.dictation_preview = None;
                     self.mic_mode = MicUiMode::Idle;
                     let today = Local::now().date_naive();
                     let tagged = notatnik_core::dates_nlp::apply_date_tags(&text, today, false);
@@ -2006,6 +2344,7 @@ impl Notebook {
             }
             whisper::WhisperEvent::DictationError { id, error } => {
                 if self.mic_mode == MicUiMode::TranscribingDictation(id) {
+                    self.dictation_preview = None;
                     self.mic_mode = MicUiMode::Idle;
                     self.message = Some(format!("{}: {error}", self.t("Dyktowanie", "Dictation")));
                 }

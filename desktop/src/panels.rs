@@ -81,7 +81,7 @@ impl Notebook {
             }
             Panel::Search => {
                 self.scope = self.selected.is_some();
-                let hint = self.t("Szukaj w notatkach…", "Search notes…");
+                let hint = self.t("Szukaj w treści…", "Search notes…");
                 self.query.update(cx, |s, cx| {
                     s.set_placeholder(hint, w, cx);
                     s.focus(w, cx);
@@ -165,7 +165,50 @@ impl Notebook {
         let query = self.query.read(cx).value();
         if query.trim().is_empty() {
             self.search_pending = false;
-            self.matches.clear();
+            let scope_book = self.scope.then(|| self.selected.as_deref()).flatten();
+            let mut notes: Vec<&Note> = self
+                .db
+                .notes
+                .iter()
+                .filter(|n| scope_book.is_none_or(|b| n.book_id == b))
+                .collect();
+            notes.sort_by_key(|n| std::cmp::Reverse(n.modified));
+            let lang = self.db.settings.language.clone();
+            self.matches = notes
+                .into_iter()
+                .map(|n| {
+                    let preview = n
+                        .body
+                        .lines()
+                        .find_map(|line| {
+                            if let Some(id) = rich_doc::media_id_from_line(line) {
+                                n.media
+                                    .iter()
+                                    .find(|m| m.id == id)
+                                    .map(|m| m.title.clone())
+                                    .filter(|t| !t.trim().is_empty())
+                            } else {
+                                let clean = plain_snippet(line, &lang, false);
+                                (!clean.is_empty()).then_some(clean)
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            self.book(&n.book_id)
+                                .map_or_else(String::new, |b| b.name.clone())
+                        });
+                    Hit {
+                        id: n.id.clone(),
+                        line: 0,
+                        text: preview,
+                        column: None,
+                        length: None,
+                        date: String::new(),
+                        media_id: None,
+                        marker_id: None,
+                        marker_y: None,
+                    }
+                })
+                .collect();
             self.cursor = 0;
             self.search_scroll.set_offset(point(px(0.), px(0.)));
         } else {
@@ -180,43 +223,186 @@ impl Notebook {
         cx.notify();
     }
 
-    fn search_panel(&self, cx: &Cx) -> Div {
-        let c = self.colors();
-        let mut choices = row().gap_1().child(self.chip(
-            cx,
-            self.t("Wszystkie", "All notes"),
-            !self.scope,
-            |s, _, cx| {
-                s.scope = false;
-                s.search(cx);
-            },
-        ));
-        if let Some(book) = self.active() {
-            choices = choices.child(
-                btn(cx, "here", book.name.clone(), |s, _, cx| {
-                    s.scope = true;
-                    s.search(cx);
-                })
-                .max_w(px(205.))
-                .overflow_hidden()
-                .when(self.scope, |b| b.text_color(c.red).bg(c.peach)),
-            );
+    fn format_modified(&self, modified_ms: i64) -> String {
+        use chrono::TimeZone;
+        let Some(dt) = Local.timestamp_millis_opt(modified_ms).single() else {
+            return String::new();
+        };
+        let today = Local::now().date_naive();
+        let d = dt.date_naive();
+        if d == today {
+            format!("{}, {}", self.t("Dziś", "Today"), dt.format("%H:%M"))
+        } else if d == today.pred_opt().unwrap_or(today) {
+            format!("{}, {}", self.t("Wczoraj", "Yesterday"), dt.format("%H:%M"))
+        } else {
+            let months_pl = [
+                "sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru",
+            ];
+            let months_en = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let m = if self.db.settings.language == "en" {
+                months_en[d.month0() as usize]
+            } else {
+                months_pl[d.month0() as usize]
+            };
+            if d.year() == today.year() {
+                format!("{} {m}", d.day())
+            } else {
+                format!("{} {m} {}", d.day(), d.year())
+            }
         }
-        choices = choices.child(space()).child(self.caption(self.t(
-            "↑ ↓  Wybierz     Enter  Otwórz",
-            "↑ ↓  Select     Enter  Open",
-        )));
+    }
+
+    fn search_modal(&self, w: &Window, cx: &Cx) -> Stateful<Div> {
+        let c = self.colors();
+        let query_text = self.query.read(cx).value();
+        let query_empty = query_text.trim().is_empty();
+        let modal_w = (w.viewport_size().width - px(44.)).min(px(832.));
+        let split_h = (w.viewport_size().height - px(200.)).clamp(px(280.), px(376.));
+
+        let kbd = |label: &'static str| {
+            row()
+                .justify_center()
+                .min_w(px(22.))
+                .h(px(22.))
+                .px(px(6.))
+                .rounded(px(5.))
+                .bg(c.wash)
+                .text_size(px(11.5))
+                .text_color(c.dim)
+                .child(label)
+        };
+
+        let mini_book = |color: &str| {
+            let tint = u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(0x5b83cd);
+            div()
+                .relative()
+                .flex_none()
+                .rounded(px(2.5))
+                .w(px(13.))
+                .h(px(17.))
+                .bg(rgb(tint))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(1.5))
+                        .top_0()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .bg(rgba(0xffffff66)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(1.))
+                        .left(px(1.5))
+                        .w(px(10.))
+                        .h(px(1.5))
+                        .bg(rgb(0xfff7df)),
+                )
+        };
+
+        let scope_content = if self.scope
+            && let Some(book) = self.active()
+        {
+            row()
+                .gap(px(7.))
+                .child(mini_book(&book.color))
+                .child(
+                    div()
+                        .max_w(px(150.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(c.ink)
+                        .child(book.name.clone()),
+                )
+                .child(icon(I::ChevronDown).size(px(13.)).text_color(c.dim))
+        } else {
+            row()
+                .gap(px(7.))
+                .child(icon(I::Layers).size(px(14.)).text_color(c.dim))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(c.ink)
+                        .child(self.t("Wszystkie", "All notes")),
+                )
+                .when(self.active().is_some(), |r| {
+                    r.child(icon(I::ChevronDown).size(px(13.)).text_color(c.dim))
+                })
+        };
+
+        let top = row()
+            .px(px(20.))
+            .py(px(14.))
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(c.line)
+            .child(icon(I::Search).size(px(20.)).text_color(c.dim))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.query)
+                        .appearance(false)
+                        .px_0()
+                        .py_0()
+                        .text_size(px(18.)),
+                ),
+            )
+            .child(
+                btn(cx, "search-scope", scope_content, |s, _, cx| {
+                    if s.active().is_some() {
+                        s.scope = !s.scope;
+                        s.search(cx);
+                    }
+                })
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(px(9.))
+                .bg(c.wash),
+            )
+            .child(
+                btn(cx, "close", icon(I::X).size(px(18.)), |s, w, cx| {
+                    s.dismiss(w, cx)
+                })
+                .size(px(28.))
+                .px_0()
+                .text_color(c.dim),
+            );
+
         let mut list = col()
             .id("results")
+            .w(relative(0.46))
+            .h(split_h)
+            .p(px(8.))
+            .gap(px(2.))
             .overflow_y_scroll()
-            .track_scroll(&self.search_scroll)
-            .h(px(216.))
-            .gap_1();
+            .track_scroll(&self.search_scroll);
+
+        if !self.matches.is_empty() {
+            let summary = if query_empty {
+                format!("{} · {}", self.t("Notatki", "Notes"), self.matches.len())
+            } else {
+                format!("{} · {}", self.t("Wyniki", "Results"), self.matches.len())
+            };
+            list = list.child(
+                div()
+                    .px(px(11.))
+                    .pt(px(6.))
+                    .pb(px(8.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.dim)
+                    .child(summary),
+            );
+        }
+
         for (i, hit) in self.matches.iter().enumerate() {
             let Some(note) = self.note(&hit.id) else {
                 continue;
             };
             let hit = hit.clone();
+            let selected = i == self.cursor;
             let is_marker = hit.marker_id.is_some();
             let hit_preview = if is_marker || hit.line == 0 {
                 hit.text.clone()
@@ -228,7 +414,7 @@ impl Notebook {
                     .gap_1()
                     .text_size(px(13.))
                     .text_color(c.red)
-                    .child(icon(I::Bookmark).size(px(13.)).text_color(c.red))
+                    .child(icon(I::Bookmark).size(px(12.)).text_color(c.red))
                     .child(
                         div()
                             .flex_1()
@@ -237,46 +423,147 @@ impl Notebook {
                             .child(hit_preview.trim_start_matches("§ ").to_owned()),
                     )
             } else {
-                self.caption(hit_preview).truncate()
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .text_color(c.dim)
+                    .truncate()
+                    .child(hit_preview)
             };
-            let content = col()
+            let title_str = if note.title.is_empty() {
+                self.t("Bez tytułu", "Untitled").to_owned()
+            } else {
+                note.title.clone()
+            };
+            let lead = if note.emoji.is_empty() {
+                row()
+                    .w(px(26.))
+                    .h(px(24.))
+                    .justify_center()
+                    .child(icon(I::FileText).size(px(16.)).text_color(c.dim))
+            } else {
+                row()
+                    .w(px(26.))
+                    .h(px(24.))
+                    .justify_center()
+                    .text_size(px(19.))
+                    .child(note.emoji.clone())
+            };
+            let content = row()
                 .w_full()
+                .items_start()
+                .gap(px(10.))
+                .child(lead)
                 .child(
-                    div()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{} {}", note.emoji, note.title)),
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.ink)
+                                .truncate()
+                                .child(title_str),
+                        )
+                        .child(subtitle),
                 )
-                .child(subtitle);
+                .when(!query_empty && hit.line > 0, |r| {
+                    r.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(if selected { c.red } else { c.dim })
+                            .child(format!("L{}", hit.line + 1)),
+                    )
+                });
             list = list.child(
-                btn(cx, ("hit", i), content, move |s, w, cx| s.jump(&hit, w, cx))
-                    .h(px(56.))
+                btn_plain(cx, ("hit", i), content, move |s, w, cx| s.jump(&hit, w, cx))
+                    .w_full()
+                    .h_auto()
+                    .px(px(10.))
+                    .py(px(9.))
+                    .rounded(px(12.))
                     .justify_start()
-                    .when(i == self.cursor, |b| b.bg(c.peach)),
+                    .border_1()
+                    .border_color(if selected { c.line } else { rgba(0x00000000) })
+                    .when(selected, |b| b.bg(c.wash))
+                    .when(!selected, |b| b.hover(|h| h.bg(c.wash.opacity(0.6)))),
             );
         }
+
+        if self.matches.is_empty() && !self.search_pending {
+            list = list.child(
+                div()
+                    .w_full()
+                    .py_10()
+                    .text_center()
+                    .text_size(px(13.5))
+                    .text_color(c.dim)
+                    .child(self.t("Brak wyników", "No results")),
+            );
+        }
+
         let mut detail = col()
-            .gap_1()
-            .p_3()
-            .h(px(122.))
-            .bg(c.wash)
-            .rounded_lg()
-            .overflow_hidden();
+            .id("search-context")
+            .w(relative(0.54))
+            .h(split_h)
+            .border_l_1()
+            .border_color(c.line)
+            .p(px(24.))
+            .gap(px(10.))
+            .overflow_y_scroll();
+
         if let Some(hit) = self.matches.get(self.cursor)
             && let Some(note) = self.note(&hit.id)
         {
-            let book = self.book(&note.book_id).map_or("", |b| b.name.as_str());
+            let book = self.book(&note.book_id);
+            let book_name = book.map_or("", |b| b.name.as_str());
+            let meta_right = if hit.marker_id.is_some() {
+                self.t("Znacznik na kartce", "Sheet marker").to_owned()
+            } else if !query_empty && hit.line > 0 {
+                format!("{} {}", self.t("Wiersz", "Line"), hit.line + 1)
+            } else {
+                self.format_modified(note.modified)
+            };
+            detail = detail
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .mb(px(4.))
+                        .text_size(px(12.5))
+                        .text_color(c.dim)
+                        .when_some(book, |r, b| r.child(mini_book(&b.color)))
+                        .child(div().truncate().child(book_name.to_owned()))
+                        .child(space())
+                        .child(div().flex_none().child(meta_right)),
+                )
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .items_start()
+                        .mb(px(2.))
+                        .when(!note.emoji.is_empty(), |r| {
+                            r.child(div().text_size(px(22.)).child(note.emoji.clone()))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(20.))
+                                .line_height(px(26.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c.ink)
+                                .child(if note.title.is_empty() {
+                                    self.t("Bez tytułu", "Untitled").to_owned()
+                                } else {
+                                    note.title.clone()
+                                }),
+                        ),
+                );
+
             if hit.marker_id.is_some() {
                 detail = detail
-                    .child(
-                        self.caption(format!(
-                            "{}   /   {}   ·   {}",
-                            book,
-                            note.title,
-                            self.t("Znacznik na kartce", "Sheet marker")
-                        ))
-                        .truncate(),
-                    )
                     .child(
                         row()
                             .gap_2()
@@ -288,7 +575,6 @@ impl Notebook {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
                                     .child(hit.text.trim_start_matches("§ ").to_owned()),
                             ),
                     )
@@ -299,27 +585,13 @@ impl Notebook {
                         ))
                         .mt_1(),
                     );
-            } else {
-                detail = detail.child(
-                    self.caption(format!(
-                        "{}   /   {}   ·   {} {}",
-                        book,
-                        note.title,
-                        self.t("wiersz", "line"),
-                        hit.line
-                    ))
-                    .truncate(),
-                );
-                let start = hit.line.saturating_sub(1);
-                for (i, line) in std::iter::once(note.title.as_str())
-                    .chain(note.body.lines())
-                    .enumerate()
-                    .skip(start)
-                    .take(3)
-                {
-                    let clean = if i == 0 {
-                        line.to_owned()
-                    } else if let Some(id) = rich_doc::media_id_from_line(line) {
+            } else if query_empty {
+                let mut shown = 0;
+                for line in note.body.lines() {
+                    if shown >= 8 {
+                        break;
+                    }
+                    let clean = if let Some(id) = rich_doc::media_id_from_line(line) {
                         note.media
                             .iter()
                             .find(|m| m.id == id)
@@ -328,33 +600,106 @@ impl Notebook {
                     } else {
                         plain_snippet(line, &self.db.settings.language, false)
                     };
+                    if clean.trim().is_empty() {
+                        continue;
+                    }
+                    shown += 1;
                     detail = detail.child(
                         div()
-                            .truncate()
-                            .when(i == hit.line, |l| {
-                                l.text_color(c.red).font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(14.))
+                            .line_height(px(22.))
+                            .text_color(c.dim)
+                            .child(clean),
+                    );
+                }
+            } else {
+                let start = hit.line.saturating_sub(2);
+                for (i, line) in std::iter::once(note.title.as_str())
+                    .chain(note.body.lines())
+                    .enumerate()
+                    .skip(start)
+                    .take(6)
+                {
+                    if i == 0 {
+                        continue;
+                    }
+                    let clean = if let Some(id) = rich_doc::media_id_from_line(line) {
+                        note.media
+                            .iter()
+                            .find(|m| m.id == id)
+                            .map(|m| m.title.clone())
+                            .unwrap_or_default()
+                    } else {
+                        plain_snippet(line, &self.db.settings.language, false)
+                    };
+                    if clean.trim().is_empty() {
+                        continue;
+                    }
+                    let is_match = i == hit.line;
+                    detail = detail.child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(22.))
+                            .text_color(if is_match { c.ink } else { c.dim })
+                            .when(is_match, |d| {
+                                d.px(px(6.))
+                                    .py(px(2.))
+                                    .mx(px(-6.))
+                                    .rounded(px(6.))
+                                    .bg(c.peach)
+                                    .font_weight(FontWeight::MEDIUM)
                             })
                             .child(clean),
                     );
                 }
             }
-        } else if self.query.read(cx).value().trim().is_empty() {
-            list = list.child(
-                self.caption(self.t(
-                    "Wpisz fragment tytułu lub treści.",
-                    "Type part of a title or note.",
-                ))
-                .mt_4(),
-            );
-        } else if !self.search_pending {
-            list = list.child(self.caption(self.t("Brak wyników", "No matches")).mt_4());
         }
+
+        let footer = row()
+            .px(px(20.))
+            .py(px(11.))
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(c.line)
+            .text_size(px(12.))
+            .text_color(c.dim)
+            .child(kbd("↑"))
+            .child(kbd("↓"))
+            .child(self.t("Nawigacja", "Navigate"))
+            .child(div().ml(px(6.)).child(kbd("esc")))
+            .child(self.t("Zamknij", "Close"))
+            .child(space())
+            .when(!self.matches.is_empty(), |r| {
+                r.child(
+                    btn(
+                        cx,
+                        "search-open-hit",
+                        row()
+                            .gap(px(8.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c.ink)
+                            .child(self.t("Otwórz w notatce", "Open in note"))
+                            .child(kbd("↵")),
+                        |s, w, cx| s.apply(w, cx),
+                    )
+                    .h(px(28.))
+                    .px(px(6.)),
+                )
+            });
+
         col()
-            .gap_3()
-            .child(Input::new(&self.query).cleanable(true))
-            .child(choices)
-            .child(list)
-            .child(detail)
+            .id("search-modal")
+            .w(modal_w)
+            .rounded(px(20.))
+            .shadow_xl()
+            .bg(c.paper)
+            .border_1()
+            .border_color(c.line)
+            .overflow_hidden()
+            .child(top)
+            .child(row().items_stretch().child(list).child(detail))
+            .child(footer)
     }
 
     fn share_panel(&self, cx: &Cx) -> Div {
@@ -551,7 +896,7 @@ impl Notebook {
             };
             let save = cx.prompt_for_new_path(
                 dirs.document_dir().unwrap_or(dirs.home_dir()),
-                Some("Notatnik.json"),
+                Some("Sputnik.json"),
             );
             cx.spawn_in(w, async move |this, cx| {
                 let path = save.await;
@@ -778,8 +1123,19 @@ impl Notebook {
         if self.panel == Panel::PdfViewer {
             return overlay.child(self.pdf_viewer_view(w, cx));
         }
+        if self.panel == Panel::Search {
+            return overlay
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, w, cx| s.dismiss(w, cx)),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.search_modal(w, cx)),
+                );
+        }
         let title = match self.panel {
-            Panel::Search => self.t("Szukaj", "Search"),
             Panel::Create => self.t("Nowy notatnik", "New notebook"),
             Panel::Rename => self.t("Edytuj notatnik", "Edit notebook"),
             Panel::Settings => self.t("Ustawienia", "Settings"),
@@ -795,7 +1151,6 @@ impl Notebook {
         };
         let width = match self.panel {
             Panel::Date => 722.,
-            Panel::Search => 620.,
             _ => 520.,
         };
         let mut content = col().gap_4().child(
@@ -810,7 +1165,6 @@ impl Notebook {
                 .child(btn(cx, "close", icon(I::X), |s, w, cx| s.dismiss(w, cx)).text_color(c.dim)),
         );
         let pane = match self.panel {
-            Panel::Search => self.search_panel(cx),
             Panel::Share => self.share_panel(cx),
             Panel::Settings => self.settings_panel(cx),
             Panel::Date => self.date_panel(cx),

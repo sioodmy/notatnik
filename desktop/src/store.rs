@@ -132,7 +132,7 @@ pub struct Media {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Attachment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    page: Option<u32>,
+    pub page: Option<u32>,
     pub mime: String,
     pub data: Arc<str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +173,32 @@ impl Attachment {
         file
     }
 
+    pub fn sheet_scene(json_bytes: Vec<u8>) -> Self {
+        Self {
+            page: None,
+            mime: "application/vnd.notatnik.sheet+json".into(),
+            data: STANDARD.encode(&json_bytes).into(),
+            preview: None,
+            image: None,
+            preview_image: None,
+        }
+    }
+
+    pub fn sheet_page(page: u32, jpeg_bytes: Vec<u8>) -> Self {
+        let mut file = Self {
+            page: Some(page),
+            mime: "image/jpeg".into(),
+            data: STANDARD.encode(&jpeg_bytes).into(),
+            preview: None,
+            image: None,
+            preview_image: None,
+        };
+        if page == 0 {
+            file.prepare_image(Some(jpeg_bytes));
+        }
+        file
+    }
+
     pub(crate) fn prepare_image(&mut self, bytes: Option<Vec<u8>>) {
         let format = match self.mime.as_str() {
             "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
@@ -187,7 +213,7 @@ impl Attachment {
     }
 }
 
-pub fn thumbnail(original: &Image, cold: bool) -> Option<Arc<Image>> {
+pub fn thumbnail(original: &Image, size: u32, blur: bool) -> Option<Arc<Image>> {
     use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
     let mut reader = ImageReader::new(Cursor::new(&original.bytes))
         .with_guessed_format()
@@ -201,8 +227,8 @@ pub fn thumbnail(original: &Image, cold: bool) -> Option<Arc<Image>> {
     let orientation = decoder.orientation().ok()?;
     let mut small = DynamicImage::from_decoder(decoder)
         .ok()?
-        .thumbnail(if cold { 48 } else { 200 }, if cold { 48 } else { 200 });
-    if cold {
+        .thumbnail(size, size);
+    if blur {
         small = small.blur(0.9);
     }
     small.apply_orientation(orientation);
@@ -234,6 +260,7 @@ pub struct Hit {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Effect {
     Refresh,
+    MoveNote,
     Poll,
     TouchMedia,
     SetTranscript,

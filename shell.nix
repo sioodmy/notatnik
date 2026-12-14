@@ -14,8 +14,8 @@ let
 in
 pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
-    rustc cargo rustfmt clippy pkg-config nodejs_22 actionlint
-    (python3.withPackages (p: [ p.pyside6 p.sympy ]))
+    rustc cargo rustfmt clippy pkg-config actionlint llama-cpp
+    (python3.withPackages (p: [ p.sympy ]))
   ];
   buildInputs = libs;
   # wgpu, Wayland and X11 load some libraries at runtime.

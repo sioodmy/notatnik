@@ -165,7 +165,7 @@ function HighlightedSegmentText({
           key={keyCounter++}
           style={{
             backgroundColor: isCurrent ? c.button : c.tint,
-            color: isCurrent ? '#fff' : c.accent,
+            color: isCurrent ? c.onButton : c.accent,
             fontWeight: isCurrent ? '700' : '600',
           }}>
           {hitSlice}
@@ -608,7 +608,7 @@ function Wave({ progress = 0, peaks = [] }: { progress?: number; peaks?: number[
   const bars = 34;
   const p = Math.max(0, Math.min(1, progress)) * bars;
   return (
-    <View pointerEvents="none" style={[styles.row, { flex: 1, gap: 2, height: 38 }]}>
+    <View pointerEvents="none" style={[styles.row, { flex: 1, gap: 1.5, height: 34, overflow: 'hidden' }]}>
       {Array.from({ length: bars }, (_, i) => {
         const fill = Math.max(0, Math.min(1, p - i));
         return (
@@ -616,7 +616,7 @@ function Wave({ progress = 0, peaks = [] }: { progress?: number; peaks?: number[
             key={i}
             style={{
               flex: 1,
-              height: 4 + ((peaks[Math.floor((i * peaks.length) / bars)] ?? 0) / 255) * 26,
+              height: 3 + ((peaks[Math.floor((i * peaks.length) / bars)] ?? 0) / 255) * 23,
               borderRadius: 3,
               overflow: 'hidden',
               backgroundColor: c.dim + '66',
@@ -686,13 +686,15 @@ function Player({
   const seek = (seconds: number) =>
     player.seekTo(Math.max(0, Math.min(status.duration, seconds))).catch(() => setError(true));
 
-  if (error) return <Button label={t('Błąd odtwarzania · zamknij', 'Playback error · close')} onPress={() => select()} />;
+  if (error) return <Button style={styles.grow} label={t('Błąd odtwarzania · zamknij', 'Playback error · close')} onPress={() => select()} />;
 
   return (
-    <View style={[styles.row, { gap: 4 }]}>
+    <View style={[styles.row, styles.grow, { gap: 8 }]}>
       <Action
         icon={status.playing ? 'pause' : 'play'}
-        color={c.accent}
+        color={c.paper}
+        size={18}
+        style={{ width: 39, height: 39, backgroundColor: c.ink }}
         label={status.playing ? t('Wstrzymaj', 'Pause') : t('Odtwórz', 'Play')}
         onPress={async () => {
           if (status.playing) player.pause();
@@ -724,17 +726,21 @@ function Player({
         onResponderTerminate={() => setScrub(undefined)}>
         <Wave peaks={peaks} progress={scrub ?? status.currentTime / (status.duration || 1)} />
       </View>
-      <Txt muted style={{ fontSize: 11.5, fontVariant: ['tabular-nums'] }}>
-        {formatDuration(scrub !== undefined ? scrub * status.duration : status.currentTime)} / {formatDuration(status.duration)}
+      <Txt muted style={{ fontSize: 12, fontVariant: ['tabular-nums'] }}>
+        {formatDuration(Math.max(0, status.duration - (scrub !== undefined ? scrub * status.duration : status.currentTime)))}
       </Txt>
-      <Button
-        label={`${speed}×`}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={t(`Prędkość odtwarzania ${speed}×`, `Playback speed ${speed}×`)}
+        hitSlop={5}
+        style={[styles.center, { minHeight: 40 }]}
         onPress={() => {
           const next = speed === 2 ? 1 : speed + 0.5;
           player.setPlaybackRate(next);
           setSpeed(next);
-        }}
-      />
+        }}>
+        <Txt muted style={{ fontSize: 12, fontWeight: '600' }}>{speed}×</Txt>
+      </Pressable>
     </View>
   );
 }
@@ -768,7 +774,6 @@ export function Voice({
   const id = useId();
   const { active, select } = useContext(Playback);
   const [open, setOpen] = useState(false);
-  const [searchIntent, setSearchIntent] = useState(false);
   const [localTranscript, setLocalTranscript] = useState(transcript ?? '');
   const [partialText, setPartialText] = useState('');
   const [progress, setProgress] = useState<number | null>(null);
@@ -832,17 +837,15 @@ export function Voice({
     [id, select, wake],
   );
 
-  const metaParts: string[] = [];
-  if (media?.durationSecs && media.durationSecs > 0) metaParts.push(formatDuration(media.durationSecs));
-  if (audioBytes > 0) metaParts.push(formatBytes(audioBytes));
+  const defaultTitle = t('Głosówka', 'Voice note');
+  const sizeLabel = formatBytes(audioBytes);
+  const durationLabel = media?.durationSecs ? formatDuration(media.durationSecs) : sizeLabel;
+  const caption = title === 'Głosówka' || title === 'Voice note' ? '' : title;
+  let policy = '';
   if (daysLeft !== null && effectiveText) {
-    metaParts.push(
-      daysLeft === 0
-        ? t('→ tekst wkrótce', '→ text soon')
-        : t(`→ tekst za ${daysLeft}d`, `→ text in ${daysLeft}d`),
-    );
+    policy = daysLeft === 0 ? t('→ tekst wkrótce', '→ text soon') : t(`→ tekst za ${daysLeft}d`, `→ text in ${daysLeft}d`);
   } else if (media?.audioPolicy === 'keep') {
-    metaParts.push(t('Zachowane', 'Kept'));
+    policy = t('Zachowane', 'Kept');
   }
 
   const isTranscribingThis = progress !== null && !effectiveText;
@@ -851,66 +854,47 @@ export function Voice({
     <View
       style={{
         backgroundColor: c.wash,
-        borderRadius: 16,
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: c.line,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
+        width: '100%',
+        maxWidth: open ? undefined : 350,
+        borderRadius: 28,
+        paddingLeft: 9,
+        paddingRight: 13,
+        paddingVertical: 9,
       }}>
-      <View style={[styles.row, { paddingHorizontal: 4, gap: 8 }]}>
-        <View style={styles.grow}>
-          <Txt numberOfLines={1} style={{ fontSize: 14.5, fontWeight: '600' }}>
-            {title || t('Głosówka', 'Voice note')}
-          </Txt>
-          {metaParts.length > 0 && (
-            <Txt muted numberOfLines={1} style={{ fontSize: 11.5, marginTop: 1, fontVariant: ['tabular-nums'] }}>
-              {metaParts.join(' · ')}
-            </Txt>
-          )}
-        </View>
-
-        {!!effectiveText && (
+      {!!(caption || policy) && <Txt numberOfLines={1} muted
+        style={{ fontSize: 12, paddingHorizontal: 6, paddingBottom: 4 }}>{[caption, policy].filter(Boolean).join(' · ')}</Txt>}
+      <View style={[styles.row, { gap: 8 }]}>
+        {active === id ? <Player file={file} peaks={peaks} seekRequest={seekRequest} /> :
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={t('Szukaj w transkrypcji', 'Search transcript')}
-            onPress={() => {
-              setOpen(true);
-              setSearchIntent(true);
-            }}
-            style={({ pressed }) => [
-              styles.center,
-              {
-                width: 30,
-                height: 30,
-                borderRadius: 10,
-                backgroundColor: open && searchIntent ? c.tint : c.paper,
-                opacity: pressed ? 0.6 : 1,
-              },
-            ]}>
-            <Icon name="search-outline" size={15} color={open && searchIntent ? c.accent : c.dim} />
-          </Pressable>
-        )}
-
+            accessibilityLabel={`${t('Odtwórz', 'Play')}: ${caption || defaultTitle}, ${durationLabel}`}
+            onPress={() => { wake?.(); select(id); }}
+            style={[styles.row, styles.grow, { gap: 10, minHeight: 39 }]}>
+            <View style={[styles.center, { width: 39, height: 39, borderRadius: 20, backgroundColor: c.ink }]}>
+              <Icon name="play" color={c.paper} size={17} />
+            </View>
+            <Wave peaks={peaks} />
+            <Txt muted style={{ fontSize: 12, fontVariant: ['tabular-nums'] }}>{durationLabel}</Txt>
+          </Pressable>}
         {(!!media || !!effectiveText) && (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={t('Transkrypcja', 'Transcript')}
+            accessibilityState={{ expanded: open }}
             onPress={() => {
               const next = !open;
               setOpen(next);
-              if (!next) setSearchIntent(false);
               if (next && !effectiveText && noteId && media) {
                 requestNoteTranscription(noteId, media, language, true);
               }
             }}
             style={({ pressed }) => [
-              styles.row,
+              styles.center,
               {
-                gap: 4,
-                paddingHorizontal: 9,
-                height: 30,
-                borderRadius: 10,
-                backgroundColor: open ? c.tint : c.paper,
+                width: 26,
+                height: 39,
+                borderRadius: 18,
+                backgroundColor: open ? c.tint : undefined,
                 opacity: pressed ? 0.65 : 1,
               },
             ]}>
@@ -919,39 +903,13 @@ export function Voice({
             ) : (
               <Icon
                 name="chatbox-ellipses-outline"
-                size={14}
+                size={16}
                 color={open ? c.accent : effectiveText ? c.ink : c.dim}
               />
             )}
-            <Txt
-              style={{
-                fontSize: 11.5,
-                color: open || isTranscribingThis ? c.accent : c.dim,
-                fontWeight: '600',
-                fontVariant: ['tabular-nums'],
-              }}>
-              {isTranscribingThis ? `${Math.round(progress * 100)}%` : t('Tekst', 'Text')}
-            </Txt>
           </Pressable>
         )}
       </View>
-
-      {active === id ? (
-        <Player file={file} peaks={peaks} seekRequest={seekRequest} />
-      ) : (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t('Odtwórz', 'Play')}
-          onPress={() => {
-            wake?.();
-            select(id);
-          }}
-          style={[styles.row, { paddingHorizontal: 6, minHeight: 42 }]}>
-          <Icon name="play" color={c.accent} />
-          <Wave peaks={peaks} />
-          <Icon name="volume-medium-outline" size={18} color={c.dim} />
-        </Pressable>
-      )}
 
       {isTranscribingThis && (
         <View style={{ paddingHorizontal: 6, marginTop: 2, marginBottom: 4, gap: 4 }}>
@@ -1027,7 +985,6 @@ export function Voice({
             <TranscriptDrawer
               transcript={effectiveText}
               title={title}
-              initialSearchOpen={searchIntent}
               onSeekTimestamp={handleSeekTimestamp}
               writable={writable}
               audioBytes={audioBytes}

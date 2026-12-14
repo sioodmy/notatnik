@@ -1,4 +1,4 @@
-# Notatnik mobile builds
+# Sputnik mobile builds
 
 The Expo SDK 55 app needs its own native binary. Expo Go does not contain
 `NotatnikCore`. The **Mobile** workflow runs on changes to `mobile/`, `core/`
@@ -16,10 +16,10 @@ The Android signing secrets are ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS,
 ANDROID_STORE_PASSWORD and ANDROID_KEY_PASSWORD. Keep the key for app updates.
 The repository must have these secrets before a main-branch release can finish.
 
-Without Apple credentials the iPhone download is Notatnik-unsigned.ipa. Sign it
+Without Apple credentials the iPhone download is Sputnik-unsigned.ipa. Sign it
 with an Apple account using an iOS signing tool before installing it. A manual
 run with **sign_ios** uses the distribution certificate and provisioning profile
-described below and publishes Notatnik.ipa instead.
+described below and publishes Sputnik.ipa instead.
 
 If the Android and iOS build jobs succeeded but emulator setup or publication
 failed, run **Publish existing mobile build** with that Mobile run's numeric ID.
@@ -30,28 +30,28 @@ publishes the original binaries under the original build tag.
 
 Download the artifact from a successful Actions run and extract it.
 
-- `Notatnik-android-standalone-test`: install `app-release.apk` with
+- `Sputnik-android-standalone-test`: install `app-release.apk` with
   `adb install -r app-release.apk`. It includes the JS bundle, so no Metro is
   needed. The generated Expo project signs this **test build** with the public
   debug key, not a production key. Don't use it for sensitive data or publish it.
-- `Notatnik-android-debug` from pull request builds: install `app-debug.apk` for development. From
+- `Sputnik-android-debug` from pull request builds: install `app-debug.apk` for development. From
   `mobile/` run `npm ci`, `adb reverse tcp:8081 tcp:8081`, then
   `npx expo start --dev-client` and open the app on the attached device.
-- `Notatnik-ios-simulator`: on an Apple Silicon Mac with Xcode, extract
-  `Notatnik-simulator.zip` with `ditto -x -k Notatnik-simulator.zip .`.
-  Boot a compatible iOS Simulator, then run `xcrun simctl install booted Notatnik.app`
+- `Sputnik-ios-simulator`: on an Apple Silicon Mac with Xcode, extract
+  `Sputnik-simulator.zip` with `ditto -x -k Sputnik-simulator.zip .`.
+  Boot a compatible iOS Simulator, then run `xcrun simctl install booted Sputnik.app`
   and `xcrun simctl launch booted pl.notatnik.app`. The unsigned Release build
   embeds JS. It is neither a device IPA nor an App Store archive.
-- `Notatnik-ios-device`: extract `Notatnik-device.zip` with `ditto -x -k`.
+- `Sputnik-ios-device`: extract `Sputnik-device.zip` with `ditto -x -k`.
   The resulting unsigned arm64 Xcode archive contains the native app, Rust
   bridge and embedded JS. To install on a phone, sign and export with your
   Apple team and a provisioning profile for `pl.notatnik.app`.
-- `Notatnik-ios-signed`: select **sign_ios** on a manual run to export an IPA
+- `Sputnik-ios-signed`: select **sign_ios** on a manual run to export an IPA
   for registered iPhones. Set `IOS_CERTIFICATE_BASE64` to the base64-encoded
   Apple Distribution PKCS#12, `IOS_CERTIFICATE_PASSWORD` to its password, and
   `IOS_PROFILE_BASE64` to the base64-encoded ad hoc profile for the app. The
   device archive from that run is signed as well.
-- `Notatnik-android-signed`: on a manual run select **sign_android**.
+- `Sputnik-android-signed`: on a manual run select **sign_android**.
   Configure repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`,
   `ANDROID_STORE_PASSWORD` and `ANDROID_KEY_PASSWORD`. The job signs a copy of
   the standalone APK and verifies its signature before uploading it. Keep the
@@ -110,13 +110,13 @@ Use macOS with Xcode 26, a simulator runtime and CocoaPods. Build the archive
 npx expo prebuild --platform ios --no-install
 bash scripts/build-rust.sh ios-simulator
 pod install --project-directory=ios
-xcodebuild -workspace ios/Notatnik.xcworkspace -scheme Notatnik \
+xcodebuild -workspace ios/Sputnik.xcworkspace -scheme Sputnik \
   -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
   -derivedDataPath ios/build ARCHS="$(uname -m)" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 ```
 
-The output is `ios/build/Build/Products/Release-iphonesimulator/Notatnik.app`.
+The output is `ios/build/Build/Products/Release-iphonesimulator/Sputnik.app`.
 CI checks both Rust symbols in the linked executable and the embedded JS file.
 The archive contains one platform/architecture at a time. For a physical
 device, rebuild with `bash scripts/build-rust.sh ios-device`, reinstall pods

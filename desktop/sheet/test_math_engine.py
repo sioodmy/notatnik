@@ -1,5 +1,5 @@
 import unittest
-from math_engine import calculate
+from math_engine import calculate, calculate_scoped
 
 
 class WorksheetTests(unittest.TestCase):
@@ -147,3 +147,17 @@ class WorksheetTests(unittest.TestCase):
                 self.assertIn("error", result[0])
                 self.assertEqual(result[1]["value"], "4")
         self.assertIn("error", calculate(["r := sin(", "r + 1"])[1])
+
+    def test_scoped_isolation_between_marker_sections(self):
+        scoped = calculate_scoped(
+            [
+                ["x = 5", "x + 1"],
+                ["x^2 - 4 = 0"],
+                ["R = 4 kOhm", "12V / R"],
+            ]
+        )
+        self.assertEqual(scoped[0][0]["value"], "5")
+        self.assertEqual(scoped[0][1]["value"], "6")
+        # Scope 1 must not see x = 5 from scope 0; x^2 - 4 = 0 solves normally
+        self.assertEqual(scoped[1][0]["value"], "-2, 2")
+        self.assertEqual(scoped[2][1]["value"], "3*milliampere")

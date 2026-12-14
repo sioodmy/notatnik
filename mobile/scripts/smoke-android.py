@@ -11,14 +11,16 @@ def adb(*args):
     return subprocess.check_output(["adb", *args], text=True, timeout=30)
 
 
-def element(label):
+def element(label, **attributes):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         try:
             adb("shell", "uiautomator", "dump", "/data/local/tmp/notatnik-screen.xml")
             root = ET.fromstring(adb("exec-out", "cat", "/data/local/tmp/notatnik-screen.xml"))
             for node in root.iter("node"):
-                if label in (node.get("text"), node.get("content-desc")):
+                if label in (node.get("text"), node.get("content-desc")) and all(
+                    node.get(name) == value for name, value in attributes.items()
+                ):
                     return node
         except (ET.ParseError, subprocess.SubprocessError):
             pass
@@ -40,6 +42,10 @@ launch()
 tap("Nowa notatka")
 element("Gotowe")
 adb("shell", "input", "text", "NativeSmoke")
+element("Ukryj klawiaturę")
+tap("Zadanie")
+element("Zadanie", selected="true")
+tap("Ukryj klawiaturę")
 tap("Gotowe")
 element("NativeSmoke")
 adb("shell", "am", "force-stop", PACKAGE)

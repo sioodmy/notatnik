@@ -329,7 +329,7 @@ class NotatnikCoreModule : Module() {
                     var written = 0
                     val limit = frames.toDouble()
                     while (fracPos < limit) {
-                      val idx = kotlin.math.floor(fracPos).toInt()
+                      val idx = kotlin.math.floor(fracPos).toInt().coerceIn(0, frames - 1)
                       val frac = fracPos - idx
                       val s0 = if (idx < 0) prevSample else mono[idx].toDouble()
                       val s1 = if (idx + 1 < frames) mono[idx + 1].toDouble() else mono[frames - 1].toDouble()

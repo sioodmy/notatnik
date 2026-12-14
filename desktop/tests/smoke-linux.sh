@@ -15,13 +15,13 @@ trap cleanup EXIT
 launch() {
   "$1" &
   pid=$!
-  window=$(timeout 45 xdotool search --onlyvisible --sync --pid "$pid" --name '^Notatnik$')
+  window=$(timeout 45 xdotool search --onlyvisible --sync --pid "$pid" --name '^Sputnik$')
   xdotool windowfocus --sync "$window"
   sleep 1
 }
 
 app=${1:?Pass the built executable}
-title="Notatnik smoke test"
+title="Sputnik smoke test"
 launch "$app"
 xdotool key ctrl+n
 sleep 0.3

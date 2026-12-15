@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { expandSnapshot, isLocalAddress, mediaBytes, notesIn, redact, saveCommand, type Note, type Snapshot } from '../src/model';
-import { caret, cleanWhisperTranscript, continueList, format, insert, insertBlock, mediaPattern, snippet, spans, toggleTask } from '../src/text';
+import { caret, cleanWhisperTranscript, continueList, format, insert, insertBlock, mediaPattern, polishCountForm, snippet, spans, toggleTask } from '../src/text';
 import {
   applyDateToBlock,
   applyMultilineChange,
@@ -35,6 +35,22 @@ const note: Note = {
   body: '- [ ] Wstać @{2027-04-14|2w}\n!{a}\n- [x] Spakować torbę', emoji: '🌿',
   media: [{ id: 'a', kind: 'album', title: 'Sakura', files: [{ data: 'YQ==', mime: 'image/jpeg' }] }],
 };
+
+test('accepting a date suggestion keeps punctuation and surrounding marks intact', () => {
+  const block = parseBlockLine('**📌** (w przyszłą *środę*), rano.') as TextBlock;
+  const text = projectBlock(block.runs, 'pl').text;
+  const range = { start: text.indexOf('w przyszłą'), end: text.indexOf(')') };
+  const result = applyDateToBlock(block, range, { date: '2026-12-23' }, 'pl', true);
+  assert.equal(serializeInlineRuns(result.block.runs), '**📌** (@{2026-12-23}), rano.');
+});
+
+test('Polish media captions handle singular, few and teen plurals', () => {
+  const counts = [0, 1, 2, 4, 5, 12, 14, 21, 22, 24, 112, 124];
+  assert.deepEqual(counts.map(n => polishCountForm(n, 'zdjęcie', 'zdjęcia', 'zdjęć')), [
+    'zdjęć', 'zdjęcie', 'zdjęcia', 'zdjęcia', 'zdjęć', 'zdjęć',
+    'zdjęć', 'zdjęć', 'zdjęcia', 'zdjęcia', 'zdjęć', 'zdjęcia',
+  ]);
+});
 
 test('pairing accepts LAN and Tailscale addresses, not public hosts, URLs or privileged ports', () => {
   for (const value of ['192.168.1.2:43797', '10.0.0.4:1024', '172.31.4.2:65535', '100.64.0.12:43797', '[fd7a:115c:a1e0::1]:43797', '[fd12:3456:789a::2]:43797']) {
@@ -331,7 +347,7 @@ test('transcript parser, Polish/regex grep, preview excerpt and retention helper
   assert.equal(daysUntilCleanup(0, 0, 30, 12 * 86_400_000), 18);
 });
 
-test('insertRichTextAt turns dictated spoken date tags into live Date Pills with smart spacing', () => {
+test('insertRichTextAt turns pasted date tags into live Date Pills with smart spacing', () => {
   const base = parseBlockLine('Lista:') as TextBlock;
   const { block, caretOffset } = insertRichTextAt(
     base,

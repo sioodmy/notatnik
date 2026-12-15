@@ -1,3 +1,4 @@
+import { linkLabel } from './noteLinks';
 import { formatDate, parseTag, type Tag } from './dates';
 import { parseInlineRuns } from './richText';
 
@@ -6,6 +7,13 @@ export const caret = (start: number): Range => ({ start, end: start });
 export const taskPattern = /^- \[([ xX])\](?: |$)/;
 export const mediaPattern = /^!\{([a-zA-Z0-9_-]+)\}$/;
 export const prefixPattern = /^(?:## |- \[[ xX]\](?: |$)|- )/;
+
+export function polishCountForm(count: number, one: string, few: string, many: string) {
+  if (count === 1) return one;
+  const last = count % 10;
+  const lastTwo = count % 100;
+  return Number.isInteger(count) && last >= 2 && last <= 4 && (lastTwo < 12 || lastTwo > 14) ? few : many;
+}
 
 export function toggleTask(body: string, index: number) {
   const lines = body.split('\n');
@@ -48,16 +56,17 @@ export function spans(line: string): Span[] {
 
 export function snippet(line: string, language: 'pl' | 'en', agenda = false) {
   if (mediaPattern.test(line)) return '';
-  const text = line.slice(0, 600).replace(/^(?:#{1,3} |- \[[ xX]\](?: |$)|- )/, '');
+  const text = line.replace(/^(?:#{1,3} |- \[[ xX]\](?: |$)|- )/, '');
   const task = taskPattern.exec(line);
   const prefix = task ? (task[1] === ' ' ? '○ ' : '✓ ') : '';
   const parts = parseInlineRuns(text).map(run => {
     if (run.type === 'text') return run.text;
+    if (run.type === 'link') return linkLabel(run.link);
     const { tag } = run;
     const rhythm = tag.rhythm ? `↻ ${tag.rhythm.every}${tag.rhythm.unit}` : '';
     return agenda ? rhythm : `${formatDate(tag.date, language)} ${rhythm}`;
   });
-  return (prefix + parts.join('')).trim();
+  return (prefix + parts.join('')).trim().slice(0, 600);
 }
 
 export function insert(text: string, { start, end }: Range, value: string) {

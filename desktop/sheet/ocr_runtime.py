@@ -24,16 +24,18 @@ RELEASE = "b13171"
 RELEASE_BASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{RELEASE}/"
 
 MODEL_DOWNLOAD_NAME = "GLM-OCR-Q8_0.gguf"
-MODEL_DOWNLOAD_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf"
+GGUF_BASE_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/65a42de1148dbed2297e922b5dbc7d9b70c36578"
+MODEL_DOWNLOAD_URL = f"{GGUF_BASE_URL}/{MODEL_DOWNLOAD_NAME}"
 MODEL_DOWNLOAD_MB = 907
 
 MMPROJ_FILENAME = "mmproj-GLM-OCR-Q8_0.gguf"
 MMPROJ_ALT_FILENAME = "GLM-OCR.mmproj-Q8_0.gguf"
-MMPROJ_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf"
+MMPROJ_URL = f"{GGUF_BASE_URL}/{MMPROJ_FILENAME}"
 MMPROJ_MB = 462
 DOWNLOAD_TOTAL_MB = MODEL_DOWNLOAD_MB + MMPROJ_MB
 
 MLX_OCR_DEFAULT_REPO = "mlx-community/GLM-OCR-4bit"
+MLX_OCR_DEFAULT_REVISION = "97f587506984cc92fa69b2694b4128e53db6b081"
 MLX_OCR_DOWNLOAD_MB = 1196
 MLX_OCR_MIN_BYTES = 500 * 1024 * 1024
 
@@ -83,6 +85,11 @@ def mlx_ocr_repo():
     return env or MLX_OCR_DEFAULT_REPO
 
 
+def mlx_ocr_download_url(repo):
+    revision = MLX_OCR_DEFAULT_REVISION if repo == MLX_OCR_DEFAULT_REPO else "main"
+    return f"https://huggingface.co/{repo}/resolve/{revision}"
+
+
 def mlx_ocr_cache_dir(repo=None):
     repo = repo or mlx_ocr_repo()
     slug = repo.replace("/", "--")
@@ -91,6 +98,13 @@ def mlx_ocr_cache_dir(repo=None):
 
 def mlx_ocr_server_script():
     return Path(__file__).resolve().parent / "ocr_mlx_server.py"
+
+
+def adapter_path(filename):
+    path = Path(__file__).resolve().parent / "ocr_data" / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"Brak polskiego adaptera OCR: {path.name}")
+    return path
 
 
 def find_mlx_omarchy():
@@ -168,6 +182,8 @@ def build_mlx_server_command(mlx_bin, model_dir, port):
         str(mlx_ocr_server_script()),
         "--model",
         str(model_dir),
+        "--lora",
+        str(adapter_path("glm-ocr-pl-lora.safetensors")),
         "--host",
         "127.0.0.1",
         "--port",
@@ -208,8 +224,8 @@ def choose_installed_name(present_names, small_machine):
     return None
 
 
-def gguf_architecture(path):
-    """Return general.architecture, or None when the header cannot be read."""
+def gguf_metadata(path, field):
+    """Read scalar metadata. A missing GGUF signature returns an empty string."""
     try:
         with open(path, "rb") as handle:
             if handle.read(4) != b"GGUF":
@@ -244,15 +260,27 @@ def gguf_architecture(path):
             for _ in range(min(kv_count, 64)):
                 key = read_string().decode("utf-8", "replace")
                 (value_type,) = struct.unpack("<I", handle.read(4))
-                if value_type == 8:
-                    value = read_string().decode("utf-8", "replace")
-                    if key == "general.architecture":
-                        return value
-                else:
-                    skip_value(value_type)
+                if key == field:
+                    if value_type == 8:
+                        return read_string().decode("utf-8", "replace")
+                    if value_type == 4:
+                        return struct.unpack("<I", handle.read(4))[0]
+                    return None
+                skip_value(value_type)
     except (OSError, ValueError, struct.error):
         return None
     return None
+
+
+def gguf_architecture(path):
+    return gguf_metadata(path, "general.architecture")
+
+
+def gguf_lora_path(model_path):
+    rotary = gguf_metadata(model_path, "glm4.rope.dimension_count")
+    if rotary not in (64, 128):
+        raise ValueError(f"Nieobsługiwany układ RoPE modelu GLM-OCR: {rotary}")
+    return adapter_path(f"glm-ocr-pl-lora-rope{rotary}.gguf")
 
 
 def _plausible_model(path):
@@ -501,7 +529,7 @@ def spawn_supervised(command, stdout, stderr):
     return _runtime_thread_get().call(launch)
 
 
-def build_server_command(binary, model_path, mmproj_path, port, threads, use_gpu):
+def build_server_command(binary, model_path, mmproj_path, port, threads, use_gpu, lora=None):
     command = [
         str(binary),
         "-m",
@@ -529,6 +557,8 @@ def build_server_command(binary, model_path, mmproj_path, port, threads, use_gpu
         command.extend(["-ngl", "99"])
     else:
         command.extend(["-ngl", "0", "--no-mmproj-offload"])
+    if lora is not None:
+        command.extend(["--lora", str(lora)])
     return command
 
 
@@ -544,15 +574,15 @@ def cores_label(count):
 def friendly_server_error(log_text):
     text = log_text or ""
     lowered = text.lower()
-    if "unknown model architecture" in lowered or "glmocr" in lowered:
-        return "Wbudowany silnik nie rozpoznaje tego pliku modelu."
     if (
         "out of memory" in lowered
+        or "out_of_device_memory" in lowered
         or "failed to allocate" in lowered
         or "cannot allocate" in lowered
-        or "cuda error" in lowered and "out of memory" in lowered
     ):
         return "Za mało wolnej pamięci. Zamknij inne programy i włącz OCR jeszcze raz."
+    if "unknown model architecture" in lowered:
+        return "Wbudowany silnik nie rozpoznaje tego pliku modelu."
     for line in reversed(text.splitlines()):
         stripped = line.strip()
         if stripped and "log_disable" not in stripped:

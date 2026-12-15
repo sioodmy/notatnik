@@ -1,3 +1,4 @@
+import { linkLabel } from './noteLinks';
 import { useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
@@ -87,7 +88,7 @@ function buildDisplayPieces(text: string, language: 'pl' | 'en'): DisplayPiece[]
   return parseInlineRuns(text).map(run =>
     run.type === 'date'
       ? { kind: 'date', text: formatDatePill(run.tag, language) }
-      : { kind: 'text', text: run.text },
+      : { kind: 'text', text: run.type === 'link' ? linkLabel(run.link) : run.text },
   );
 }
 
@@ -791,7 +792,13 @@ export function Voice({
 
   useEffect(() => {
     if (!noteId || !media) return;
-    const unsubStatus = onWhisperStatus(setWhisper);
+    const unsubStatus = onWhisperStatus(status => {
+      setWhisper(status);
+      if (status.kind === 'idle' || status.kind === 'error') {
+        setProgress(null);
+        setPartialText('');
+      }
+    });
     const unsubText = onWhisperTranscript((nid, mid, text) => {
       if (nid === noteId && mid === media.id) {
         setLocalTranscript(text);
@@ -919,12 +926,12 @@ export function Voice({
                 height: 3,
                 borderRadius: 2,
                 backgroundColor: c.accent,
-                width: `${Math.max(4, Math.min(100, Math.round(progress * 100)))}%`,
+                width: `${Math.max(4, Math.min(100, Math.round(progress)))}%`,
               }}
             />
           </View>
           <Txt muted style={{ fontSize: 11, fontVariant: ['tabular-nums'] }}>
-            {t(`Transkrypcja długiego nagrania · ${Math.round(progress * 100)}%`, `Transcribing long recording · ${Math.round(progress * 100)}%`)}
+            {t(`Transkrypcja długiego nagrania · ${Math.round(progress)}%`, `Transcribing long recording · ${Math.round(progress)}%`)}
           </Txt>
         </View>
       )}

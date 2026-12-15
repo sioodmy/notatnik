@@ -28,6 +28,23 @@ class LatexToMathTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(latex_to_math(raw), expected)
 
+    def test_trained_matrix_formats_reach_the_canvas(self):
+        tex = r"\left[\begin{array}{cc|c}1 & -2 & 3{,}5 \\ 4 & 0 & 7\end{array}\right]"
+        result = classify_and_parse("[[1, -2, 3.5], [4, 0, 7]]", tex)
+        item = result["items"][0]
+        self.assertEqual(item["formula"], "[[1, -2, 3.5], [4, 0, 7]]")
+        self.assertEqual(item["sourceLatex"], tex)
+        self.assertTrue(looks_like_math_candidate("[[1, -2], [4, 0]]"))
+
+        matrix = r"A^T=\begin{bmatrix}1 & 2 \\ 3 & 4\end{bmatrix}"
+        derivative = r"\frac{\partial f}{\partial x}(10,3)=8"
+        for formula in (matrix, derivative):
+            with self.subTest(formula=formula):
+                result = classify_and_parse("", formula, mode="math")
+                self.assertEqual(result["items"], [{"kind": "latex", "sourceLatex": formula}])
+        broken = classify_and_parse("", r"\begin{bmatrix}1 & ? \\ 3 & 4\end{bmatrix}", mode="math")
+        self.assertEqual(broken["decision"], "unrecognized_math")
+
     def test_end_to_end_sympy_classification(self):
         # Trailing '=' handwritten calculation!
         r = classify_and_parse(r"12V / 4kΩ =", r"$$\frac{12\,\mathrm{V}}{4\,\mathrm{k}\Omega} =$$")
@@ -88,6 +105,8 @@ class LatexToMathTests(unittest.TestCase):
             "Notatki z wykładu",
             "Zadanie domowe",
             "Fizyka - elektrodynamika",
+            "Zmierzono impedancję cewki i\nindukcyjność kondensatora przy\nczęstotliwości 50 Hz.",
+            "Zmierzono rezystancję\nprzewodu 4,7 kΩ.",
             "2026-12-13",
             "- kupić rezystory",
             "Hello world",
@@ -96,6 +115,10 @@ class LatexToMathTests(unittest.TestCase):
                 r = classify_and_parse(prose)
                 self.assertEqual(r["decision"], "text")
                 self.assertEqual(r["items"][0]["kind"], "text")
+
+    def test_multiline_prose_keeps_a_separate_unit_calculation(self):
+        result = classify_and_parse("Pomiary napięcia i prądu\n12 V / 3 A")
+        self.assertEqual(result["decision"], "mixed")
 
     def test_mixed_label_and_math(self):
         r = classify_and_parse("Prawo Ohma: U = I * R", existing_formulas=["R = 4 kOhm", "U = 12 V"])
@@ -158,6 +181,11 @@ class LatexToMathTests(unittest.TestCase):
             ("Prąd ptynie w obwodzie", "Prąd płynie w obwodzie"),
             ("Żródто swiatta jest blizej", "Źródło światła jest bliżej"),
             ("później wrócę do szkoty", "później wrócę do szkoły"),
+            ("Pochodna częstkowa względem x", "Pochodna cząstkowa względem x"),
+            ("W zakresie sprzęystym oblicz odkształcenie", "W zakresie sprężystym oblicz odkształcenie"),
+            ("Niepewność pomiarowa wynosi ±0,03 V.", "Niepewność pomiarowa wynosi ±0,03 V."),
+            ("Druga harmoniczna sygnału występuje przy częstotliwości 2 kHz.", "Druga harmoniczna sygnału występuje przy częstotliwości 2 kHz."),
+            ("Wspólnie z Sultanem zapisaliśmy wynik w `spetnia test`.", "Wspólnie z Sultanem zapisaliśmy wynik w `spetnia test`."),
             ("Napiecie", "Napięcie"),
             ("Piszemy na ławce:\nR = 4 kOhm", "Piszemy na ławce:\nR = 4 kOhm"),
             ("Rozdział: https://example.com/szkoly", "Rozdział: https://example.com/szkoly"),

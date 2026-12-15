@@ -474,52 +474,49 @@ pub fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
 }
 
 pub fn element_scene_points(el: &SheetElement) -> Vec<PointF> {
-    if el.points.is_empty() {
-        return Vec::new();
-    }
+    scene_points(el).collect()
+}
+
+fn scene_points(el: &SheetElement) -> impl Iterator<Item = PointF> + '_ {
+    let rotated = el.angle.abs() > 1e-4;
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut max_y = f32::NEG_INFINITY;
-    for p in &el.points {
-        let wx = el.x + p[0];
-        let wy = el.y + p[1];
-        min_x = min_x.min(wx);
-        min_y = min_y.min(wy);
-        max_x = max_x.max(wx);
-        max_y = max_y.max(wy);
-    }
-    let cx = (min_x + max_x) * 0.5;
-    let cy = (min_y + max_y) * 0.5;
-    let (sin_a, cos_a) = if el.angle.abs() > 1e-4 {
-        el.angle.sin_cos()
-    } else {
-        (0.0, 1.0)
-    };
-    el.points
-        .iter()
-        .map(|p| {
+    let (cx, cy, sin_a, cos_a) = if rotated {
+        for p in &el.points {
             let wx = el.x + p[0];
             let wy = el.y + p[1];
-            if el.angle.abs() <= 1e-4 {
-                PointF::new(wx, wy)
-            } else {
-                let dx = wx - cx;
-                let dy = wy - cy;
-                PointF::new(cx + dx * cos_a - dy * sin_a, cy + dx * sin_a + dy * cos_a)
-            }
-        })
-        .collect()
+            min_x = min_x.min(wx);
+            min_y = min_y.min(wy);
+            max_x = max_x.max(wx);
+            max_y = max_y.max(wy);
+        }
+        let (sin_a, cos_a) = el.angle.sin_cos();
+        ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5, sin_a, cos_a)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+    el.points.iter().map(move |p| {
+        let wx = el.x + p[0];
+        let wy = el.y + p[1];
+        if rotated {
+            let dx = wx - cx;
+            let dy = wy - cy;
+            PointF::new(cx + dx * cos_a - dy * sin_a, cy + dx * sin_a + dy * cos_a)
+        } else {
+            PointF::new(wx, wy)
+        }
+    })
 }
 
 pub fn element_bounds(el: &SheetElement) -> RectF {
     if matches!(el.kind.as_str(), "freedraw" | "line" | "arrow") && !el.points.is_empty() {
-        let pts = element_scene_points(el);
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        for p in pts {
+        for p in scene_points(el) {
             min_x = min_x.min(p.x);
             min_y = min_y.min(p.y);
             max_x = max_x.max(p.x);

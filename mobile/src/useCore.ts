@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, AppState } from 'react-native';
 import { clearStaging } from './files';
-import { expandSnapshot, redact, type SnapshotUpdate, type Command, type Snapshot } from './model';
+import { expandSnapshot, redact, type Invitation, type SnapshotUpdate, type Command, type Snapshot } from './model';
 import { execute } from './native';
 
 function explain(op: Command['op'], english: boolean) {
   const t = (pl: string, en: string) => english ? en : pl;
   switch (op) {
-    case 'connect': return t('Sprawdź lokalny adres IP i port. Włącz LAN lub Tailscale i zezwól na dostęp do sieci lokalnej.', 'Check the local IP and port. Enable LAN or Tailscale and allow local network access.');
+    case 'connect':
+    case 'invite': return t('Sprawdź lokalny adres IP i port. Włącz LAN lub Tailscale i zezwól na dostęp do sieci lokalnej.', 'Check the local IP and port. Enable LAN or Tailscale and allow local network access.');
     case 'join':
     case 'sync': return t('Otwórz obie aplikacje. Sprawdź sieć i ważność zaproszenia, a następnie ponów.', 'Keep both apps open, check your network and invitation, then retry.');
     case 'unlock': return t('Sprawdź hasło lub PIN i spróbuj ponownie.', 'Check your password or PIN and try again.');
@@ -22,10 +23,12 @@ const idleTimeout = 5 * 60_000;
 
 export function useCore(onLock: () => void, editing?: string) {
   const [data, setData] = useState<Snapshot>();
+  const [previewTheme, setPreviewTheme] = useState<string>();
   const [failed, setFailed] = useState(false);
   const [covered, setCovered] = useState(AppState.currentState !== 'active');
   const [syncErrors, setSyncErrors] = useState<string[]>([]);
   const latest = useRef<Snapshot | undefined>(undefined);
+  const settingsPending = useRef(false);
   const generation = useRef(0);
   const locking = useRef(false);
   const lastTouch = useRef(Date.now());
@@ -38,10 +41,16 @@ export function useCore(onLock: () => void, editing?: string) {
   const mutate = useCallback(async (command: Command, quiet = false) => {
     const epoch = generation.current;
     if (locking.current && command.op !== 'lock') return;
+    const savingSettings = command.op === 'settings';
+    const base = latest.current;
+    if (savingSettings) {
+      if (settingsPending.current) return;
+      settingsPending.current = true;
+      if (command.theme !== base?.settings.theme) setPreviewTheme(command.theme);
+    }
     try {
-      const base = latest.current;
       const snapshotBase = base?.snapshotToken ?? null;
-      let update: SnapshotUpdate | null;
+      let update: (SnapshotUpdate & { invitation?: Invitation }) | null;
       if (command.op === 'saveNote' && command.base && command.media === command.base.media && command.media.length) {
         const response = await execute({...command, base:undefined, media:[], inheritMedia:true, snapshotBase});
         if (generation.current !== epoch) return;
@@ -56,11 +65,12 @@ export function useCore(onLock: () => void, editing?: string) {
         setSyncErrors(ids => ids.includes(command.bookId) ? ids.filter(id => id !== command.bookId) : ids);
       }
       if (!update) return latest.current;
-      const snapshot = expandSnapshot(update, base);
+      const { invitation, ...rows } = update;
+      const snapshot = expandSnapshot(rows, base);
       latest.current = snapshot;
       setData(snapshot);
       setFailed(false);
-      return snapshot;
+      return invitation ? { ...snapshot, invitation } : snapshot;
     } catch {
       if (generation.current !== epoch) return;
       if (!latest.current || command.op === 'lock') setFailed(true);
@@ -70,12 +80,18 @@ export function useCore(onLock: () => void, editing?: string) {
       if (quiet || AppState.currentState !== 'active') return;
       const english = latest.current?.settings.language === 'en';
       Alert.alert(english ? 'Could not complete action' : 'Operacja nie powiodła się', explain(command.op, english));
+    } finally {
+      if (savingSettings) {
+        settingsPending.current = false;
+        setPreviewTheme(undefined);
+      }
     }
   }, []);
 
   const lock = useCallback(() => {
     generation.current++;
     locking.current = true;
+    setPreviewTheme(undefined);
     callback.current();
     if (latest.current) {
       latest.current = redact(latest.current);
@@ -135,5 +151,5 @@ export function useCore(onLock: () => void, editing?: string) {
       generation.current++;
     };
   }, [lock, mutate]);
-  return { data, failed, covered, syncErrors, mutate, lock, touch };
+  return { data, previewTheme, failed, covered, syncErrors, mutate, lock, touch };
 }

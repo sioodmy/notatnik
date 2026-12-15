@@ -1,14 +1,23 @@
+import { faviconUrl, linkLabel, type NoteLink, type WebLink } from './noteLinks';
 import { LinearGradient } from 'expo-linear-gradient';
 import { memo, useState } from 'react';
-import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { formatDate, today, type Tag } from './dates';
 import { MediaBlock, type ShowStory } from './Media';
 import type { AudioPolicy, Book, Media, Note } from './model';
-import { parseBlockLine, projectBlock } from './richText';
+import { parseBlockLine, projectBlock, withoutLinkLabels } from './richText';
 import { mediaPattern, type Range } from './text';
-import { Action, Icon, Txt, styles, typeface, useUI } from './ui';
+import { socialPreviewSource } from './socialPreviews';
+import { extractTimesForDateRanges, splitTextByTimeMatches } from './timeNlp';
+import { InlineVariable, variableChipContent, variableChipExtraWidth, variableChipHeight, variableChipText, variableChipValue } from './VariableView';
+import { projectVariables, type VariableChip } from './variables';
+import { Action, Icon, Txt, styles, noteTypeface, useUI } from './ui';
 
-export function Paragraph({ line, press, toggle, onDate, compact, selectedTag }: {
+export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, variables, variableRawLine, selectedVariable, onVariable, onLink, onExpandLink, isLinkCompact }: {
+  onLink?: (link: NoteLink) => void;
+  onExpandLink?: (run: number, link: WebLink) => void;
+  isLinkCompact?: (run: number, link: WebLink) => boolean;
+  variables?: VariableChip[]; variableRawLine?: string; selectedVariable?: number; onVariable?: (names: string[]) => void;
   line: string; press?: () => void; toggle?: () => void; onDate?: (tag: Tag, range: Range) => void; compact?: boolean; selectedTag?: number;
 }) {
   const { language, c, t } = useUI();
@@ -20,7 +29,13 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag }:
   const { kind, checked, runs } = parsed;
   const done = kind === 'task' && !!checked;
   const heading = kind === 'heading';
-  const { text, spans } = projectBlock(runs, language);
+  const projection = projectBlock(runs, language);
+  const { text, spans } = projection;
+  const prose = withoutLinkLabels(projection);
+  const chips = projectVariables(prose, variables, variableRawLine ?? line);
+  const dateRanges = spans.filter(s => s.type === 'date').map(s => ({ start: s.start, end: s.end }));
+  const timeMatches = extractTimesForDateRanges(prose, dateRanges);
+  const timeBg = `${c.accent}2e`;
   const year = today().slice(0, 4);
   const dates = new Map(spans.flatMap(span => {
     if (!span.tag) return [];
@@ -28,14 +43,25 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag }:
     const label = formatDate(date, language, { day: 'numeric', month: 'short', ...(date.startsWith(year) ? {} : { year: 'numeric' }) });
     return [[span.start, rhythm ? `${label}  ↻ ${rhythm.every}${rhythm.unit}` : label] as const];
   }));
-  const dateText = { fontSize: 14.5, letterSpacing: -0.22, includeFontPadding: false, ...typeface('600') };
+  const dateText = { fontSize: 14.5, letterSpacing: -0.22, includeFontPadding: false, ...noteTypeface('600') };
+  const chipKey = (chip: VariableChip) => {
+    const { name, result } = variableChipContent(chip);
+    return JSON.stringify([fontScale, width, name, result]);
+  };
+  const webSamples = new Map(spans.flatMap(span => {
+    const link = span.link;
+    if (!link || !('kind' in link) || link.kind !== 'web') return [];
+    const key = `link:${fontScale}:${width}:${linkLabel(link)}`;
+    return [[key, link] as const];
+  }));
+  const chipSamples = new Map(chips.filter(chip => !chip.occurrences?.length).map(chip => [chipKey(chip), chip]));
   return <View style={[styles.row, { alignItems: 'flex-start', gap: kind === 'task' ? 10 : 6 }]}>
     {kind === 'task' ? <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: done, disabled: !toggle }}
       accessibilityLabel={text || t('Zadanie', 'Task')} onPress={toggle ?? press} hitSlop={4}
-      style={[styles.center, { marginTop: 4, width: 20, height: 20, borderRadius: 10, borderWidth: 1.5, borderColor: done ? c.coral : `${c.dim}88`, backgroundColor: done ? c.coral : undefined }]}>
-      {done && <Icon name="checkmark" size={14} color="#fff" />}
+      style={[styles.center, { marginTop: 4, width: 20, height: 20, borderRadius: 10, borderWidth: 1.5, borderColor: done ? c.accent : `${c.dim}88`, backgroundColor: done ? c.accent : undefined }]}>
+      {done && <Icon name="checkmark" size={14} color={c.paper} />}
     </Pressable> : kind === 'bullet' ? <Txt muted style={{ lineHeight: 27, fontSize: 13, width: 18, textAlign: 'center' }}>•</Txt> : null}
-    <Pressable style={styles.grow} onPress={press} disabled={!press} onLayout={dates.size ? e => setWidth(e.nativeEvent.layout.width) : undefined}>
+    <Pressable style={styles.grow} onPress={press} disabled={!press} onLayout={dates.size || chips.length || webSamples.size ? e => setWidth(e.nativeEvent.layout.width) : undefined}>
       {Array.from(new Set(dates.values())).map(label => {
         const key = `${fontScale}:${width}:${label}`;
         if (dateWidths[key] !== undefined) return null;
@@ -48,10 +74,31 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag }:
           }}>{label}</Text>
         </View>;
       })}
+      {Array.from(webSamples, ([key, link]) => dateWidths[key] !== undefined ? null :
+        <View key={key} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
+          style={{ ...StyleSheet.absoluteFillObject, opacity: 0, alignItems: 'flex-start' }}>
+          <Text style={dateText} onTextLayout={event => {
+            const lines = event.nativeEvent.lines;
+            const measured = lines.length === 1 ? Math.ceil(lines[0].width) + 32 : 0;
+            setDateWidths(previous => previous[key] === measured ? previous : { ...previous, [key]: measured });
+          }}>{linkLabel(link)}</Text>
+        </View>)}
+      {Array.from(chipSamples, ([key, chip]) => {
+        if (dateWidths[key] !== undefined) return null;
+        const { name, result } = variableChipContent(chip);
+        return <View key={key} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
+          style={{ ...StyleSheet.absoluteFillObject, opacity: 0, alignItems: 'flex-start' }}>
+          <Text style={variableChipText} onTextLayout={e => {
+            const lines = e.nativeEvent.lines;
+            const measured = lines.length === 1 ? Math.ceil(lines[0].width) + variableChipExtraWidth : 0;
+            setDateWidths(previous => previous[key] === measured ? previous : { ...previous, [key]: measured });
+          }}>{name}<Text style={variableChipValue}>{result}</Text></Text>
+        </View>;
+      })}
       <Txt style={{
         fontSize: heading ? (compact ? 20 : 21) : 17,
         lineHeight: heading ? 29 : 27,
-        fontWeight: heading ? '700' : '400',
+        ...noteTypeface(heading ? '700' : '400'),
         letterSpacing: heading ? -0.65 : -0.25,
         includeFontPadding: false,
         textDecorationLine: done ? 'line-through' : 'none',
@@ -59,6 +106,22 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag }:
       }}>
         {spans.map(span => {
           const key = `${span.runIndex}:${span.start}`;
+          if (span.link) {
+            const link = span.link;
+            const pillWidth = dateWidths[`link:${fontScale}:${width}:${linkLabel(link)}`];
+            const expand = 'kind' in link && link.kind === 'web' && onExpandLink &&
+              (isLinkCompact?.(span.runIndex, link) ?? link.compact) && socialPreviewSource(link)
+              ? () => onExpandLink(span.runIndex, link) : undefined;
+            if ('kind' in link && link.kind === 'web' && pillWidth && pillWidth <= width) {
+              return <WebChip key={key} link={link} width={pillWidth} height={Math.ceil(21 * fontScale)}
+                labelStyle={dateText} open={onLink} expand={expand} />;
+            }
+            return <Text key={key} accessibilityRole={expand ? 'button' : onLink ? 'link' : undefined}
+              accessibilityHint={expand ? t('Rozwiń podgląd', 'Expand preview') : undefined}
+              onPress={expand || onLink ? event => { event.stopPropagation(); if (expand) expand(); else onLink?.(link); } : undefined}
+              onLongPress={expand && onLink ? event => { event.stopPropagation(); onLink(link); } : undefined}
+              style={[dateText, { backgroundColor: c.tint, color: c.accent }]}>{span.text}</Text>;
+          }
           const label = dates.get(span.start);
           if (label && span.tag) {
             const pillWidth = dateWidths[`${fontScale}:${width}:${label}`];
@@ -78,10 +141,24 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag }:
               {'\u00a0'}{label}{'\u00a0'}
             </Text>;
           }
-          return <Text key={key} style={{
-            ...typeface(heading || span.marks?.bold ? '700' : '400', !!span.marks?.italic),
-            textDecorationLine: done || span.marks?.strike ? 'line-through' : 'none',
-          }}>{span.text}</Text>;
+          const textStyle = {
+            ...noteTypeface(heading || span.marks?.bold ? '700' : '400', !!span.marks?.italic),
+            textDecorationLine: done || span.marks?.strike ? ('line-through' as const) : ('none' as const),
+          };
+          const plain = (start: number, end: number) => splitTextByTimeMatches(text.slice(start, end), start, timeMatches)
+            .map(seg => seg.highlighted
+              ? <Text key={seg.key} style={{ backgroundColor: timeBg }}>{seg.text}</Text>
+              : seg.text);
+          let cursor = span.start;
+          const pieces = chips.filter(chip => chip.end > span.start && chip.start < span.end).map(chip => {
+            const prefix = plain(cursor, Math.max(cursor, chip.start));
+            cursor = chip.end;
+            const measured = dateWidths[chipKey(chip)];
+            return <Text key={chip.start}>{prefix}{chip.start >= span.start && <InlineVariable chip={chip}
+              inline width={measured && measured + 2 <= width ? measured : undefined} height={Math.ceil(variableChipHeight * fontScale)}
+              selected={chip.rawStart === selectedVariable} open={onVariable} />}</Text>;
+          });
+          return <Text key={key} style={textStyle}>{pieces}{plain(cursor, Math.max(cursor, span.end))}</Text>;
         })}
         {!text && ' '}
       </Txt>
@@ -89,8 +166,33 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag }:
   </View>;
 }
 
-export const Preview = memo(function Preview({ note, book, first, showBook, open, menu, toggle, showStory, onConvertAudioToText, onSetAudioPolicy }: {
+function WebChip({ link, width, height, labelStyle, open, expand }: {
+  link: WebLink; width: number; height: number; labelStyle: React.ComponentProps<typeof Text>['style'];
+  open?: (link: NoteLink) => void;
+  expand?: () => void;
+}) {
+  const { c, t } = useUI();
+  const url = faviconUrl(link);
+  const [failed, setFailed] = useState<string>();
+  const label = linkLabel(link);
+  return <Pressable accessibilityRole={expand ? 'button' : open ? 'link' : undefined} accessibilityLabel={label}
+    accessibilityHint={expand ? t('Rozwiń podgląd', 'Expand preview') : undefined}
+    accessibilityActions={expand && open ? [{ name: 'openLink', label: t('Otwórz link', 'Open link') }] : undefined}
+    onAccessibilityAction={expand && open ? event => { if (event.nativeEvent.actionName === 'openLink') open(link); } : undefined}
+    onPress={expand || open ? event => { event.stopPropagation(); if (expand) expand(); else open?.(link); } : undefined}
+    onLongPress={expand && open ? event => { event.stopPropagation(); open(link); } : undefined}
+    style={[styles.row, styles.center, { width, height, gap: 5, paddingHorizontal: 6, borderRadius: 7, backgroundColor: c.tint }]}>
+    {expand ? <Icon name="expand-outline" size={13} color={c.accent} /> : url && failed !== url
+      ? <Image source={{ uri: url }} style={{ width: 14, height: 14, borderRadius: 2 }} onError={() => setFailed(url)} />
+      : <Icon name="open-outline" size={13} color={c.accent} />}
+    <Text numberOfLines={1} style={[labelStyle, { flexShrink: 1, color: c.accent }]}>{label}</Text>
+  </Pressable>;
+}
+
+export const Preview = memo(function Preview({ note, book, first, showBook, open, menu, toggle, showStory, onConvertAudioToText, onSetAudioPolicy, variables, onVariable }: {
   note: Note;
+  variables?: Record<number, VariableChip[]>;
+  onVariable?: (names: string[]) => void;
   book: Book;
   first: boolean;
   showBook: boolean;
@@ -131,6 +233,7 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
           return media
             ? <View key={`${media.id}:${i}`} style={{ marginVertical: 10 }}><MediaBlock
                 compact
+                onBoard={open}
                 block={media}
                 showStory={showStory}
                 note={note}
@@ -138,7 +241,7 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
                 onConvertAudioToText={!book.readOnly && onConvertAudioToText ? () => onConvertAudioToText(media) : undefined}
                 onSetAudioPolicy={!book.readOnly && onSetAudioPolicy ? policy => onSetAudioPolicy(media, policy) : undefined}
               /></View>
-            : <Paragraph compact key={i} line={line} press={open} toggle={book.readOnly ? undefined : () => toggle(i)} />;
+            : <Paragraph compact key={i} line={line} variables={variables?.[i]} onVariable={onVariable} press={open} toggle={book.readOnly ? undefined : () => toggle(i)} />;
         })}
       </View>
       {overflow && <LinearGradient pointerEvents="none" colors={[`${c.paper}00`, c.paper]}
@@ -149,4 +252,4 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
       <Icon name="chevron-forward" color={c.dim} size={12} />
     </Pressable>
   </View>;
-}, (prev, next) => prev.note === next.note && prev.book === next.book && prev.first === next.first && prev.showBook === next.showBook);
+}, (prev, next) => prev.note === next.note && prev.book === next.book && prev.first === next.first && prev.showBook === next.showBook && prev.variables === next.variables);

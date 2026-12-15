@@ -15,6 +15,7 @@ import { sharePdf } from './files';
 import type { Media } from './model';
 import { renderPdfPage, type RenderedPdfPage } from './native';
 import { Action, Button, Icon, Sheet, Txt, styles, useBack, useUI } from './ui';
+import { appearance } from './themes';
 
 type PageCacheEntry = RenderedPdfPage & { widthPx: number };
 
@@ -183,13 +184,13 @@ export function PdfViewer({
         </View>
         <Action
           icon="search-outline"
-          color={searchOpen ? '#ff8b76' : '#f5f5f7'}
+          color={searchOpen ? appearance('dark').palette.accent : '#f5f5f7'}
           label={t('Szukaj w PDF', 'Search PDF')}
           onPress={() => setSearchOpen(v => !v)}
         />
         <Action
           icon="document-text-outline"
-          color={showText ? '#ff8b76' : '#f5f5f7'}
+          color={showText ? appearance('dark').palette.accent : '#f5f5f7'}
           label={t('Tekst strony', 'Page text')}
           onPress={() => setShowText(true)}
         />

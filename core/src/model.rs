@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -36,7 +35,7 @@ pub struct Settings {
 impl Settings {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.theme.as_str(), "light" | "dark" | "rose")
+            crate::themes::find(&self.theme).is_some()
                 && matches!(self.language.as_str(), "pl" | "en")
                 && matches!(self.sleep_days, 0 | 7 | 14 | 30 | 90)
                 && matches!(self.audio_cleanup_days, 0 | 7 | 14 | 30 | 90)
@@ -231,6 +230,8 @@ pub struct Content {
     pub title: String,
     pub emoji: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variable_times: Vec<u64>,
     pub media: Vec<Media>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -265,6 +266,12 @@ pub struct Media {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) audio_policy: Option<String>,
+    #[serde(
+        default,
+        rename = "pdfAnnotations",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) pdf_annotations: Vec<crate::pdf::Annotation>,
     pub(crate) files: Vec<Attachment>,
 }
 
@@ -311,7 +318,10 @@ pub(crate) struct Attachment {
 impl Content {
     pub fn validate(&self) -> Result<usize> {
         ensure!(
-            self.title.len() <= 4096 && self.emoji.len() <= 128 && self.body.len() <= MIB,
+            self.title.len() <= 4096 && self.emoji.len() <= 128 && self.body.len() <= MIB
+                // A zero-initializer such as @x takes two bytes.
+                && self.variable_times.len() <= self.body.len() / 2
+                && self.variable_times.iter().all(|&t| t <= 9_007_199_254_740_991),
             "Note text is too long"
         );
         let mut bytes = 0;
@@ -331,12 +341,13 @@ impl Content {
             let transcript_block = m.kind == "transcript";
             let sheet = m.kind == "sheet";
             let pdf = m.kind == "pdf";
+            let kanban = m.kind == "kanban";
             ensure!(
                 m.peaks.len() <= 64 && (audio || m.peaks.is_empty()),
                 "Invalid waveform"
             );
             ensure!(
-                pdf || (m.pages.is_none() && m.text.is_none()),
+                (pdf || m.pages.is_none()) && (pdf || kanban || m.text.is_none()),
                 "Unexpected document metadata"
             );
             ensure!(
@@ -360,6 +371,18 @@ impl Content {
                     "Invalid audio retention policy"
                 );
             }
+            ensure!(
+                m.pdf_annotations.is_empty()
+                    || (pdf
+                        && m.pdf_annotations.len() <= crate::pdf::MAX_ANNOTATIONS
+                        && m.pdf_annotations.iter().all(crate::pdf::Annotation::valid)
+                        && m.pdf_annotations
+                            .iter()
+                            .map(crate::pdf::Annotation::geometry_len)
+                            .sum::<usize>()
+                            <= crate::pdf::MAX_ANNOTATION_GEOMETRY),
+                "Invalid PDF annotations"
+            );
             if let Some(text) = &m.text {
                 ensure!(text.len() <= 2 * MIB, "Extracted document text is too long");
             }
@@ -375,7 +398,12 @@ impl Content {
                             .is_some_and(|t| !t.trim().is_empty()))
                     || (m.kind == "album" && (1..=100).contains(&m.files.len()))
                     || (sheet && m.files.len() >= 2)
-                    || (pdf && m.files.len() == 1),
+                    || (pdf && m.files.len() == 1)
+                    || (kanban
+                        && m.files.is_empty()
+                        && m.text.as_deref().is_some_and(|text| {
+                            serde_json::from_str::<crate::note_widgets::Board>(text).is_ok()
+                        })),
                 "Invalid media block"
             );
             let mut last_page = None;
@@ -509,6 +537,7 @@ impl Entry {
     }
     pub fn write(id: Id, content: Arc<Content>, key: Option<&Secret>) -> Result<Self> {
         let revision = Id::new_v4();
+        let modified = crate::archive::now().max(content.variable_times.iter().copied().max().unwrap_or(0));
         let value = if let Some(key) = key {
             let media_bytes = content.validate()?;
             let json = Zeroizing::new(serde_json::to_vec(&content)?);
@@ -528,7 +557,7 @@ impl Entry {
             conflict_of: None,
             edit: None,
             merged_revision: None,
-            modified: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
+            modified,
             value,
         })
     }

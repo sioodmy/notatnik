@@ -1,17 +1,29 @@
-//! Pure-Rust PDF rasterization (via `hayro`) and full-featured Apple Preview-style PDF reader.
+//! The desktop PDF reader and its background rasterizer.
 
+mod export;
+mod text;
+mod view;
+
+use self::text::{TextPage, query_key};
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use directories::UserDirs;
+use gpui_component::VirtualListScrollHandle;
 use hayro::{
     PixmapSettings, RenderCache, RenderSettings, hayro_interpret::InterpreterSettings,
     hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE,
 };
 use image::{RgbImage, codecs::jpeg::JpegEncoder};
+use notatnik_core::pdf::{Annotation, MAX_ANNOTATION_GEOMETRY, MAX_ANNOTATIONS, Mark};
 use std::{
-    collections::HashMap,
+    cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, mpsc},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -20,11 +32,45 @@ pub struct PageKey {
     pub doc_id: u64,
     pub page: u32,
     pub width_px: u32,
+    palette: Option<PagePalette>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PagePalette {
+    ink: [u8; 3],
+    paper: [u8; 3],
+}
+
+impl PagePalette {
+    fn new(colors: Colors) -> Self {
+        let channels = |c: Rgba| [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
+        Self {
+            ink: channels(colors.ink),
+            paper: channels(colors.paper),
+        }
+    }
+
+    fn recolor(self, image: &mut RgbImage) {
+        for pixel in image.pixels_mut() {
+            let [r, g, b] = pixel.0.map(|v| f32::from(v) / 255.0);
+            let low = r.min(g).min(b);
+            let high = r.max(g).max(b);
+            let tone = r * 0.2126 + g * 0.7152 + b * 0.0722;
+            // Keep saturated graphics recognizable while mapping neutral ink and paper.
+            let keep = (high - low).sqrt();
+            for (i, channel) in pixel.0.iter_mut().enumerate() {
+                let grayscale =
+                    f32::from(self.ink[i]) * (1.0 - tone) + f32::from(self.paper[i]) * tone;
+                *channel = (grayscale * (1.0 - keep) + f32::from(*channel) * keep).round() as u8;
+            }
+        }
+    }
 }
 
 pub struct RenderJob {
     pub key: PageKey,
     pub pdf_bytes: Arc<Vec<u8>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 pub struct RenderedPage {
@@ -45,16 +91,15 @@ fn pixmap_to_rgb(pixmap: &hayro::vello_cpu::Pixmap) -> RgbImage {
     RgbImage::from_raw(w, h, rgb).unwrap_or_else(|| RgbImage::new(1, 1))
 }
 
-/// Render a single 1-based PDF page into a GPUI Image at the requested target width.
-pub fn render_page_image(
-    pdf_bytes: &[u8],
-    page_1based: u32,
-    target_width_px: u32,
-) -> Result<Arc<Image>, String> {
-    let bytes = Arc::new(pdf_bytes.to_vec());
-    let rendered = catch_unwind(AssertUnwindSafe(move || -> Result<Arc<Image>, String> {
-        let pdf = Pdf::new(bytes).map_err(|_| "Nie można odczytać pliku PDF.".to_owned())?;
-        let idx = page_1based.saturating_sub(1) as usize;
+fn render_page_image(pdf: &Pdf, key: PageKey) -> Result<Arc<Image>, String> {
+    let PageKey {
+        page: page_1based,
+        width_px: target_width_px,
+        palette,
+        ..
+    } = key;
+    let rendered = catch_unwind(AssertUnwindSafe(|| -> Result<Arc<Image>, String> {
+        let idx = (page_1based - 1) as usize;
         let page = pdf
             .pages()
             .get(idx)
@@ -77,7 +122,10 @@ pub fn render_page_image(
                 bg_color: WHITE,
             },
         );
-        let rgb = pixmap_to_rgb(&pixmap);
+        let mut rgb = pixmap_to_rgb(&pixmap);
+        if let Some(palette) = palette {
+            palette.recolor(&mut rgb);
+        }
         let mut encoded = Vec::new();
         JpegEncoder::new_with_quality(&mut encoded, if target_width_px <= 260 { 76 } else { 90 })
             .encode_image(&rgb)
@@ -131,7 +179,14 @@ pub fn start_renderer() -> (
         .name("notatnik-pdf-render".into())
         .spawn(move || {
             for job in rx {
-                let image = render_page_image(&job.pdf_bytes, job.key.page, job.key.width_px);
+                if job.cancelled.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let image = catch_unwind(AssertUnwindSafe(|| Pdf::new(job.pdf_bytes)))
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| "Nie można odczytać pliku PDF.".to_owned())
+                    .and_then(|pdf| render_page_image(&pdf, job.key));
                 if out_tx
                     .send_blocking(RenderedPage {
                         key: job.key,
@@ -147,270 +202,695 @@ pub fn start_renderer() -> (
     (tx, out_rx)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Read,
+    Ink,
+    Highlight,
+}
+
+enum Gesture {
+    Ink(Vec<[f32; 2]>),
+    Highlight { start: usize, end: usize },
+}
+
+enum PdfJump {
+    Page,
+    Match([f32; 4]),
+}
+
+const PAGE_GAP: Pixels = px(16.);
+const SIDE_PADDING: Pixels = px(24.);
+
+struct PdfLayout {
+    width: Pixels,
+    rows: Rc<Vec<Size<Pixels>>>,
+    starts: Vec<Pixels>,
+}
+
+impl PdfLayout {
+    fn new(width: Pixels, content_width: Pixels, aspects: &[f32]) -> Self {
+        let rows: Vec<_> = aspects
+            .iter()
+            .enumerate()
+            .map(|(i, aspect)| {
+                let bottom = if i + 1 == aspects.len() {
+                    PAGE_GAP
+                } else {
+                    px(0.)
+                };
+                size(content_width, PAGE_GAP + width * *aspect + bottom)
+            })
+            .collect();
+        let mut starts = Vec::with_capacity(rows.len());
+        let mut end = px(0.);
+        for row in &rows {
+            starts.push(end);
+            end += row.height;
+        }
+        Self {
+            width,
+            rows: Rc::new(rows),
+            starts,
+        }
+    }
+
+    fn row_at(&self, y: Pixels) -> usize {
+        self.starts
+            .partition_point(|start| *start <= y)
+            .saturating_sub(1)
+            .min(self.rows.len() - 1)
+    }
+}
+
+struct SearchHit {
+    page: u32,
+    bytes: Range<usize>,
+}
+
 pub struct PdfViewer {
-    pub doc_id: u64,
-    pub title: String,
-    pub bytes: Arc<Vec<u8>>,
-    pub total_pages: u32,
-    pub page: u32,
-    pub zoom: f32,
-    pub show_thumbs: bool,
-    pub show_text: bool,
+    doc_id: u64,
+    note_id: String,
+    media_id: String,
+    title: String,
+    bytes: Arc<Vec<u8>>,
+    aspects: Vec<f32>,
+    page: u32,
+    zoom: f32,
+    recolor: bool,
+    show_thumbs: bool,
+    show_text: bool,
     pub search_open: bool,
     pub search_input: Field,
-    pub search_hits: Vec<(u32, String)>,
-    pub search_cursor: usize,
-    pub extracted_pages: Vec<String>,
-    pub page_cache: HashMap<(u32, u32), Arc<Image>>,
-    pub thumb_cache: HashMap<u32, Arc<Image>>,
-    pub pending: std::collections::HashSet<PageKey>,
-    pub page_error: Option<String>,
-    pub scroll: ScrollHandle,
-    pub thumbs_scroll: ScrollHandle,
+    search_hits: Vec<SearchHit>,
+    search_cursor: usize,
+    suggestions: Vec<String>,
+    search_scroll: UniformListScrollHandle,
+    index: Option<Vec<TextPage>>,
+    annotations: Vec<Annotation>,
+    writable: bool,
+    tool: Tool,
+    gesture: Option<(u32, Gesture)>,
+    cache: HashMap<PageKey, Arc<Image>>,
+    pending: HashSet<PageKey>,
+    errors: HashMap<PageKey, String>,
+    cancelled: Arc<AtomicBool>,
+    scroll: VirtualListScrollHandle,
+    layout: Option<PdfLayout>,
+    painted_scroll_y: Rc<Cell<Pixels>>,
+    thumbs_scroll: UniformListScrollHandle,
+    jump: Option<PdfJump>,
+}
+
+impl Drop for PdfViewer {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl PdfViewer {
-    pub fn open(
-        doc_id: u64,
+    fn total_pages(&self) -> u32 {
+        self.aspects.len() as u32
+    }
+
+    fn text_page(&self, page: u32) -> Option<&TextPage> {
+        self.index.as_ref()?.get((page - 1) as usize)
+    }
+
+    fn key(&self, page: u32, thumbnail: bool, colors: Colors) -> PageKey {
+        PageKey {
+            doc_id: self.doc_id,
+            page,
+            width_px: if thumbnail {
+                180
+            } else {
+                (900.0 * self.zoom).round() as u32
+            },
+            palette: self.recolor.then(|| PagePalette::new(colors)),
+        }
+    }
+
+    fn queue(&mut self, key: PageKey, renderer: &mpsc::Sender<RenderJob>) {
+        let thumbnail = key.width_px == 180;
+        // Keep old scroll positions from filling the renderer's queue during a fast scroll.
+        let limit = if thumbnail { 4 } else { 3 };
+        if self.cache.contains_key(&key)
+            || self.errors.contains_key(&key)
+            || self
+                .pending
+                .iter()
+                .filter(|k| (k.width_px == 180) == thumbnail)
+                .count()
+                >= limit
+            || !self.pending.insert(key)
+        {
+            return;
+        }
+        if renderer
+            .send(RenderJob {
+                key,
+                pdf_bytes: self.bytes.clone(),
+                cancelled: self.cancelled.clone(),
+            })
+            .is_err()
+        {
+            self.pending.remove(&key);
+            self.errors
+                .insert(key, "Nie działa proces renderowania PDF.".into());
+        }
+    }
+
+    fn document_width(&self, viewport_width: Pixels) -> Pixels {
+        let sidebar = if self.search_open {
+            search_rail_width(viewport_width)
+        } else if self.show_thumbs {
+            px(142.)
+        } else {
+            px(0.)
+        };
+        let text = if self.show_text {
+            text_rail_width(viewport_width)
+        } else {
+            px(0.)
+        };
+        (viewport_width - sidebar - text).max(px(0.))
+    }
+
+    fn set_active_page(&mut self, page: u32) {
+        if self.page != page {
+            self.page = page;
+            self.thumbs_scroll
+                .scroll_to_item((page - 1) as usize, ScrollStrategy::Nearest);
+        }
+    }
+
+    fn prepare_layout(&mut self, viewport: Size<Pixels>) {
+        let pane_width = self.document_width(viewport.width);
+        let width = (pane_width - SIDE_PADDING * 2.).clamp(px(140.), px(900.)) * self.zoom;
+        let content_width = pane_width.max(width + SIDE_PADDING * 2.);
+        let mut offset = self.scroll.offset();
+        let max_top = self.scroll.max_offset().y;
+        let top = (-offset.y).clamp(px(0.), max_top);
+        let jump = self.jump.take();
+        if let Some(layout) = &self.layout
+            && jump.is_none()
+            && top != -self.painted_scroll_y.get()
+        {
+            let page = if top == px(0.) {
+                1
+            } else if top == max_top {
+                self.total_pages()
+            } else {
+                // Ignore the sliver of the previous page just above the reading area.
+                let reading_line = top + px(48.).min(self.scroll.bounds().size.height / 4.);
+                layout.row_at(reading_line) as u32 + 1
+            };
+            self.gesture = None;
+            self.set_active_page(page);
+        }
+
+        if self
+            .layout
+            .as_ref()
+            .is_none_or(|layout| layout.width != width || layout.rows[0].width != content_width)
+        {
+            let layout = PdfLayout::new(width, content_width, &self.aspects);
+            if let Some(old) = &self.layout {
+                if self.page == self.total_pages() && top > px(0.) && max_top - top < px(1.) {
+                    let last = layout.rows.len() - 1;
+                    offset.y = -(layout.starts[last] + layout.rows[last].height);
+                } else {
+                    let row = old.row_at(top);
+                    let progress = (top - old.starts[row]) / old.rows[row].height;
+                    offset.y = -(layout.starts[row] + layout.rows[row].height * progress);
+                }
+            }
+            self.layout = Some(layout);
+        }
+
+        let layout = self.layout.as_ref().unwrap();
+        let row = (self.page - 1) as usize;
+        match jump {
+            Some(PdfJump::Page) => offset = point(px(0.), -layout.starts[row]),
+            Some(PdfJump::Match([x0, y0, x1, y1])) => {
+                let pane_height = self.scroll.bounds().size.height;
+                let x = (content_width - width) / 2. + width * ((x0 + x1) / 2.);
+                let y =
+                    layout.starts[row] + PAGE_GAP + width * self.aspects[row] * ((y0 + y1) / 2.);
+                if x < -offset.x || x > -offset.x + pane_width {
+                    offset.x = pane_width / 2. - x;
+                }
+                if y < -offset.y || y > -offset.y + pane_height {
+                    offset.y = pane_height / 2. - y;
+                }
+            }
+            None => {}
+        }
+        self.scroll.set_offset(offset);
+    }
+}
+
+fn search_rail_width(width: Pixels) -> Pixels {
+    (width * 0.33).clamp(px(185.), px(308.))
+}
+
+fn text_rail_width(width: Pixels) -> Pixels {
+    (width * 0.28).clamp(px(150.), px(305.))
+}
+
+impl Notebook {
+    pub fn open_pdf(
+        &mut self,
         block: &Media,
-        initial_page: u32,
+        note_id: &str,
+        book_id: &str,
         w: &mut Window,
         cx: &mut Cx,
-    ) -> Result<Self, String> {
-        let file = block
-            .files
-            .first()
-            .ok_or_else(|| "Brak pliku PDF.".to_owned())?;
-        let raw_bytes = STANDARD
-            .decode(file.data.as_bytes())
-            .map_err(|_| "Uszkodzony załącznik PDF.".to_owned())?;
-        let extracted_pages: Vec<String> = if let Some(text) = &block.text {
-            notatnik_core::pdf::split_pages(text)
-                .into_iter()
-                .map(|(_, t)| t.to_owned())
-                .collect()
-        } else if let Ok(summary) = notatnik_core::pdf::extract_pdf(&raw_bytes) {
-            summary.page_texts
-        } else {
-            vec![]
+    ) {
+        let parsed = (|| {
+            let raw = STANDARD.decode(block.files.first()?.data.as_bytes()).ok()?;
+            let bytes = Arc::new(raw);
+            let pdf = catch_unwind(AssertUnwindSafe(|| Pdf::new(bytes.clone())))
+                .ok()?
+                .ok()?;
+            let aspects: Vec<_> = pdf
+                .pages()
+                .iter()
+                .map(|p| {
+                    let (width, height) = p.render_dimensions();
+                    let aspect = height / width;
+                    if aspect.is_finite() && aspect > 0.0 {
+                        aspect
+                    } else {
+                        1.0
+                    }
+                })
+                .collect();
+            (!aspects.is_empty()).then_some((bytes, aspects))
+        })();
+        let Some((bytes, aspects)) = parsed else {
+            self.message = Some(
+                self.t("Nie można odczytać pliku PDF.", "Could not read the PDF.")
+                    .into(),
+            );
+            cx.notify();
+            return;
         };
-        let total_pages = block
-            .pages
-            .unwrap_or_else(|| extracted_pages.len().max(1) as u32)
-            .max(1);
-        let page = initial_page.clamp(1, total_pages);
-        let search_input = input("", "Szukaj w dokumencie…", false, w, cx);
-        cx.subscribe_in(&search_input, w, |s, _, ev: &InputEvent, _, cx| {
-            if s.panel == Panel::PdfViewer && matches!(ev, InputEvent::Change) {
+
+        self.pdf_seq = self.pdf_seq.wrapping_add(1);
+        let doc_id = self.pdf_seq;
+        let search_input = input("", self.t("Szukaj w PDF…", "Find in PDF…"), false, w, cx);
+        cx.subscribe_in(&search_input, w, move |s, _, ev: &InputEvent, _, cx| {
+            if s.pdf_viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.doc_id == doc_id)
+                && matches!(ev, InputEvent::Change)
+            {
                 s.update_pdf_search(cx);
             }
         })
         .detach();
-        Ok(Self {
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let fallback = block.text.as_deref().map_or_else(Vec::new, |text| {
+            notatnik_core::pdf::split_pages(text)
+                .into_iter()
+                .map(|(_, t)| t.to_owned())
+                .collect()
+        });
+        let index_bytes = bytes.clone();
+        let index_cancelled = cancelled.clone();
+        let indexing = cx
+            .background_executor()
+            .spawn(async move { text::index_pages(index_bytes, fallback, &index_cancelled) });
+        cx.spawn_in(w, async move |this, cx| {
+            let pages = indexing.await;
+            let _ = this.update_in(cx, |s, _, cx| {
+                if let Some(viewer) = &mut s.pdf_viewer
+                    && viewer.doc_id == doc_id
+                {
+                    viewer.index = Some(pages);
+                    s.update_pdf_search(cx);
+                }
+            });
+        })
+        .detach();
+
+        self.pdf_viewer = Some(PdfViewer {
             doc_id,
+            note_id: note_id.to_owned(),
+            media_id: block.id.clone(),
             title: if block.title.is_empty() {
-                "Dokument PDF".into()
+                self.t("Dokument PDF", "PDF document").into()
             } else {
                 block.title.clone()
             },
-            bytes: Arc::new(raw_bytes),
-            total_pages,
-            page,
+            bytes,
+            show_thumbs: aspects.len() > 1,
+            aspects,
+            page: 1,
             zoom: 1.0,
-            show_thumbs: total_pages > 1,
+            recolor: true,
             show_text: false,
             search_open: false,
             search_input,
             search_hits: Vec::new(),
             search_cursor: 0,
-            extracted_pages,
-            page_cache: HashMap::new(),
-            thumb_cache: HashMap::new(),
-            pending: std::collections::HashSet::new(),
-            page_error: None,
-            scroll: ScrollHandle::new(),
-            thumbs_scroll: ScrollHandle::new(),
-        })
-    }
-
-    pub fn current_width_px(&self) -> u32 {
-        ((860.0 * self.zoom).round() as u32).clamp(480, 2200)
-    }
-}
-
-impl Notebook {
-    pub fn open_pdf(&mut self, block: &Media, initial_page: u32, w: &mut Window, cx: &mut Cx) {
-        self.pdf_seq = self.pdf_seq.wrapping_add(1);
-        match PdfViewer::open(self.pdf_seq, block, initial_page, w, cx) {
-            Ok(viewer) => {
-                self.pdf_viewer = Some(viewer);
-                self.panel = Panel::PdfViewer;
-                self.request_pdf_visible_pages();
-                self.focus.focus(w, cx);
-                cx.notify();
-            }
-            Err(err) => {
-                self.message = Some(err);
-                cx.notify();
-            }
-        }
-    }
-
-    pub fn request_pdf_visible_pages(&mut self) {
-        let Some(viewer) = self.pdf_viewer.as_mut() else {
-            return;
-        };
-        let target_w = viewer.current_width_px();
-        // Queue current page + immediate neighbors for instantaneous flipping.
-        let neighbors = [
-            viewer.page,
-            viewer.page.saturating_add(1).min(viewer.total_pages),
-            viewer.page.saturating_sub(1).max(1),
-        ];
-        for p in neighbors {
-            if !viewer.page_cache.contains_key(&(p, target_w)) {
-                let key = PageKey {
-                    doc_id: viewer.doc_id,
-                    page: p,
-                    width_px: target_w,
-                };
-                if viewer.pending.insert(key) {
-                    let _ = self.pdf_render.send(RenderJob {
-                        key,
-                        pdf_bytes: viewer.bytes.clone(),
-                    });
-                }
-            }
-        }
-        // Queue sidebar thumbnails (up to 36 pages around current page).
-        if viewer.show_thumbs {
-            let start = viewer.page.saturating_sub(12).max(1);
-            let end = (start + 35).min(viewer.total_pages);
-            for p in start..=end {
-                if !viewer.thumb_cache.contains_key(&p) {
-                    let key = PageKey {
-                        doc_id: viewer.doc_id,
-                        page: p,
-                        width_px: 180,
-                    };
-                    if viewer.pending.insert(key) {
-                        let _ = self.pdf_render.send(RenderJob {
-                            key,
-                            pdf_bytes: viewer.bytes.clone(),
-                        });
-                    }
-                }
-            }
-        }
+            suggestions: Vec::new(),
+            search_scroll: UniformListScrollHandle::new(),
+            index: None,
+            annotations: block.pdf_annotations.clone(),
+            writable: self.writable(book_id),
+            tool: Tool::Read,
+            gesture: None,
+            cache: HashMap::new(),
+            pending: HashSet::new(),
+            errors: HashMap::new(),
+            cancelled,
+            scroll: VirtualListScrollHandle::new(),
+            layout: None,
+            painted_scroll_y: Rc::new(Cell::new(px(0.))),
+            thumbs_scroll: UniformListScrollHandle::new(),
+            jump: None,
+        });
+        self.panel = Panel::PdfViewer;
+        self.message = None;
+        self.focus.focus(w, cx);
+        cx.notify();
     }
 
     pub fn receive_pdf_page(&mut self, rendered: RenderedPage, cx: &mut Cx) {
-        let Some(viewer) = self.pdf_viewer.as_mut() else {
+        let Some(viewer) = &mut self.pdf_viewer else {
             return;
         };
-        if viewer.doc_id != rendered.key.doc_id {
+        let key = rendered.key;
+        if viewer.doc_id != key.doc_id {
             return;
         }
-        viewer.pending.remove(&rendered.key);
+        viewer.pending.remove(&key);
         match rendered.image {
-            Ok(img) => {
-                if rendered.key.width_px <= 200 {
-                    viewer.thumb_cache.insert(rendered.key.page, img);
+            Ok(image) => {
+                let thumbnail = key.width_px == 180;
+                let limit = if thumbnail {
+                    72
+                } else if let Some(layout) = &viewer.layout {
+                    // Landscape pages can fit many rows at once. Keep them all cached.
+                    let top = -viewer.scroll.offset().y;
+                    let bottom = top + viewer.scroll.bounds().size.height;
+                    16.max(layout.row_at(bottom) - layout.row_at(top) + 3)
                 } else {
-                    if viewer.page_cache.len() > 14 {
-                        let cur = viewer.page;
-                        viewer.page_cache.retain(|&(p, _), _| p.abs_diff(cur) <= 3);
-                    }
-                    viewer
-                        .page_cache
-                        .insert((rendered.key.page, rendered.key.width_px), img);
-                    if rendered.key.page == viewer.page {
-                        viewer.page_error = None;
-                    }
+                    16
+                };
+                if viewer
+                    .cache
+                    .keys()
+                    .filter(|k| (k.width_px == 180) == thumbnail)
+                    .count()
+                    >= limit
+                    && let Some(old) = viewer
+                        .cache
+                        .keys()
+                        .copied()
+                        .filter(|k| (k.width_px == 180) == thumbnail)
+                        .max_by_key(|k| {
+                            (
+                                k.palette != key.palette,
+                                k.width_px.abs_diff(key.width_px),
+                                k.page.abs_diff(viewer.page),
+                            )
+                        })
+                {
+                    viewer.cache.remove(&old);
                 }
+                viewer.cache.insert(key, image);
             }
-            Err(err) => {
-                if rendered.key.page == viewer.page && rendered.key.width_px > 200 {
-                    viewer.page_error = Some(err);
-                }
+            Err(error) => {
+                viewer.errors.insert(key, error);
             }
         }
         cx.notify();
     }
 
+    fn go_to_pdf_page(&mut self, page: u32) {
+        if let Some(viewer) = &mut self.pdf_viewer {
+            viewer.set_active_page(page.clamp(1, viewer.total_pages()));
+            viewer.gesture = None;
+            viewer.jump = Some(PdfJump::Page);
+        }
+    }
+
     pub fn step_pdf_page(&mut self, delta: i32) {
-        if let Some(viewer) = self.pdf_viewer.as_mut() {
-            let next = (viewer.page as i32 + delta).clamp(1, viewer.total_pages as i32) as u32;
-            if next != viewer.page {
-                viewer.page = next;
-                viewer.page_error = None;
-                viewer.scroll.set_offset(point(px(0.), px(0.)));
-                self.request_pdf_visible_pages();
-            }
+        if let Some(viewer) = &self.pdf_viewer
+            && let page = viewer.page.saturating_add_signed(delta)
+            && (1..=viewer.total_pages()).contains(&page)
+        {
+            self.go_to_pdf_page(page);
         }
     }
 
     pub fn zoom_pdf(&mut self, delta: f32) {
-        if let Some(viewer) = self.pdf_viewer.as_mut() {
-            viewer.zoom = (viewer.zoom + delta).clamp(0.6, 2.2);
-            self.request_pdf_visible_pages();
+        if let Some(viewer) = &mut self.pdf_viewer {
+            viewer.zoom = if delta == 0.0 {
+                1.0
+            } else {
+                (viewer.zoom + delta).clamp(0.6, 2.4)
+            };
+            viewer.gesture = None;
         }
     }
 
-    pub fn update_pdf_search(&mut self, cx: &mut Cx) {
-        let Some(viewer) = self.pdf_viewer.as_mut() else {
+    pub fn pdf_search_focused(&self, w: &Window, cx: &Cx) -> bool {
+        self.pdf_viewer.as_ref().is_some_and(|viewer| {
+            viewer.search_open && viewer.search_input.read(cx).focus_handle(cx).is_focused(w)
+        })
+    }
+
+    pub fn open_pdf_search(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(viewer) = &mut self.pdf_viewer {
+            viewer.search_open = true;
+            viewer.gesture = None;
+            viewer
+                .search_input
+                .update(cx, |input, cx| input.focus(w, cx));
+        }
+    }
+
+    pub fn close_pdf_search(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(viewer) = &mut self.pdf_viewer {
+            viewer.search_open = false;
+        }
+        self.focus.focus(w, cx);
+    }
+
+    fn update_pdf_search(&mut self, cx: &mut Cx) {
+        let Some(viewer) = &mut self.pdf_viewer else {
             return;
         };
-        let query = viewer.search_input.read(cx).value().trim().to_lowercase();
         viewer.search_hits.clear();
+        viewer.suggestions.clear();
         viewer.search_cursor = 0;
-        if query.is_empty() {
-            cx.notify();
-            return;
-        }
-        for (idx, text) in viewer.extracted_pages.iter().enumerate() {
-            let lower = text.to_lowercase();
-            if let Some(pos) = lower.find(&query) {
-                let start = pos.saturating_sub(36);
-                let mut s = start;
-                while s > 0 && !text.is_char_boundary(s) {
-                    s -= 1;
+        let query = query_key(viewer.search_input.read(cx).value().trim());
+        if let Some(pages) = &viewer.index
+            && !query.is_empty()
+        {
+            let mut suggestions = HashSet::new();
+            for (i, page) in pages.iter().enumerate() {
+                for bytes in page.matches(&query) {
+                    if query.chars().count() >= 2 && suggestions.len() < 3 {
+                        let after = &page.text[bytes.end..];
+                        let extra = after
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric())
+                            .take(32)
+                            .map(char::len_utf8)
+                            .sum::<usize>();
+                        if extra > 0 && !page.text[..bytes.start].ends_with(char::is_alphanumeric) {
+                            let suggestion = page.text[bytes.start..bytes.end + extra]
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if suggestions.insert(query_key(&suggestion)) {
+                                viewer.suggestions.push(suggestion);
+                            }
+                        }
+                    }
+                    viewer.search_hits.push(SearchHit {
+                        page: i as u32 + 1,
+                        bytes,
+                    });
                 }
-                let mut e = (pos + query.len() + 64).min(text.len());
-                while e < text.len() && !text.is_char_boundary(e) {
-                    e += 1;
-                }
-                let snippet = text[s..e].replace('\n', " ");
-                viewer.search_hits.push(((idx + 1) as u32, snippet));
             }
-        }
-        if let Some(&(first_page, _)) = viewer.search_hits.first() {
-            viewer.page = first_page;
-            self.request_pdf_visible_pages();
+            if viewer.search_open {
+                let cursor = viewer
+                    .search_hits
+                    .partition_point(|hit| hit.page < viewer.page);
+                let cursor = if cursor == viewer.search_hits.len() {
+                    0
+                } else {
+                    cursor
+                };
+                self.select_pdf_hit(cursor);
+            }
         }
         cx.notify();
     }
 
-    pub fn step_pdf_search(&mut self, forward: bool) {
-        if let Some(viewer) = self.pdf_viewer.as_mut()
-            && !viewer.search_hits.is_empty()
-        {
-            let len = viewer.search_hits.len();
-            viewer.search_cursor = if forward {
-                (viewer.search_cursor + 1) % len
-            } else {
-                (viewer.search_cursor + len - 1) % len
-            };
-            viewer.page = viewer.search_hits[viewer.search_cursor].0;
-            self.request_pdf_visible_pages();
+    fn select_pdf_hit(&mut self, cursor: usize) {
+        let Some(viewer) = &mut self.pdf_viewer else {
+            return;
+        };
+        if let Some(hit) = viewer.search_hits.get(cursor) {
+            let page = hit.page;
+            let rect = viewer
+                .text_page(page)
+                .and_then(|text| text.match_rects(hit.bytes.clone()).first().copied());
+            viewer.search_cursor = cursor;
+            viewer.set_active_page(page);
+            viewer.gesture = None;
+            viewer
+                .search_scroll
+                .scroll_to_item(cursor, ScrollStrategy::Nearest);
+            viewer.jump = Some(rect.map_or(PdfJump::Page, PdfJump::Match));
         }
     }
 
-    pub fn save_pdf_copy(&mut self, w: &mut Window, cx: &mut Cx) {
-        let Some(viewer) = self.pdf_viewer.as_ref() else {
+    pub fn step_pdf_search(&mut self, forward: bool) {
+        if let Some(viewer) = &self.pdf_viewer
+            && !viewer.search_hits.is_empty()
+        {
+            let len = viewer.search_hits.len();
+            let offset = if forward { 1 } else { len - 1 };
+            self.select_pdf_hit((viewer.search_cursor + offset) % len);
+        }
+    }
+
+    pub fn accept_pdf_suggestion(&mut self, index: usize, w: &mut Window, cx: &mut Cx) -> bool {
+        let Some(viewer) = &self.pdf_viewer else {
+            return false;
+        };
+        let Some(suggestion) = viewer.suggestions.get(index).cloned() else {
+            return false;
+        };
+        viewer.search_input.update(cx, |input, cx| {
+            input.set_value(suggestion, w, cx);
+            input.focus(w, cx);
+        });
+        true
+    }
+
+    fn finish_pdf_gesture(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(viewer) = &mut self.pdf_viewer else {
+            return;
+        };
+        let Some((page, gesture)) = viewer.gesture.take() else {
+            return;
+        };
+        let mark = match gesture {
+            Gesture::Ink(points) => Mark::Ink { points },
+            Gesture::Highlight { start, end } => {
+                let Some(text) = viewer.text_page(page) else {
+                    return;
+                };
+                Mark::Highlight {
+                    rects: text.selection_rects(start, end),
+                }
+            }
+        };
+        let mut annotations = viewer.annotations.clone();
+        annotations.push(Annotation { page, mark });
+        if annotations.len() > MAX_ANNOTATIONS
+            || annotations
+                .iter()
+                .map(Annotation::geometry_len)
+                .sum::<usize>()
+                > MAX_ANNOTATION_GEOMETRY
+        {
+            self.message = Some(
+                self.t(
+                    "Osiągnięto limit adnotacji PDF.",
+                    "PDF annotation limit reached.",
+                )
+                .into(),
+            );
+        } else {
+            self.edit_pdf_annotations(annotations, w, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn undo_pdf_annotation(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(viewer) = &self.pdf_viewer else {
+            return;
+        };
+        if !viewer.writable {
+            return;
+        }
+        if let Some(index) = viewer
+            .annotations
+            .iter()
+            .rposition(|mark| mark.page == viewer.page)
+        {
+            let mut annotations = viewer.annotations.clone();
+            annotations.remove(index);
+            self.edit_pdf_annotations(annotations, w, cx);
+        }
+    }
+
+    fn edit_pdf_annotations(&mut self, annotations: Vec<Annotation>, w: &mut Window, cx: &mut Cx) {
+        let Some(viewer) = &self.pdf_viewer else {
+            return;
+        };
+        if !viewer.writable {
+            return;
+        }
+        let note_id = viewer.note_id.clone();
+        let media_id = viewer.media_id.clone();
+        // Editing from a compact attachment card uses the same draft, save and vault
+        // flow as editing the attachment from the open note.
+        if self.draft.is_none() {
+            let Some(note) = self
+                .note(&note_id)
+                .cloned()
+                .filter(|n| self.writable(&n.book_id))
+            else {
+                return;
+            };
+            self.edit(note, None, w, cx);
+        }
+        let viewer = self.pdf_viewer.as_mut().unwrap();
+        let media = self
+            .draft
+            .as_mut()
+            .filter(|draft| !draft.read_only && draft.original.id == note_id)
+            .and_then(|draft| {
+                let media = draft.media.iter_mut().find(|media| media.id == media_id)?;
+                if media.pdf_annotations != viewer.annotations {
+                    return None;
+                }
+                draft.media_changed = true;
+                Some(media)
+            });
+        if let Some(media) = media {
+            media.pdf_annotations.clone_from(&annotations);
+            viewer.annotations = annotations;
+        } else {
+            self.message = Some(
+                self.t(
+                    "Załącznik zmienił się. Otwórz PDF ponownie, aby dodać adnotację.",
+                    "The attachment changed. Reopen the PDF to add an annotation.",
+                )
+                .into(),
+            );
+        }
+        cx.notify();
+    }
+
+    fn save_pdf_copy(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(viewer) = &self.pdf_viewer else {
             return;
         };
         let bytes = viewer.bytes.clone();
+        let marks = viewer.annotations.clone();
         let suggested = if viewer.title.to_lowercase().ends_with(".pdf") {
             viewer.title.clone()
         } else {
@@ -423,15 +903,30 @@ impl Notebook {
             dirs.document_dir().unwrap_or(dirs.home_dir()),
             Some(&suggested),
         );
+        let executor = cx.background_executor().clone();
         cx.spawn_in(w, async move |this, cx| {
             if let Ok(Ok(Some(path))) = save.await {
-                let result = std::fs::write(&path, bytes.as_slice());
+                let result = executor
+                    .spawn(async move {
+                        use std::io::Write;
+                        let output = if marks.is_empty() {
+                            bytes
+                        } else {
+                            Arc::new(export::annotated_copy(bytes, &marks)?)
+                        };
+                        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+                        temp.write_all(&output)?;
+                        temp.persist(&path)?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await;
                 let _ = this.update_in(cx, |s, _, cx| {
                     s.message = Some(match result {
                         Ok(()) => s
                             .t("Zapisano kopię dokumentu PDF.", "Saved PDF copy.")
                             .into(),
-                        Err(e) => format!("PDF: {e}"),
+                        Err(error) => format!("PDF · {error}"),
                     });
                     cx.notify();
                 });
@@ -439,430 +934,125 @@ impl Notebook {
         })
         .detach();
     }
+}
 
-    pub fn pdf_viewer_view(&self, w: &Window, cx: &Cx) -> Div {
-        let Some(viewer) = self.pdf_viewer.as_ref() else {
-            return col();
-        };
-        let bg = rgb(0x161618);
-        let bar_bg = rgb(0x1e1e21);
-        let surface = rgb(0x252529);
-        let border = rgb(0x323237);
-        let ink = rgb(0xf4f4f6);
-        let dim = rgb(0x9d9da6);
-        let accent = rgb(0xff8b76);
+#[cfg(test)]
+mod tests {
+    use super::{PageKey, PagePalette, export, render_page_image, text};
+    use hayro::hayro_syntax::Pdf;
+    use image::RgbImage;
+    use lopdf::{Document, Stream, dictionary};
+    use notatnik_core::pdf::{Annotation, Mark};
+    use std::sync::{Arc, atomic::AtomicBool};
 
-        let target_w = viewer.current_width_px();
-        let display_w = (w.viewport_size().width
-            - px(if viewer.show_thumbs { 188. } else { 0. })
-            - px(if viewer.show_text { 320. } else { 0. })
-            - px(64.))
-        .min(px(860. * viewer.zoom))
-        .max(px(320.));
-
-        let top_bar =
-            row()
-                .w_full()
-                .h(px(52.))
-                .px_4()
-                .gap_2()
-                .bg(bar_bg)
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    btn(cx, "pdf-thumbs", icon(I::PanelLeft), |s, _, _| {
-                        if let Some(v) = s.pdf_viewer.as_mut() {
-                            v.show_thumbs = !v.show_thumbs;
-                            s.request_pdf_visible_pages();
-                        }
-                    })
-                    .text_color(if viewer.show_thumbs { accent } else { dim }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink)
-                        .child(viewer.title.clone()),
-                )
-                .child(
-                    row()
-                        .gap_1()
-                        .bg(surface)
-                        .rounded(px(9.))
-                        .px_1()
-                        .child(
-                            btn(cx, "pdf-prev", icon(I::ChevronLeft), |s, _, _| {
-                                s.step_pdf_page(-1)
-                            })
-                            .size(px(28.))
-                            .px_0()
-                            .text_color(if viewer.page > 1 { ink } else { dim }),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .text_size(px(13.))
-                                .text_color(ink)
-                                .child(format!("{} / {}", viewer.page, viewer.total_pages)),
-                        )
-                        .child(
-                            btn(cx, "pdf-next", icon(I::ChevronRight), |s, _, _| {
-                                s.step_pdf_page(1)
-                            })
-                            .size(px(28.))
-                            .px_0()
-                            .text_color(
-                                if viewer.page < viewer.total_pages {
-                                    ink
-                                } else {
-                                    dim
-                                },
-                            ),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap_1()
-                        .bg(surface)
-                        .rounded(px(9.))
-                        .px_1()
-                        .child(
-                            btn(cx, "pdf-zout", icon(I::ZoomOut), |s, _, _| s.zoom_pdf(-0.2))
-                                .size(px(28.))
-                                .px_0()
-                                .text_color(ink),
-                        )
-                        .child(
-                            btn(
-                                cx,
-                                "pdf-zreset",
-                                format!("{}%", (viewer.zoom * 100.0).round() as i32),
-                                |s, _, _| {
-                                    if let Some(v) = s.pdf_viewer.as_mut() {
-                                        v.zoom = 1.0;
-                                        s.request_pdf_visible_pages();
-                                    }
-                                },
-                            )
-                            .h(px(28.))
-                            .px_2()
-                            .text_size(px(12.))
-                            .text_color(dim),
-                        )
-                        .child(
-                            btn(cx, "pdf-zin", icon(I::ZoomIn), |s, _, _| s.zoom_pdf(0.2))
-                                .size(px(28.))
-                                .px_0()
-                                .text_color(ink),
-                        ),
-                )
-                .child(
-                    btn(cx, "pdf-search-btn", icon(I::Search), |s, w, cx| {
-                        if let Some(v) = s.pdf_viewer.as_mut() {
-                            v.search_open = !v.search_open;
-                            if v.search_open {
-                                v.search_input.update(cx, |inp, cx| inp.focus(w, cx));
-                            }
-                        }
-                    })
-                    .text_color(if viewer.search_open { accent } else { dim }),
-                )
-                .child(
-                    btn(
-                        cx,
-                        "pdf-text-btn",
-                        label(I::FileText, self.t("Tekst", "Text")),
-                        |s, _, _| {
-                            if let Some(v) = s.pdf_viewer.as_mut() {
-                                v.show_text = !v.show_text;
-                            }
-                        },
-                    )
-                    .text_color(if viewer.show_text { accent } else { dim }),
-                )
-                .child(
-                    btn(cx, "pdf-export", icon(I::Download), |s, w, cx| {
-                        s.save_pdf_copy(w, cx)
-                    })
-                    .text_color(dim),
-                )
-                .child(
-                    btn(cx, "pdf-close", icon(I::X), |s, w, cx| {
-                        s.pdf_viewer = None;
-                        s.dismiss(w, cx);
-                    })
-                    .text_color(ink),
-                );
-
-        let search_strip = if viewer.search_open {
-            let count_label = if viewer.search_hits.is_empty() {
-                if viewer.search_input.read(cx).value().trim().is_empty() {
-                    String::new()
-                } else {
-                    self.t("Brak wyników", "No matches").to_owned()
-                }
-            } else {
-                format!(
-                    "{} / {} {}",
-                    viewer.search_cursor + 1,
-                    viewer.search_hits.len(),
-                    self.t("stron", "pages")
-                )
-            };
-            Some(
-                row()
-                    .w_full()
-                    .px_4()
-                    .py_2()
-                    .gap_2()
-                    .bg(bar_bg)
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .w(px(280.))
-                            .child(Input::new(&viewer.search_input).cleanable(true)),
-                    )
-                    .child(div().text_size(px(12.)).text_color(dim).child(count_label))
-                    .when(!viewer.search_hits.is_empty(), |r| {
-                        r.child(
-                            btn(cx, "pdf-hit-prev", icon(I::ChevronUp), |s, _, _| {
-                                s.step_pdf_search(false)
-                            })
-                            .size(px(28.))
-                            .px_0()
-                            .text_color(ink),
-                        )
-                        .child(
-                            btn(cx, "pdf-hit-next", icon(I::ChevronDown), |s, _, _| {
-                                s.step_pdf_search(true)
-                            })
-                            .size(px(28.))
-                            .px_0()
-                            .text_color(ink),
-                        )
-                    })
-                    .child(space()),
-            )
-        } else {
-            None
-        };
-
-        let mut body_row = row().flex_1().min_h_0().w_full().items_stretch();
-
-        // Collapsible left thumbnail rail
-        if viewer.show_thumbs {
-            let mut rail = col()
-                .id("pdf-thumb-rail")
-                .w(px(164.))
-                .h_full()
-                .flex_none()
-                .bg(bar_bg)
-                .border_r_1()
-                .border_color(border)
-                .p_3()
-                .gap_3()
-                .overflow_y_scroll()
-                .track_scroll(&viewer.thumbs_scroll);
-            let start = viewer.page.saturating_sub(12).max(1);
-            let end = (start + 35).min(viewer.total_pages);
-            for p in start..=end {
-                let active = p == viewer.page;
-                let has_hit = viewer.search_hits.iter().any(|(hp, _)| *hp == p);
-                let thumb_box = div()
-                    .w(px(116.))
-                    .h(px(154.))
-                    .rounded(px(6.))
-                    .overflow_hidden()
-                    .bg(rgb(0xfffefa))
-                    .border_2()
-                    .border_color(if active {
-                        accent
-                    } else if has_hit {
-                        rgb(0xe0a958)
-                    } else {
-                        border
-                    })
-                    .child(if let Some(image) = viewer.thumb_cache.get(&p).cloned() {
-                        img(ImageSource::Image(image))
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .text_color(rgb(0x9a938b))
-                            .child(format!("{p}"))
-                            .into_any_element()
-                    });
-                rail = rail.child(
-                    btn(
-                        cx,
-                        ("pdf-thumb", p as usize),
-                        col().items_center().gap_1().child(thumb_box).child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(if active { accent } else { dim })
-                                .child(format!("{p}")),
-                        ),
-                        move |s, _, _| {
-                            if let Some(v) = s.pdf_viewer.as_mut() {
-                                v.page = p;
-                                v.page_error = None;
-                                v.scroll.set_offset(point(px(0.), px(0.)));
-                                s.request_pdf_visible_pages();
-                            }
-                        },
-                    )
-                    .h_auto()
-                    .px_0()
-                    .py_1(),
-                );
-            }
-            body_row = body_row.child(rail);
-        }
-
-        // Center rendered page viewport
-        let page_view: AnyElement =
-            if let Some(image) = viewer.page_cache.get(&(viewer.page, target_w)).cloned() {
-                div()
-                    .w(display_w)
-                    .rounded(px(8.))
-                    .overflow_hidden()
-                    .shadow_xl()
-                    .bg(rgb(0xffffff))
-                    .child(
-                        img(ImageSource::Image(image))
-                            .w_full()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .into_any_element()
-            } else if let Some(err) = &viewer.page_error {
-                col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .p_8()
-                    .text_color(dim)
-                    .child(icon(I::FileText).size(px(32.)))
-                    .child(err.clone())
-                    .into_any_element()
-            } else {
-                div()
-                    .w(display_w)
-                    .h(px(620.))
-                    .rounded(px(8.))
-                    .bg(surface)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(dim)
-                    .child(self.t("Renderowanie strony…", "Rendering page…"))
-                    .into_any_element()
-            };
-
-        body_row = body_row.child(
-            div()
-                .id("pdf-stage")
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_scroll()
-                .track_scroll(&viewer.scroll)
-                .p_6()
-                .child(col().w_full().items_center().child(page_view)),
+    fn sample_pdf() -> Arc<Vec<u8>> {
+        let mut document = Document::with_version("1.7");
+        let parent = document.new_object_id();
+        let font = document.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let content = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 14 Tf 2 Tr 30 180 Td (needle needle) Tj 0 Tr 0 -24 Td (second line) Tj ET"
+                .to_vec(),
+        ));
+        let page = document.add_object(dictionary! {
+            "Type" => "Page", "Parent" => parent, "Rotate" => 90,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 240.into()],
+            "CropBox" => vec![10.into(), 10.into(), 290.into(), 230.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "Contents" => content,
+        });
+        document.objects.insert(
+            parent,
+            dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()] }.into(),
         );
+        let root = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => parent });
+        document.trailer.set("Root", root);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        Arc::new(bytes)
+    }
 
-        // Optional extracted text drawer
-        if viewer.show_text {
-            let page_text = viewer
-                .extracted_pages
-                .get(viewer.page.saturating_sub(1) as usize)
-                .cloned()
-                .unwrap_or_default();
-            let copy_text = page_text.clone();
-            body_row = body_row.child(
-                col()
-                    .w(px(320.))
-                    .h_full()
-                    .flex_none()
-                    .bg(bar_bg)
-                    .border_l_1()
-                    .border_color(border)
-                    .p_4()
-                    .gap_3()
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ink)
-                                    .child(format!(
-                                        "{} {}",
-                                        self.t("Tekst · str.", "Text · p."),
-                                        viewer.page
-                                    )),
-                            )
-                            .when(!page_text.is_empty(), |r| {
-                                r.child(
-                                    btn(
-                                        cx,
-                                        "pdf-copy-txt",
-                                        label(I::Copy, self.t("Kopiuj", "Copy")),
-                                        move |s, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_text.clone(),
-                                            ));
-                                            s.message = Some(
-                                                s.t(
-                                                    "Skopiowano tekst strony.",
-                                                    "Copied page text.",
-                                                )
-                                                .into(),
-                                            );
-                                        },
-                                    )
-                                    .bg(surface)
-                                    .text_color(ink),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("pdf-text-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .text_color(if page_text.is_empty() { dim } else { ink })
-                            .child(if page_text.is_empty() {
-                                self.t(
-                                    "Ta strona nie zawiera warstwy tekstowej (np. skan).",
-                                    "No selectable text layer found on this page.",
-                                )
-                                .to_owned()
-                            } else {
-                                page_text
-                            }),
-                    ),
+    #[test]
+    fn search_and_export_use_the_same_geometry_on_a_rotated_cropped_page() {
+        let bytes = sample_pdf();
+        let pages = text::index_pages(bytes.clone(), Vec::new(), &AtomicBool::new(false));
+        let page = &pages[0];
+        let rects: Vec<_> = page
+            .matches("needle")
+            .map(|range| page.match_rects(range))
+            .collect();
+        assert_eq!(rects.len(), 2, "{}", page.text);
+        assert_eq!(page.matches("needle second").count(), 1);
+        assert_eq!(rects[0].len(), 1);
+        assert_eq!(rects[1].len(), 1);
+        let first = rects[0][0];
+        assert!((first[0] - 0.76).abs() < 0.03, "{first:?}");
+        assert!((first[1] - 20.0 / 280.0).abs() < 0.01, "{first:?}");
+        assert!(rects[1][0][1] > first[3]);
+
+        let marks = [
+            Annotation {
+                page: 1,
+                mark: Mark::Highlight {
+                    rects: rects[0].clone(),
+                },
+            },
+            Annotation {
+                page: 1,
+                mark: Mark::Ink {
+                    points: vec![[0.25, 0.40], [0.45, 0.40]],
+                },
+            },
+        ];
+        let copy = Arc::new(export::annotated_copy(bytes, &marks).unwrap());
+        let document = Document::load_mem(&copy).unwrap();
+        let page_id = document.get_pages()[&1];
+        assert_eq!(document.get_page_annotations(page_id).unwrap().len(), 2);
+
+        let pdf = Pdf::new(copy).unwrap();
+        let image = render_page_image(
+            &pdf,
+            PageKey {
+                doc_id: 1,
+                page: 1,
+                width_px: 440,
+                palette: None,
+            },
+        )
+        .unwrap();
+        let pixels = image::load_from_memory(&image.bytes).unwrap().into_rgb8();
+        let sample = |x: f32, y: f32| {
+            pixels
+                .get_pixel(
+                    (x * pixels.width() as f32) as u32,
+                    (y * pixels.height() as f32) as u32,
+                )
+                .0
+        };
+        let [r, g, b] = sample(0.35, 0.40);
+        assert!(b > r && b > g, "ink {r} {g} {b}");
+        let mut highlighted = false;
+        for i in 1..10 {
+            let [r, g, b] = sample(
+                first[0] + (first[2] - first[0]) * i as f32 / 10.0,
+                first[1] + 0.003,
             );
+            highlighted |= r > 200 && r > g && g > b;
         }
+        assert!(highlighted);
+    }
 
-        col()
-            .size_full()
-            .bg(bg)
-            .text_color(ink)
-            .child(top_bar)
-            .when_some(search_strip, |c, strip| c.child(strip))
-            .child(body_row)
+    #[test]
+    fn recolor_maps_neutrals_to_the_theme_and_preserves_saturated_colors() {
+        let palette = PagePalette {
+            ink: [246, 239, 255],
+            paper: [23, 18, 34],
+        };
+        let mut pixels =
+            RgbImage::from_raw(3, 1, vec![0, 0, 0, 255, 255, 255, 255, 50, 0]).unwrap();
+        palette.recolor(&mut pixels);
+        assert_eq!(pixels.into_raw(), [246, 239, 255, 23, 18, 34, 255, 50, 0]);
     }
 }

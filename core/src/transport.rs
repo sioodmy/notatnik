@@ -41,10 +41,19 @@ pub fn addresses() -> Result<Vec<SocketAddr>> {
     let mut addresses: Vec<_> = if_addrs::get_if_addrs()?
         .into_iter()
         .filter(|i| !i.is_loopback() && local(i.ip()))
-        .map(|i| SocketAddr::new(i.ip(), 43797))
+        .map(|i| {
+            let ip = i.ip();
+            let lan = matches!(ip, IpAddr::V4(v4) if v4.is_private());
+            (!i.is_oper_up(), !lan, SocketAddr::new(ip, 43797))
+        })
         .collect();
     addresses.sort_unstable();
-    addresses.dedup();
+    let mut addresses: Vec<_> = addresses
+        .into_iter()
+        .map(|(_, _, address)| address)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    addresses.retain(|address| seen.insert(*address));
     Ok(addresses)
 }
 

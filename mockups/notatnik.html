@@ -2074,7 +2074,7 @@ class Screen {
       <button class="return-day" data-do="routine-back">${icon('caret-left',15)}${makeDate(p.selected).toLocaleDateString(locale(),{day:'numeric',month:'long',year:'numeric'})}</button>
       <div class="summary">${icon('arrows-clockwise',22)}<span>${repeatDescription(p.repeat)}</span></div>
       <div class="options">${presets.map(r=>`<button class="choice" data-do="repeat-preset" data-every="${r?.every||0}" data-unit="${r?.unit||''}">${repeatDescription(r)}</button>`).join('')}</div>
-      <div class="repeat-custom">${en?'Custom interval':'Własny rytm'}${spacer}
+      <div class="repeat-custom">${en?'Repeat every:':'Powtarzaj co:'}${spacer}
         <div class="stepper"><button data-do="decrement" aria-label="${en?'Decrease':'Zmniejsz'}">−</button>
           <input type="text" inputmode="numeric" autocomplete="off" maxlength="3" aria-label="Odstęp" class="repeat-every">
           <button data-do="increment" aria-label="${en?'Increase':'Zwiększ'}">+</button></div>

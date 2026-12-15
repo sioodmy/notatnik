@@ -52,10 +52,10 @@ are listed below. Errors throw; retain unsaved edits and show an actionable erro
 | unlock | bookId, password | first call sets the password if no vault exists; minimum 8 characters or 6-digit PIN |
 | lock | optional bookId | all if omitted |
 | protect | id, revision, hidden: boolean | must unlock that book first |
-| settings | language: pl/en, theme: light/dark/rose, sleepDays: 0/7/14/30/90 | send all three |
+| settings | language: pl/en, theme: variant ID from the [theme catalog](../core/themes/catalog.json), sleepDays: 0/7/14/30/90 | send all three |
 | touchMedia | mediaId, optional noteId | records local playback/opening for disk compression, returns `null`. Clients supply noteId to distinguish imported copies. |
 | search | query, optional bookId | returns up to 200 `{id,line,text}`; line 0=title, 1=first body line. `re:` enables regex |
-| calendar | month: YYYY-MM | one `{id,line,text,date,column,length}` per occurrence. Column and length locate the exact inline tag within its line in UTF-16 code units. |
+| calendar | month: YYYY-MM | one `{id,line,text,date,column,length}` per occurrence. Column and length locate inline tags in UTF-16 code units. Kanban occurrences point to the board's media line with zero column and length, and include the card excerpt in `text`. |
 | export | none | returns `{json:string}` all books, media, settings, encrypted private notes; no pairing keys |
 | import | json: string | imports as additional books |
 | addresses | none | returns an array of local LAN/Tailscale IP:port strings |

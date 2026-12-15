@@ -44,6 +44,19 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(command[command.index("-ngl") + 1], "0")
         self.assertEqual(command[command.index("-c") + 1], "2048")
 
+    def test_glm_ocr_adapter_matches_base_rotary_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.gguf"
+            key = b"glm4.rope.dimension_count"
+            for rotary in (64, 128):
+                blob = b"GGUF" + struct.pack("<IQQ", 3, 0, 1)
+                blob += struct.pack("<Q", len(key)) + key + struct.pack("<II", 4, rotary)
+                path.write_bytes(blob)
+                lora = rt.gguf_lora_path(path)
+                self.assertEqual(lora.name, f"glm-ocr-pl-lora-rope{rotary}.gguf")
+                command = rt.build_server_command("llama-server", path, "mm.gguf", 9, 4, False, lora)
+                self.assertEqual(command[command.index("--lora") + 1], str(lora))
+
     def test_release_asset_for_this_platform_shape(self):
         self.assertEqual(
             rt.release_asset_name("linux", "aarch64"),
@@ -104,6 +117,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(cmd[0], "/run/current-system/sw/bin/mlx-omarchy")
         self.assertTrue(cmd[1].endswith("ocr_mlx_server.py"))
         self.assertEqual(cmd[cmd.index("--port") + 1], "9999")
+        self.assertTrue(cmd[cmd.index("--lora") + 1].endswith("glm-ocr-pl-lora.safetensors"))
         self.assertEqual(
             rt.parse_safetensors_index_files(
                 '{"weight_map":{"a":"model.safetensors","bad":"../evil.safetensors"}}'

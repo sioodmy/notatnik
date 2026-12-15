@@ -74,12 +74,13 @@ jobs:
       - name: Include math & OCR helper scripts in desktop package
         run: |
           python -c "import pathlib, shutil; dst = pathlib.Path('target/release/sheet'); dst.mkdir(parents=True, exist_ok=True); [shutil.copy2(f'sheet/{n}', dst / n) for n in ('math_engine.py', 'latex_to_math.py', 'ocr_engine.py', 'ocr_mlx_server.py', 'ocr_runtime.py', 'ocr_worker.py', 'polish_ocr.py', 'requirements.txt')]; shutil.copytree('sheet/ocr_data', dst / 'ocr_data', dirs_exist_ok=True)"
+          python -c "import shutil; shutil.copy2('assets/proofreading/context-gru/valid-forms.gz', 'target/release/sheet/ocr_data/valid-forms.gz')"
       - name: Include Polish dictionary notices
         run: |
           python -c "import pathlib, shutil; dst = pathlib.Path('target/release/licenses/proofreading'); dst.mkdir(parents=True, exist_ok=True); [shutil.copy2(p, dst) for p in pathlib.Path('assets/proofreading').glob('*-LICENSE.txt')]; shutil.copy2('sheet/ocr_data/README.md', dst / 'KWJP-README.md')"
-      - name: Include interface font license
+      - name: Include font licenses
         run: |
-          python -c "import shutil; shutil.copy2('assets/fonts/Inter-LICENSE.txt', 'target/release/licenses/Inter-LICENSE.txt')"
+          python -c "import pathlib, shutil; [shutil.copy2(p, 'target/release/licenses') for p in pathlib.Path('assets/fonts').glob('*-LICENSE.txt')]"
       - name: Archive Windows application
         if: runner.os == 'Windows'
         run: Compress-Archive -Path target/release/sputnik-desktop.exe,target/release/sheet,target/release/licenses -DestinationPath sputnik-desktop.zip

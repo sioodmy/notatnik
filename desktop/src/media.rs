@@ -32,6 +32,7 @@ fn styled_transcript_text(
             Run::Text { text, .. } => {
                 plain.push_str(&text);
             }
+            Run::Link(link) => plain.push_str(&link.pill()),
             Run::Date(tag) => {
                 plain.push('\u{00A0}');
                 plain.push_str(&tag.short_text(lang));
@@ -84,7 +85,6 @@ const MEDIA_THUMB_RADIUS: Pixels = px(11.);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PhotoSize {
     Full,
-    Cover,
     Thumbnail,
     Sleeping,
 }
@@ -94,10 +94,80 @@ type PhotoKey = (Arc<Image>, PhotoSize);
 #[derive(Default)]
 struct PhotoCache {
     thumbnails: std::collections::VecDeque<PhotoKey>,
-    covers: std::collections::VecDeque<PhotoKey>,
     full: std::collections::VecDeque<PhotoKey>,
+    last_gallery: Option<Arc<RenderImage>>,
 }
 impl Global for PhotoCache {}
+
+fn retain_photo(key: &PhotoKey, cx: &mut App) {
+    let cache = cx.default_global::<PhotoCache>();
+    let (entries, limit) = match key.1 {
+        PhotoSize::Full => (&mut cache.full, 5),
+        PhotoSize::Thumbnail | PhotoSize::Sleeping => (&mut cache.thumbnails, 128),
+    };
+    if let Some(i) = entries
+        .iter()
+        .position(|(image, size)| image.id == key.0.id && *size == key.1)
+    {
+        entries.remove(i);
+    }
+    entries.push_back(key.clone());
+    if entries.len() > limit {
+        let expired = entries.pop_front().unwrap();
+        cx.remove_asset::<AlbumImage>(&expired);
+    }
+}
+
+#[derive(IntoElement)]
+struct GalleryPhoto {
+    selected: Attachment,
+    neighbors: [Option<Arc<Image>>; 2],
+}
+
+impl RenderOnce for GalleryPhoto {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let frame = row().size_full().justify_center();
+        let Some(key) = photo_key(&self.selected, PhotoSize::Full) else {
+            return frame.child(icon(I::ImageOff));
+        };
+        retain_photo(&key, cx);
+        let full = window.use_asset::<AlbumImage>(&key, cx);
+        let image = match full {
+            Some(Ok(image)) => Some(image),
+            Some(Err(_)) => return frame.child(icon(I::ImageOff)),
+            None => photo_key(&self.selected, PhotoSize::Thumbnail).and_then(|thumbnail| {
+                retain_photo(&thumbnail, cx);
+                window.use_asset::<AlbumImage>(&thumbnail, cx)?.ok()
+            }),
+        };
+
+        // Keep a decoded image on screen even during rapid jumps across the strip.
+        // Start warming the neighbors once there is something to display.
+        let cache = cx.default_global::<PhotoCache>();
+        if let Some(image) = image {
+            cache.last_gallery = Some(image);
+        }
+        let Some(image) = cache.last_gallery.clone() else {
+            return frame;
+        };
+        for neighbor in self.neighbors.into_iter().flatten() {
+            if neighbor.id != key.0.id {
+                let key = (neighbor, PhotoSize::Full);
+                retain_photo(&key, cx);
+                cx.fetch_asset::<AlbumImage>(&key);
+            }
+        }
+        let id = image.id.0;
+        frame.child(motion::appear(
+            img(image)
+                .id(("gallery-image", id))
+                .size_full()
+                .object_fit(ObjectFit::Contain),
+            ("gallery-photo-entrance", id),
+            0.,
+        ))
+    }
+}
 
 struct AlbumImage;
 impl Asset for AlbumImage {
@@ -109,27 +179,24 @@ impl Asset for AlbumImage {
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
         async move {
-            let image = match size {
-                PhotoSize::Full => Some(source),
-                PhotoSize::Cover => store::thumbnail(&source, 640, false),
-                PhotoSize::Thumbnail => store::thumbnail(&source, 200, false),
-                PhotoSize::Sleeping => store::thumbnail(&source, 48, true),
+            let (edge, blur) = match size {
+                PhotoSize::Full => return source.to_image_data(renderer).map_err(Into::into),
+                PhotoSize::Thumbnail => (320, false),
+                PhotoSize::Sleeping => (48, true),
             };
-            Ok(image
-                .ok_or_else(|| ImageCacheError::Asset("Invalid photo".into()))?
-                .to_image_data(renderer)?)
+            store::thumbnail(&source, edge, blur)
+                .ok_or_else(|| ImageCacheError::Asset("Invalid photo".into()))
         }
     }
 }
 
+pub fn clear_gallery_preview(cx: &mut App) {
+    cx.default_global::<PhotoCache>().last_gallery = None;
+}
+
 pub fn clear_image_cache(cx: &mut App) {
     let cache = std::mem::take(cx.default_global::<PhotoCache>());
-    for key in cache
-        .thumbnails
-        .into_iter()
-        .chain(cache.covers)
-        .chain(cache.full)
-    {
+    for key in cache.thumbnails.into_iter().chain(cache.full) {
         cx.remove_asset::<AlbumImage>(&key);
     }
 }
@@ -138,43 +205,37 @@ fn photo(file: &Attachment, fit: ObjectFit) -> AnyElement {
     photo_preview(file, fit, PhotoSize::Full, Corners::default())
 }
 
+fn photo_key(file: &Attachment, size: PhotoSize) -> Option<PhotoKey> {
+    let full = file.image.as_ref()?;
+    let source = match size {
+        PhotoSize::Thumbnail | PhotoSize::Sleeping => file.preview_image.as_ref().unwrap_or(full),
+        PhotoSize::Full => full,
+    };
+    Some((source.clone(), size))
+}
+
 fn photo_preview(
     file: &Attachment,
     fit: ObjectFit,
     size: PhotoSize,
     corners: Corners<Pixels>,
 ) -> AnyElement {
-    if let Some(full) = file.image.as_ref() {
-        let source = match size {
-            PhotoSize::Thumbnail | PhotoSize::Sleeping => {
-                file.preview_image.as_ref().unwrap_or(full)
-            }
-            PhotoSize::Full | PhotoSize::Cover => full,
-        };
-        let key = (source.clone(), size);
+    if let Some(key) = photo_key(file, size) {
+        let fallback = file
+            .image
+            .as_ref()
+            .filter(|image| image.id != key.0.id)
+            .map(|image| (image.clone(), size));
         let source = ImageSource::from(move |window: &mut Window, cx: &mut App| {
-            let cache = cx.default_global::<PhotoCache>();
-            let (entries, limit) = match key.1 {
-                PhotoSize::Full => (&mut cache.full, 3),
-                PhotoSize::Cover => (&mut cache.covers, 24),
-                PhotoSize::Thumbnail | PhotoSize::Sleeping => (&mut cache.thumbnails, 128),
-            };
-            if let Some(i) = entries
-                .iter()
-                .position(|(image, mode)| image.id == key.0.id && mode == &key.1)
+            retain_photo(&key, cx);
+            let image = window.use_asset::<AlbumImage>(&key, cx);
+            if matches!(image, Some(Err(_)))
+                && let Some(fallback) = &fallback
             {
-                entries.remove(i);
+                retain_photo(fallback, cx);
+                return window.use_asset::<AlbumImage>(fallback, cx);
             }
-            entries.push_back(key.clone());
-            let expired = if entries.len() > limit {
-                entries.pop_front()
-            } else {
-                None
-            };
-            if let Some(expired) = expired {
-                cx.remove_asset::<AlbumImage>(&expired);
-            }
-            window.use_asset::<AlbumImage>(&key, cx)
+            image
         });
         let corners = CornersRefinement {
             top_left: Some(corners.top_left.into()),
@@ -203,6 +264,15 @@ fn photo_preview(
     }
 }
 
+pub fn search_photo_preview(file: &Attachment, fit: ObjectFit) -> AnyElement {
+    photo_preview(file, fit, PhotoSize::Thumbnail, Corners::all(px(6.)))
+}
+
+/// Full-size photo for the search preview column.
+pub fn search_photo_detail(file: &Attachment, fit: ObjectFit) -> AnyElement {
+    photo_preview(file, fit, PhotoSize::Full, Corners::all(px(10.)))
+}
+
 impl Notebook {
     pub fn sound(&self, action: Action) {
         let _ = self.audio.send((self.epoch, action));
@@ -226,38 +296,53 @@ impl Notebook {
         );
     }
 
+    pub fn start_dictation(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(draft) = self.draft.as_ref().filter(|d| !d.read_only) else {
+            return;
+        };
+        draft.body.update(cx, |ed, cx| {
+            ed.focus(w, cx);
+            ed.set_dictating(true, cx);
+        });
+        self.dictation_seq += 1;
+        let id = self.dictation_seq;
+        self.dictation = Some(Dictation {
+            id,
+            token: std::sync::Arc::new(()),
+            language: self.db.settings.language.clone(),
+            inserted: false,
+            finish_note: false,
+        });
+        self.message = None;
+        self.player = Default::default();
+        self.mic_mode = MicUiMode::Dictating;
+        self.sound(Action::RecordDictation(id));
+    }
+
+    pub fn stop_dictation(&mut self) {
+        if self.mic_mode == MicUiMode::Dictating
+            && let Some(dictation) = &self.dictation
+        {
+            self.mic_mode = MicUiMode::FinishingDictation;
+            self.sound(Action::FinishDictation(dictation.id));
+        }
+    }
+
+    pub fn cancel_dictation(&mut self, cx: &mut Cx) {
+        if self.dictation.take().is_some() {
+            self.sound(Action::Stop);
+            if let Some(draft) = &self.draft {
+                draft.body.update(cx, |ed, cx| ed.set_dictating(false, cx));
+            }
+            self.mic_mode = MicUiMode::Idle;
+        }
+    }
+
     pub fn sound_event(&mut self, event: Event, w: &mut Window, cx: &mut Cx) {
         match event {
-            Event::Status(status) => {
-                if status.recording
-                    && status.position >= 31.0
-                    && self.mic_mode == MicUiMode::Recording(MicCaptureKind::Dictate)
-                    && self.dictation_preview.is_none()
-                    && self.db.settings.language != "en"
-                {
-                    self.dictation_seq += 1;
-                    let id = self.dictation_seq;
-                    self.dictation_preview = Some((id, std::sync::Arc::new(())));
-                    if self.proofreading.dictation_available() {
-                        self.sound(audio::Action::DictationPrefix(id));
-                    }
-                }
-                self.player = status;
-            }
-            Event::DictationPrefix(id, pcm) => {
-                if self.mic_mode == MicUiMode::Recording(MicCaptureKind::Dictate)
-                    && let Some((active, current)) = &self.dictation_preview
-                    && *active == id
-                {
-                    self.whisper.enqueue(whisper::WhisperRequest::Preview {
-                        id,
-                        pcm,
-                        current: std::sync::Arc::downgrade(current),
-                    });
-                }
-            }
+            Event::Status(status) => self.player = status,
             Event::Error(err) => {
-                self.dictation_preview = None;
+                self.cancel_dictation(cx);
                 self.player = Default::default();
                 self.mic_mode = MicUiMode::Idle;
                 self.message = Some(format!(
@@ -304,6 +389,7 @@ impl Notebook {
                         duration_secs: Some(duration_secs),
                         recorded_at: Some(now_ms),
                         audio_policy: None,
+                        pdf_annotations: vec![],
                         files: vec![file],
                     };
                     d.media.push(block);
@@ -313,23 +399,26 @@ impl Notebook {
                     self.mic_mode = MicUiMode::Idle;
                 }
             }
-            Event::DictationPcm(pcm) => {
-                self.player = Default::default();
-                if self.mic_mode != MicUiMode::Recording(MicCaptureKind::Dictate) {
+            Event::DictationChunk { id, pcm, finished } => {
+                let Some(dictation) = self.dictation.as_ref().filter(|active| active.id == id)
+                else {
                     return;
+                };
+                let enqueue = |pcm, finished| {
+                    self.whisper.enqueue(whisper::WhisperRequest::Dictate {
+                        id,
+                        pcm,
+                        language: dictation.language.clone(),
+                        current: std::sync::Arc::downgrade(&dictation.token),
+                        finished,
+                    })
+                };
+                for chunk in pcm {
+                    enqueue(chunk, false);
                 }
-                let (id, current) = self.dictation_preview.get_or_insert_with(|| {
-                    self.dictation_seq += 1;
-                    (self.dictation_seq, std::sync::Arc::new(()))
-                });
-                let (id, current) = (*id, std::sync::Arc::downgrade(current));
-                self.mic_mode = MicUiMode::TranscribingDictation(id);
-                self.whisper.enqueue(whisper::WhisperRequest::Dictate {
-                    id,
-                    pcm,
-                    language: self.db.settings.language.clone(),
-                    current,
-                });
+                if finished {
+                    enqueue(Vec::new(), true);
+                }
             }
         }
     }
@@ -347,6 +436,7 @@ impl Notebook {
             duration_secs: None,
             recorded_at: None,
             audio_policy: None,
+            pdf_annotations: vec![],
         });
         self.panel = if album { Panel::Album } else { Panel::Voice };
         self.form = input(&block.title, self.t("Nazwa", "Name"), false, w, cx);
@@ -416,9 +506,12 @@ impl Notebook {
         let Some(block) = &self.media else {
             return col();
         };
-        let Some(current) = block.files.get(self.photo) else {
+        let Some(selected) = block.files.get(self.photo) else {
             return col();
         };
+        let count = block.files.len();
+        let neighbors = [(self.photo + 1) % count, (self.photo + count - 1) % count]
+            .map(|index| block.files[index].image.clone());
         let height = w.viewport_size().height - px(165.);
         let width = w.viewport_size().width - px(140.);
         let scale = if self.zoom { 2. } else { 1. };
@@ -431,7 +524,10 @@ impl Notebook {
                 div()
                     .w(width * scale)
                     .h(height * scale)
-                    .child(photo(current, ObjectFit::Contain)),
+                    .child(GalleryPhoto {
+                        selected: selected.clone(),
+                        neighbors,
+                    }),
             );
         let mut thumbs = row()
             .id("thumbs")
@@ -460,7 +556,7 @@ impl Notebook {
                 .overflow_hidden()
                 .border_2()
                 .border_color(if i == self.photo {
-                    rgb(0xff8068)
+                    rgb(DARK_ACCENT)
                 } else {
                     rgb(0x333337)
                 }),
@@ -1296,6 +1392,34 @@ impl Notebook {
             })
     }
 
+    pub fn open_album_photo(
+        &mut self,
+        album: Media,
+        note_id: &str,
+        index: usize,
+        asleep: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let size = if asleep {
+            PhotoSize::Sleeping
+        } else {
+            PhotoSize::Thumbnail
+        };
+        let cover = album.files.get(index).and_then(|file| {
+            let key = photo_key(file, size)?;
+            retain_photo(&key, cx);
+            cx.fetch_asset::<AlbumImage>(&key)?.ok()
+        });
+        cx.default_global::<PhotoCache>().last_gallery = cover;
+        self.touch_media(&album.id, note_id, cx);
+        self.media = Some(album);
+        self.photo = index;
+        self.zoom = false;
+        self.panel = Panel::Gallery;
+        self.focus.focus(w, cx);
+    }
+
     fn album_card(&self, block: &Media, note: &Note, full: bool, cx: &Cx) -> Stateful<Div> {
         let c = self.colors();
         let count = block.files.len();
@@ -1303,8 +1427,6 @@ impl Notebook {
         let asleep = self.media_asleep(note);
         let size = if asleep {
             PhotoSize::Sleeping
-        } else if full {
-            PhotoSize::Cover
         } else {
             PhotoSize::Thumbnail
         };
@@ -1312,12 +1434,7 @@ impl Notebook {
             let album = block.clone();
             let note_id = note.id.clone();
             move |index, s: &mut Self, w: &mut Window, cx: &mut Cx| {
-                s.touch_media(&album.id, &note_id, cx);
-                s.media = Some(album.clone());
-                s.photo = index;
-                s.zoom = false;
-                s.panel = Panel::Gallery;
-                s.focus.focus(w, cx);
+                s.open_album_photo(album.clone(), &note_id, index, asleep, w, cx);
             }
         };
 
@@ -1445,6 +1562,9 @@ impl Notebook {
 
     pub fn media_card(&self, block: &Media, note: &Note, full: bool, cx: &Cx) -> Stateful<Div> {
         let c = self.colors();
+        if block.kind == "kanban" {
+            return self.board_preview(block, note, full, cx);
+        }
         if block.kind == "album" {
             return self.album_card(block, note, full, cx);
         }
@@ -1557,6 +1677,8 @@ impl Notebook {
         }
         if block.kind == "pdf" {
             let source = block.clone();
+            let note_id = note.id.clone();
+            let book_id = note.book_id.clone();
             let pages = block.pages.unwrap_or(1).max(1);
             let bytes = block.files.first().map_or(0, Attachment::byte_size);
             let size_label = if bytes >= 1024 * 1024 {
@@ -1626,7 +1748,7 @@ impl Notebook {
             );
             card = card.child(
                 btn(cx, "open-pdf", body, move |s, w, cx| {
-                    s.open_pdf(&source, 1, w, cx);
+                    s.open_pdf(&source, &note_id, &book_id, w, cx);
                 })
                 .flex_1()
                 .min_w_0()
@@ -1961,7 +2083,7 @@ impl Notebook {
                             "Save note to transcribe this recording.",
                         ))
                 };
-                audio_col = audio_col.child(
+                audio_col = audio_col.child(motion::appear(
                     col()
                         .id("voice-transcript")
                         .w_full()
@@ -1970,19 +2092,10 @@ impl Notebook {
                         .bg(c.wash)
                         .cursor_default()
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(panel)
-                        .with_animation(
-                            "voice-transcript-reveal",
-                            Animation::new(Duration::from_millis(230))
-                                .with_easing(ease_out_quint()),
-                            |panel, t| {
-                                panel
-                                    .relative()
-                                    .top(px(6. * (1. - t)))
-                                    .opacity(0.25 + 0.75 * t)
-                            },
-                        ),
-                );
+                        .child(panel),
+                    format!("voice-transcript-entrance-{}", block.id),
+                    6.,
+                ));
             }
             // Non-intrusive lecture storage decision strip when large recording is transcribed and policy unset
             if is_large && has_transcript && writable && block.audio_policy.is_none() {
@@ -2322,30 +2435,40 @@ impl Notebook {
                     self.message = Some(format!("Transkrypcja: {error}"));
                 }
             }
-            whisper::WhisperEvent::DictationResult { id, text } => {
-                if self.mic_mode == MicUiMode::TranscribingDictation(id) {
-                    self.dictation_preview = None;
-                    self.mic_mode = MicUiMode::Idle;
-                    let today = Local::now().date_naive();
-                    let tagged = notatnik_core::dates_nlp::apply_date_tags(&text, today, false);
-                    if tagged.trim().is_empty() {
-                        self.message = Some(
-                            self.t(
-                                "Nie rozpoznano mowy. Spróbuj ponownie.",
-                                "No speech detected. Try again.",
-                            )
-                            .into(),
-                        );
-                    } else if let Some(d) = self.draft.as_ref().filter(|d| !d.read_only) {
-                        let body = d.body.clone();
-                        body.update(cx, |ed, cx| ed.insert_dictated_text(&tagged, w, cx));
+            whisper::WhisperEvent::DictationResult { id, text, finished } => {
+                if let Some(active) = self.dictation.as_mut().filter(|active| active.id == id) {
+                    if !text.trim().is_empty()
+                        && let Some(draft) = &self.draft
+                    {
+                        active.inserted = true;
+                        draft
+                            .body
+                            .update(cx, |ed, cx| ed.insert_dictated_text(&text, w, cx));
+                    }
+                    if finished {
+                        let inserted = active.inserted;
+                        let finish_note = active.finish_note;
+                        self.dictation = None;
+                        self.mic_mode = MicUiMode::Idle;
+                        if let Some(draft) = &self.draft {
+                            draft.body.update(cx, |ed, cx| ed.set_dictating(false, cx));
+                        }
+                        if finish_note {
+                            self.finish(w, cx);
+                        } else if !inserted {
+                            self.message =
+                                Some(self.t("Nie rozpoznano mowy.", "No speech detected.").into());
+                        }
                     }
                 }
             }
             whisper::WhisperEvent::DictationError { id, error } => {
-                if self.mic_mode == MicUiMode::TranscribingDictation(id) {
-                    self.dictation_preview = None;
-                    self.mic_mode = MicUiMode::Idle;
+                if self
+                    .dictation
+                    .as_ref()
+                    .is_some_and(|active| active.id == id)
+                {
+                    self.cancel_dictation(cx);
                     self.message = Some(format!("{}: {error}", self.t("Dyktowanie", "Dictation")));
                 }
             }

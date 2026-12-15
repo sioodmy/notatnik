@@ -2,30 +2,33 @@ use super::*;
 pub use gpui_kit_assets::IconName as I;
 
 pub type Button = Stateful<Div>;
+pub const DATE_LABEL_SIZE: f32 = 12.5;
+pub const NOTE_FONT: &str = "Lexend";
+pub const DARK_ACCENT: u32 = 0x8eafea;
+const SIDEBAR_WIDTH: f32 = 236.;
 
-pub struct ViewMotion {
-    started: Instant,
-    distance: f32,
+#[derive(Clone)]
+pub struct DraggedNote {
+    pub id: String,
+    pub title: String,
+    pub colors: Colors,
 }
 
-impl ViewMotion {
-    pub fn new(distance: f32) -> Self {
-        Self {
-            started: Instant::now(),
-            distance,
-        }
-    }
-
-    fn progress(&self) -> Option<f32> {
-        motion_progress(self.started, 230.)
-    }
-
-    pub fn apply(&self, view: Div) -> Div {
-        view.when_some(self.progress(), |view, progress| {
-            view.relative()
-                .top(px(self.distance * (1. - progress)))
-                .opacity(0.25 + 0.75 * progress)
-        })
+impl Render for DraggedNote {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(280.))
+            .truncate()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(self.colors.paper)
+            .border_1()
+            .border_color(self.colors.line)
+            .shadow_md()
+            .text_color(self.colors.ink)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(self.title.clone())
     }
 }
 
@@ -63,6 +66,9 @@ impl NoteMove {
 
 pub fn row() -> Div {
     div().flex().flex_row().items_center()
+}
+pub fn topbar() -> Div {
+    row().w_full().h(px(68.)).flex_none().px_5()
 }
 pub fn col() -> Div {
     div().flex().flex_col().min_w_0()
@@ -152,7 +158,7 @@ pub fn btn_plain(
         .on_click(cx.listener(move |s, _, w, cx| {
             cx.stop_propagation();
             s.last_input = Instant::now();
-            if s.busy.is_none() {
+            if !s.input_blocked() {
                 action(s, w, cx);
                 cx.notify();
             }
@@ -201,6 +207,14 @@ pub struct Colors {
     pub peach: Rgba,
 }
 
+impl Colors {
+    /// Soft highlighter tint derived from the date tag color (`red`).
+    pub fn time_highlight(self) -> Hsla {
+        let alpha = if self.paper.r < 0.2 { 0.24 } else { 0.17 };
+        self.red.opacity(alpha).into()
+    }
+}
+
 pub fn book_icon(color: &str) -> Div {
     let tint = u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(0x5b83cd);
     div()
@@ -241,27 +255,7 @@ pub fn book_icon(color: &str) -> Div {
 
 impl Notebook {
     pub fn colors(&self) -> Colors {
-        let [paper, ink, dim, wash, line, red, peach] = match self.db.settings.theme.as_str() {
-            "dark" => [
-                0x19191b, 0xfaf9fa, 0xadadb2, 0x252527, 0x38383c, 0xff8b76, 0x482f2b,
-            ],
-            "rose" => [
-                0xfff9fc, 0x543144, 0x98697f, 0xf6e8f0, 0xeed6e0, 0xa84c76, 0xf8e4ef,
-            ],
-            _ => [
-                0xffffff, 0x202022, 0x74747b, 0xf6f6f7, 0xe9e9eb, 0x4263a6, 0xedf2fb,
-            ],
-        }
-        .map(rgb);
-        Colors {
-            paper,
-            ink,
-            dim,
-            wash,
-            line,
-            red,
-            peach,
-        }
+        themes::selected(self.theme_id()).1.into()
     }
 
     pub fn caption(&self, text: impl IntoElement) -> Div {
@@ -289,7 +283,45 @@ impl Notebook {
         else {
             return;
         };
-        let (upper, lower) = (index.min(other), index.max(other));
+        self.animate_note_swap(index, other);
+        self.command(
+            Effect::MoveNote,
+            json!({"op":"move","id":id,"direction":direction}),
+            cx,
+        );
+        if self.busy != Some(Effect::MoveNote) {
+            self.note_move = None;
+        }
+    }
+
+    pub fn swap_notes(&mut self, id: &str, target: &str, cx: &mut Cx) {
+        if self.busy.is_some()
+            || self.panel != Panel::None
+            || !self.active().is_some_and(|book| !book.read_only)
+            || id == target
+        {
+            return;
+        }
+        let row_of = |id| self.rows.iter().position(|&i| self.db.notes[i].id == id);
+        let (Some(source), Some(dest)) = (row_of(id), row_of(target)) else {
+            return;
+        };
+        self.note_move = None;
+        if source.abs_diff(dest) == 1 {
+            self.animate_note_swap(source, dest);
+        }
+        self.command(
+            Effect::MoveNote,
+            json!({"op":"swapNotes","id":id,"targetId":target}),
+            cx,
+        );
+        if self.busy != Some(Effect::MoveNote) {
+            self.note_move = None;
+        }
+    }
+
+    fn animate_note_swap(&mut self, first: usize, second: usize) {
+        let (upper, lower) = (first.min(second), first.max(second));
         self.note_move = self
             .list_scroll
             .bounds_for_item(upper)
@@ -301,14 +333,6 @@ impl Notebook {
                 lower_height: lower_bounds.size.height,
                 started: None,
             });
-        self.command(
-            Effect::MoveNote,
-            json!({"op":"move","id":id,"direction":direction}),
-            cx,
-        );
-        if self.busy != Some(Effect::MoveNote) {
-            self.note_move = None;
-        }
     }
 
     pub fn finish_note_move(&mut self) {
@@ -427,7 +451,7 @@ impl Notebook {
                 btn(
                     cx,
                     "join",
-                    label(I::Link, self.t("Dołącz z kodem", "Join with code")),
+                    label(I::ScanQrCode, self.t("Dołącz do notatnika", "Join notebook")),
                     |s, w, cx| s.show(Panel::Join, w, cx),
                 )
                 .justify_start(),
@@ -443,7 +467,8 @@ impl Notebook {
             );
         col()
             .flex_none()
-            .w(px(236.))
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
             .bg(c.wash)
             .px_3()
             .py_3()
@@ -482,7 +507,7 @@ impl Notebook {
             .text_size(px(18.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(name.to_owned());
-        let mut head = row().gap_1().h(px(68.)).flex_none().px_5().child(
+        let mut head = topbar().gap_1().child(
             btn(cx, "collapse", icon(I::PanelLeft), |s, _, _| {
                 s.collapsed = !s.collapsed
             })
@@ -504,24 +529,30 @@ impl Notebook {
         } else {
             head = head.child(title);
         }
-        head = head.child(space()).child(
-            btn(
-                cx,
-                "search",
-                row()
-                    .w_full()
-                    .gap_2()
-                    .child(icon(I::Search))
-                    .child(self.t("Szukaj", "Search"))
-                    .child(space())
-                    .child(self.caption("Ctrl K").text_size(px(11.))),
-                |s, w, cx| s.show(Panel::Search, w, cx),
-            )
-            .bg(c.wash)
-            .text_color(c.dim)
-            .w(relative(0.26))
-            .min_w(px(129.)),
-        );
+        head = head
+            .child(space())
+            .children(self.image_search_header_status(cx))
+            .when(self.returning_draft.is_some(), |head| {
+                head.child(self.caption(self.t("Zapisywanie…", "Saving…")))
+            })
+            .child(
+                btn(
+                    cx,
+                    "search",
+                    row()
+                        .w_full()
+                        .gap_2()
+                        .child(icon(I::Search))
+                        .child(self.t("Szukaj", "Search"))
+                        .child(space())
+                        .child(self.caption("Ctrl K").text_size(px(11.))),
+                    |s, w, cx| s.show(Panel::Search, w, cx),
+                )
+                .bg(c.wash)
+                .text_color(c.dim)
+                .w(relative(0.26))
+                .min_w(px(129.)),
+            );
         if self.agenda {
             return head.child(
                 btn_plain(cx, "agenda-today", self.t("Dziś", "Today"), |s, _, cx| {
@@ -550,9 +581,16 @@ impl Notebook {
                     )
                     .when(book.unlocked, |b| b.text_color(c.red)),
                 )
-                .child(btn(cx, "share", icon(I::Share), |s, w, cx| {
-                    s.show(Panel::Share, w, cx)
-                }));
+                .child(
+                    tip_btn_plain(
+                        cx,
+                        "share",
+                        icon(I::Users),
+                        self.t("Synchronizacja", "Sync"),
+                        |s, w, cx| s.show(Panel::Share, w, cx),
+                    )
+                    .when(book.connected, |b| b.text_color(c.red)),
+                );
             if book.read_only {
                 return head.child(self.caption(self.t("Tylko odczyt", "Read only")));
             }
@@ -564,7 +602,9 @@ impl Notebook {
                 icon(I::SquarePen).size(px(18.)),
                 |s, w, cx| s.new_note(w, cx),
             ))
-            .when(self.db.settings.theme == "rose", |button| button.bg(c.red))
+            .when(!matches!(self.theme_id(), "light" | "dark"), |button| {
+                button.bg(c.red)
+            })
             .rounded_full()
             .ml_1()
             .size(px(36.))
@@ -646,32 +686,14 @@ impl Notebook {
             }),
         )
         .size_full();
-        col().flex_1().min_h_0().child(
-            col()
-                .size_full()
-                .child(pages)
-                .when_some(self.view_motion.as_ref(), |view, motion| motion.apply(view)),
-        )
+        col().flex_1().min_h_0().child(pages)
     }
 }
 
 impl Render for Notebook {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let c = self.colors();
-        let reading = self.draft.is_some();
-        if reading != self.was_reading {
-            self.was_reading = reading;
-            self.view_motion = Some(ViewMotion::new(if reading { 16. } else { -6. }));
-        }
         let reduce_motion = cx.reduce_motion();
-        if reduce_motion
-            || self
-                .view_motion
-                .as_ref()
-                .is_some_and(|motion| motion.progress().is_none())
-        {
-            self.view_motion = None;
-        }
         if reduce_motion
             || self
                 .note_move
@@ -696,11 +718,10 @@ impl Render for Notebook {
         {
             self.task_pulse = None;
         }
-        if self.view_motion.is_some()
-            || self
-                .note_move
-                .as_ref()
-                .is_some_and(|motion| motion.started.is_some())
+        if self
+            .note_move
+            .as_ref()
+            .is_some_and(|motion| motion.started.is_some())
             || self.voice_wake.is_some()
             || self.task_pulse.is_some()
         {
@@ -718,93 +739,90 @@ impl Render for Notebook {
             .line_height(px(21.))
             .on_mouse_move(cx.listener(|s, _, _, _| s.last_input = Instant::now()))
             .on_scroll(cx.listener(|s, _, _, _| s.last_input = Instant::now()));
-        let morph_active = self.sheet_morph.as_ref().is_some_and(|m| !m.is_done());
-        if morph_active {
-            w.request_animation_frame();
-        } else if self.sheet_morph.as_ref().is_some_and(|m| !m.opening) {
+        if reduce_motion || self.sheet_morph.as_ref().is_some_and(sheet::Morph::is_done) {
             self.sheet_morph = None;
         }
+        if self.sheet_morph.is_some() {
+            w.request_animation_frame();
+        }
         if let Some(session) = &self.sheet {
-            if let Some(morph) = &self.sheet_morph
-                && morph.opening
-                && !morph.is_done()
-            {
+            if let Some(morph) = &self.sheet_morph && morph.opening {
                 if let Some(d) = &self.draft {
                     root = root.child(self.editor(d, w, cx));
                 }
                 return root.child(self.sheet_morph_overlay(morph, w, cx));
             }
-            return root
-                .bg(rgb(0xeeece9))
-                .child(div().relative().size_full().child(session.view.clone()));
+            return root.bg(rgb(0xeeece9)).child(self.sheet_page(session, w, cx));
         }
-        if let Some(d) = &self.draft {
-            root = root.child(self.editor(d, w, cx));
+        let page = if self.panel == Panel::PdfViewer {
+            motion::Page::Pdf(self.pdf_seq)
+        } else if let Some(d) = &self.draft {
+            motion::Page::Note(d.body.entity_id())
+        } else if self.agenda {
+            motion::Page::Calendar
         } else {
-            if !self.collapsed {
-                root = root.child(self.sidebar(cx));
-            }
-            let main_body = if self.agenda {
+            motion::Page::Library(self.library_revision)
+        };
+        let show_sidebar = page.is_library() && !self.collapsed;
+        let dialog = match self.panel {
+            Panel::PdfViewer => Panel::None,
+            Panel::Date if self.card_date_target().is_some() => Panel::None,
+            panel => panel,
+        };
+        let frame = self.motion.frame(
+            page,
+            dialog,
+            show_sidebar,
+            reduce_motion || self.sheet_morph.is_some(),
+            Instant::now(),
+        );
+        if frame.animating {
+            w.request_animation_frame();
+        }
+        let content = match page {
+            motion::Page::Pdf(_) => self.pdf_viewer_view(w, cx),
+            motion::Page::Note(_) => self.editor(self.draft.as_ref().unwrap(), w, cx),
+            motion::Page::Library(_) | motion::Page::Calendar => {
+                let body = if self.agenda {
                 self.agenda_view(cx)
-            } else {
-                self.list(cx)
-            };
-            root = root.child(col().flex_1().child(self.header(cx)).child(main_body));
+                } else {
+                    self.list(cx)
+                };
+                col().size_full().child(self.header(cx)).child(body)
+            }
+        };
+        // Lay out the page at its final width so text, PDF tiles and the virtual list
+        // do not have to reflow each time the sidebar moves.
+        let resting_rail = if show_sidebar { SIDEBAR_WIDTH } else { 0. };
+        let painted_rail = SIDEBAR_WIDTH * frame.sidebar;
+        root = root.child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .left(px(resting_rail))
+                .child(frame.page(content, (painted_rail - resting_rail) * 0.5)),
+        );
+        if frame.sidebar > 0. {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(painted_rail - SIDEBAR_WIDTH))
+                    .occlude()
+                    .child(self.sidebar(cx))
+                    .when(!show_sidebar, |rail| rail.child(div().absolute().inset_0().occlude())),
+            );
         }
         if self.panel == Panel::None && self.draft.is_some() && self.emoji_picker.open {
             root = root.child(self.emoji_popover(cx));
         }
-        if self.panel == Panel::None
-            && let Some(progress) = self.proofreading.download_progress()
-        {
-            let caption = self.t("Wstrzymaj pobieranie Bielika", "Pause Bielik download");
-            root = root.child(
-                row()
-                    .absolute()
-                    .bottom(px(13.))
-                    .right(px(14.))
-                    .gap(px(6.))
-                    .h(px(25.))
-                    .pl(px(8.))
-                    .pr(px(3.))
-                    .rounded_full()
-                    .bg(c.paper)
-                    .border_1()
-                    .border_color(c.line)
-                    .text_size(px(10.))
-                    .text_color(c.dim)
-                    .child(
-                        div().w(px(23.)).h(px(2.)).rounded_full().bg(c.wash).child(
-                            div()
-                                .h_full()
-                                .w(px(0.23 * progress as f32))
-                                .rounded_full()
-                                .bg(c.red.opacity(0.6)),
-                        ),
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(format!("Bielik {progress}%"))
-                    .child(
-                        tip_btn_plain(
-                            cx,
-                            "pause-bielik",
-                            icon(I::X).size(px(10.)),
-                            caption,
-                            |s, _, cx| {
-                                s.proofreading.pause_download();
-                                cx.notify();
-                            },
-                        )
-                        .size(px(18.))
-                        .px_0()
-                        .rounded_full()
-                        .text_color(c.dim)
-                        .hover(|b| b.bg(c.wash)),
-                    ),
-            );
-        }
-        if self.panel != Panel::None {
-            root = root.child(self.dialog(w, cx));
+        if dialog != Panel::None {
+            root = root.child(self.dialog(w, cx, &frame));
+        } else if frame.scrim > 0. {
+            root = root.child(crate::panels::dialog_scrim(frame.scrim));
         }
         if let Some(message) = self.message.as_ref() {
             root = root.child(
@@ -814,7 +832,7 @@ impl Render for Notebook {
                     .left_4()
                     .right_4()
                     .justify_center()
-                    .child(
+                    .child(motion::appear(
                         btn(cx, "notice", message.clone(), |s, _, _| s.message = None)
                             .bg(c.ink)
                             .text_color(c.paper)
@@ -824,16 +842,15 @@ impl Render for Notebook {
                             .py_2()
                             .px_4()
                             .child(icon(I::X)),
-                    ),
+                        "notice-entrance",
+                        6.,
+                    )),
             );
         }
-        if let Some(morph) = &self.sheet_morph
-            && !morph.opening
-            && !morph.is_done()
-        {
+        if let Some(morph) = &self.sheet_morph && !morph.opening {
             root = root.child(self.sheet_morph_overlay(morph, w, cx));
         }
-        if self.busy.is_some() {
+        if self.input_blocked() && self.preview_theme.is_none() {
             root = root.child(
                 div()
                     .absolute()

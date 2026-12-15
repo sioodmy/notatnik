@@ -62,6 +62,7 @@ pub enum WhisperEvent {
     DictationResult {
         id: u64,
         text: String,
+        finished: bool,
     },
     DictationError {
         id: u64,
@@ -72,11 +73,6 @@ pub enum WhisperEvent {
 type DictationToken = std::sync::Weak<()>;
 
 pub enum WhisperRequest {
-    Preview {
-        id: u64,
-        pcm: Vec<i16>,
-        current: DictationToken,
-    },
     Note {
         note_id: String,
         media_id: String,
@@ -89,6 +85,7 @@ pub enum WhisperRequest {
         pcm: Vec<i16>,
         language: String,
         current: DictationToken,
+        finished: bool,
     },
 }
 
@@ -989,8 +986,7 @@ fn transcribe_pcm16(
 }
 
 struct QueueState {
-    dictate: VecDeque<WorkerJob>,
-    preview: Option<WorkerJob>,
+    dictate: VecDeque<DictationJob>,
     urgent: VecDeque<(String, String, Vec<u8>, String)>,
     lazy: VecDeque<(String, String, Vec<u8>, String)>,
     queued_notes: HashSet<(String, String)>,
@@ -1006,21 +1002,19 @@ impl WhisperHandle {
         let (lock, cv) = &*self.state;
         let mut q = lock.lock().unwrap();
         match req {
-            WhisperRequest::Preview { id, pcm, current } => {
-                q.preview = Some(WorkerJob::Preview { id, pcm, current });
-            }
             WhisperRequest::Dictate {
                 id,
                 pcm,
                 language,
                 current,
+                finished,
             } => {
-                q.preview = None;
-                q.dictate.push_back(WorkerJob::Dictate {
+                q.dictate.push_back(DictationJob {
                     id,
                     pcm,
                     language,
                     current,
+                    finished,
                 });
             }
             WhisperRequest::Note {
@@ -1053,18 +1047,16 @@ impl WhisperHandle {
     }
 }
 
+struct DictationJob {
+    id: u64,
+    pcm: Vec<i16>,
+    language: String,
+    current: DictationToken,
+    finished: bool,
+}
+
 enum WorkerJob {
-    Preview {
-        id: u64,
-        pcm: Vec<i16>,
-        current: DictationToken,
-    },
-    Dictate {
-        id: u64,
-        pcm: Vec<i16>,
-        language: String,
-        current: DictationToken,
-    },
+    Dictate(DictationJob),
     Note {
         note_id: String,
         media_id: String,
@@ -1082,9 +1074,11 @@ fn transcribe_long_pcm16(
     force_mlx: bool,
     emit: &impl Fn(WhisperState),
     mut on_chunk_progress: impl FnMut(u8, &str),
+    mut before_chunk: impl FnMut(&mut Option<MlxWhisperWorker>, &mut bool),
 ) -> Result<String> {
     let chunks = split_speech_chunks(pcm);
     if chunks.len() <= 1 {
+        before_chunk(mlx_worker, mlx_disabled);
         return transcribe_pcm16(pcm, lang, mlx_worker, mlx_disabled, force_mlx, emit);
     }
     let total_secs = pcm.len() / 16_000;
@@ -1092,6 +1086,7 @@ fn transcribe_long_pcm16(
     let total = chunks.len();
     let mut lines: Vec<String> = Vec::with_capacity(total);
     for (idx, &(start, end)) in chunks.iter().enumerate() {
+        before_chunk(mlx_worker, mlx_disabled);
         let pct = ((idx * 100) / total).min(99) as u8;
         emit(WhisperState::Transcribing {
             label: format!("Transkrypcja {}% ({}/{})…", pct, idx + 1, total),
@@ -1117,37 +1112,10 @@ fn transcribe_long_pcm16(
     Ok(lines.join("\n"))
 }
 
-struct DictatedPart {
-    raw: String,
-    correction: Option<async_channel::Receiver<crate::proofreading::Outcome>>,
-}
-
-impl DictatedPart {
-    fn new(raw: String, model: &crate::proofreading::Model, current: DictationToken) -> Self {
-        let correction = model.polish_dictation(&raw, current);
-        Self { raw, correction }
-    }
-
-    fn finish(self) -> String {
-        let mut text = self.raw;
-        if let Some(receiver) = self.correction
-            && let Ok(crate::proofreading::Outcome::Checked(Some(hint))) = receiver.try_recv()
-            && text.get(hint.range.clone()) == Some(hint.original.as_str())
-            && let Some(replacement) = hint.choices.first()
-        {
-            text.replace_range(hint.range, replacement);
-        }
-        text
-    }
-}
-
-pub fn start(
-    proofreading: crate::proofreading::Model,
-) -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
+pub fn start() -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
     let state = Arc::new((
         Mutex::new(QueueState {
             dictate: VecDeque::new(),
-            preview: None,
             urgent: VecDeque::new(),
             lazy: VecDeque::new(),
             queued_notes: HashSet::new(),
@@ -1169,7 +1137,39 @@ pub fn start(
             let mut mlx_disabled = backend_pref == "whisper-cpp" || backend_pref == "cli";
             let force_mlx = backend_pref == "mlx";
             let mut mlx_worker: Option<MlxWhisperWorker> = None;
-            let mut prefix = None;
+
+            let process_dictation = |job: DictationJob, mlx_worker: &mut Option<MlxWhisperWorker>, mlx_disabled: &mut bool| {
+                let DictationJob { id, pcm, language, current, finished } = job;
+                if current.strong_count() == 0 {
+                    return;
+                }
+                let result = if pcm.is_empty() {
+                    Ok(String::new())
+                } else {
+                    transcribe_pcm16(&pcm, &language, mlx_worker, mlx_disabled, force_mlx, &emit)
+                };
+                if current.strong_count() == 0 {
+                    return;
+                }
+                let event = match result {
+                    Ok(text) => {
+                        emit(WhisperState::Idle);
+                        WhisperEvent::DictationResult { id, text, finished }
+                    }
+                    Err(error) => {
+                        emit(WhisperState::Error(error.to_string()));
+                        WhisperEvent::DictationError { id, error: error.to_string() }
+                    }
+                };
+                let _ = tx.send_blocking(event);
+            };
+            let drain_dictation = |mlx_worker: &mut Option<MlxWhisperWorker>, mlx_disabled: &mut bool| {
+                loop {
+                    let job = worker_state.0.lock().unwrap().dictate.pop_front();
+                    let Some(job) = job else { break };
+                    process_dictation(job, mlx_worker, mlx_disabled);
+                }
+            };
 
             loop {
                 let job = {
@@ -1177,7 +1177,7 @@ pub fn start(
                     let mut q = lock.lock().unwrap();
                     loop {
                         if let Some(job) = q.dictate.pop_front() {
-                            break job;
+                            break WorkerJob::Dictate(job);
                         }
                         if let Some((note_id, media_id, audio_bytes, language)) =
                             q.urgent.pop_front()
@@ -1189,9 +1189,6 @@ pub fn start(
                                 language,
                                 urgent: true,
                             };
-                        }
-                        if let Some(job) = q.preview.take() {
-                            break job;
                         }
                         if let Some((note_id, media_id, audio_bytes, language)) = q.lazy.pop_front()
                         {
@@ -1223,112 +1220,7 @@ pub fn start(
                 };
 
                 match job {
-                    WorkerJob::Preview { id, pcm, current } => {
-                        prefix = None;
-                        if current.strong_count() == 0 {
-                            continue;
-                        }
-                        let mut memory = sysinfo::System::new();
-                        memory.refresh_memory();
-                        if memory.available_memory() < 640 * 1024 * 1024 {
-                            continue;
-                        }
-                        // Start no Whisper installation for speculative work.
-                        let result = if let Some(worker) = mlx_worker.as_mut()
-                            && !mlx_disabled
-                            && worker.is_alive()
-                        {
-                            tempfile::Builder::new()
-                                .suffix(".wav")
-                                .tempfile()
-                                .ok()
-                                .and_then(|wav| {
-                                    write_wav_16k_mono(wav.path(), &pcm).ok()?;
-                                    worker.transcribe_wav(wav.path(), "pl").ok()
-                                })
-                        } else if !force_mlx && model_installed() && find_whisper_cli().is_some() {
-                            transcribe_pcm16_cli(&pcm, "pl", &|_| {}).ok()
-                        } else {
-                            None
-                        };
-                        if let Some(text) = result.filter(|s| !s.trim().is_empty())
-                            && current.strong_count() != 0
-                        {
-                            prefix = Some((
-                                id,
-                                pcm.len(),
-                                DictatedPart::new(text, &proofreading, current),
-                            ));
-                        }
-                    }
-                    WorkerJob::Dictate {
-                        id,
-                        pcm,
-                        language,
-                        current,
-                    } => {
-                        emit(WhisperState::Transcribing {
-                            label: if language == "en" {
-                                "Transcribing dictation…".into()
-                            } else {
-                                "Transkrypcja dyktowania…".into()
-                            },
-                            progress: None,
-                        });
-                        // Chunk long dictation too, joining as plain flowing text (no timestamps).
-                        let cached = prefix.take().filter(|(session, length, _)| {
-                            *session == id && *length <= pcm.len() && language != "en"
-                        });
-                        let start = cached.as_ref().map_or(0, |(_, length, _)| *length);
-                        let chunks = split_speech_chunks(&pcm[start..]);
-                        let res = (|| -> Result<String> {
-                            let mut parts = Vec::new();
-                            if let Some((_, _, part)) = cached {
-                                parts.push(part);
-                            }
-                            for (i, &(left, right)) in chunks.iter().enumerate() {
-                                let seg = transcribe_pcm16(
-                                    &pcm[start + left..start + right],
-                                    &language,
-                                    &mut mlx_worker,
-                                    &mut mlx_disabled,
-                                    force_mlx,
-                                    &emit,
-                                )?;
-                                let raw = seg.trim().to_owned();
-                                if !raw.is_empty() {
-                                    let part = if language != "en" && i + 1 < chunks.len() {
-                                        DictatedPart::new(raw, &proofreading, current.clone())
-                                    } else {
-                                        DictatedPart {
-                                            raw,
-                                            correction: None,
-                                        }
-                                    };
-                                    parts.push(part);
-                                }
-                            }
-                            Ok(parts
-                                .into_iter()
-                                .map(DictatedPart::finish)
-                                .collect::<Vec<_>>()
-                                .join(" "))
-                        })();
-                        match res {
-                            Ok(text) => {
-                                emit(WhisperState::Idle);
-                                let _ =
-                                    tx.send_blocking(WhisperEvent::DictationResult { id, text });
-                            }
-                            Err(err) => {
-                                emit(WhisperState::Error(err.to_string()));
-                                let _ = tx.send_blocking(WhisperEvent::DictationError {
-                                    id,
-                                    error: err.to_string(),
-                                });
-                            }
-                        }
-                    }
+                    WorkerJob::Dictate(job) => process_dictation(job, &mut mlx_worker, &mut mlx_disabled),
                     WorkerJob::Note {
                         note_id,
                         media_id,
@@ -1364,6 +1256,7 @@ pub fn start(
                                         partial_transcript: partial.to_owned(),
                                     });
                                 },
+                                drain_dictation,
                             )
                         });
                         {
@@ -1408,37 +1301,7 @@ pub fn start(
 mod tests {
     use super::*;
 
-    #[test]
-    fn dictation_uses_ready_corrections_and_keeps_raw_text_on_deadline() {
-        use crate::proofreading::{Hint, Kind, Outcome};
-        let raw = "Wiem, że że wrócisz.".to_owned();
-        let (sender, receiver) = async_channel::bounded(1);
-        assert_eq!(
-            DictatedPart {
-                raw: raw.clone(),
-                correction: Some(receiver.clone())
-            }
-            .finish(),
-            raw
-        );
-        sender
-            .try_send(Outcome::Checked(Some(Hint {
-                block: 0,
-                range: "Wiem, ".len().."Wiem, że że".len(),
-                original: "że że".into(),
-                choices: vec!["że".into()],
-                kind: Kind::Grammar,
-            })))
-            .unwrap();
-        assert_eq!(
-            DictatedPart {
-                raw,
-                correction: Some(receiver)
-            }
-            .finish(),
-            "Wiem, że wrócisz."
-        );
-    }
+
 
     #[test]
     fn cleans_whisper_timestamps_and_blank_markers() {

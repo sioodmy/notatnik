@@ -10,12 +10,13 @@ let
     libX11
     vulkan-loader
     libGL
+    stdenv.cc.cc.lib
   ];
 in
 pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
     rustc cargo rustfmt clippy pkg-config actionlint llama-cpp
-    (python3.withPackages (p: [ p.sympy ]))
+    (python3.withPackages (p: [ p.sympy p.numpy p.onnxruntime p.pillow p.tokenizers ]))
   ];
   buildInputs = libs;
   # wgpu, Wayland and X11 load some libraries at runtime.

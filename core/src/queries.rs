@@ -106,6 +106,7 @@ pub(crate) enum Period {
 pub(crate) struct Event {
     pub(crate) start: NaiveDate,
     pub(crate) repeat: Option<Period>,
+    pub(crate) time: Option<crate::time_nlp::TimeSpec>,
     pub(crate) line: usize,
     pub(crate) column: usize,
     pub(crate) length: usize,
@@ -142,6 +143,7 @@ impl Event {
         Some(Self {
             start,
             repeat,
+            time: None,
             line,
             column,
             length: input.len() + 3,
@@ -375,14 +377,31 @@ impl Indexed {
             .map(|(line, text)| {
                 let mut last = 0;
                 let mut column = 0;
+                let mut line_events = Vec::new();
+                let mut tag_ranges = Vec::new();
                 for (offset, _) in text.match_indices("@{") {
                     column += text[last..offset].encode_utf16().count();
                     last = offset;
                     // Bound the lookahead even for malformed, unclosed markers.
                     let tail = &text[offset + 2..];
-                    if let Some(end) = tail.bytes().take(16).position(|b| b == b'}') {
-                        events.extend(Event::parse(&tail[..end], line, column));
+                    if let Some(end) = tail.bytes().take(16).position(|b| b == b'}')
+                        && let Some(ev) = Event::parse(&tail[..end], line, column)
+                    {
+                        tag_ranges.push(offset..offset + 2 + end + 1);
+                        line_events.push(ev);
                     }
+                }
+                if !line_events.is_empty() {
+                    for (matched, owner) in
+                        crate::time_nlp::extract_times_for_date_tags(text, &tag_ranges)
+                    {
+                        if let Some(ev) = line_events.get_mut(owner)
+                            && ev.time.is_none()
+                        {
+                            ev.time = Some(matched.spec);
+                        }
+                    }
+                    events.extend(line_events);
                 }
                 fold(text)
             })
@@ -431,6 +450,38 @@ impl Indexed {
                     });
                 }
                 sheet_markers.extend(markers);
+            } else if m.kind == "kanban" {
+                if body_line != 0
+                    && let Some(board) = m
+                        .text
+                        .as_deref()
+                        .and_then(|text| serde_json::from_str::<crate::note_widgets::Board>(text).ok())
+                {
+                    for card in board.columns.into_iter().flat_map(|column| column.cards) {
+                        let Some(mut event) = card
+                            .date_tag
+                            .as_deref()
+                            .and_then(|tag| tag.strip_prefix("@{")?.strip_suffix('}'))
+                            .and_then(|tag| Event::parse(tag, body_line, 0))
+                        else {
+                            continue;
+                        };
+                        let excerpt: String = card
+                            .text
+                            .trim()
+                            .chars()
+                            .take(120)
+                            .map(|ch| if ch.is_ascii_whitespace() { ' ' } else { ch })
+                            .collect();
+                        event.length = 0;
+                        event.preview = Some(if excerpt.is_empty() {
+                            "Kanban".to_owned()
+                        } else {
+                            format!("Kanban · {excerpt}")
+                        });
+                        events.push(event);
+                    }
+                }
             } else if (m.kind == "audio" || m.kind == "transcript")
                 && let Some(transcript) = m.transcript.as_deref().map(str::trim)
                 && !transcript.is_empty()
@@ -441,6 +492,8 @@ impl Indexed {
                 // so spoken reminders automatically appear in the Calendar!
                 for tline in transcript.lines() {
                     let clean_line = tline.trim();
+                    let mut line_events = Vec::new();
+                    let mut tag_ranges = Vec::new();
                     for (offset, _) in clean_line.match_indices("@{") {
                         let tail = &clean_line[offset + 2..];
                         if let Some(end) = tail.bytes().take(16).position(|b| b == b'}')
@@ -449,8 +502,21 @@ impl Indexed {
                             ev.length = 0;
                             let excerpt: String = clean_line.chars().take(120).collect();
                             ev.preview = Some(format!("{badge} {} · {excerpt}", m.title));
-                            events.push(ev);
+                            tag_ranges.push(offset..offset + 2 + end + 1);
+                            line_events.push(ev);
                         }
+                    }
+                    if !line_events.is_empty() {
+                        for (matched, owner) in
+                            crate::time_nlp::extract_times_for_date_tags(clean_line, &tag_ranges)
+                        {
+                            if let Some(ev) = line_events.get_mut(owner)
+                                && ev.time.is_none()
+                            {
+                                ev.time = Some(matched.spec);
+                            }
+                        }
+                        events.extend(line_events);
                     }
                 }
                 audio.push(IndexedAudio {
@@ -556,7 +622,7 @@ impl SearchHit {
     }
 }
 
-pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str) -> Result<Value> {
+pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, link_search: bool) -> Result<Value> {
     // Run ripgrep's matcher over the in-memory projection, never a plaintext
     // scratch file. Literal mode is the default (e.g. "C++", "[x]", dates).
     let raw = query.trim();
@@ -613,7 +679,7 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str) -
             }
         }
         // Also search attached PDF titles & extracted page text, plus sheet markers & text!
-        if !pattern.is_empty() {
+        if !link_search && !pattern.is_empty() {
             for marker in &n.sheet_markers {
                 let title_target = if regex.is_some() {
                     marker.title.as_str()
@@ -804,14 +870,32 @@ pub fn calendar<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, month: &str)
             }
         }
     }
-    hits.sort_by_key(|h| h.0);
+    hits.sort_by_key(|h| {
+        let time_key = h
+            .2
+            .time
+            .map_or((1u8, 0u16), |t| (0u8, t.start.total_minutes()));
+        (h.0, time_key)
+    });
     Ok(Value::Array(
         hits.into_iter()
             .map(|(date, id, event, n)| {
-                json!({
-                    "id": id, "line": event.line, "column": event.column, "length": event.length,
-                    "date": date.to_string(), "text": event.preview.as_deref().unwrap_or_else(|| n.text(event.line))
-                })
+                let mut obj = json!({
+                    "id": id,
+                    "line": event.line,
+                    "column": event.column,
+                    "length": event.length,
+                    "date": date.to_string(),
+                    "text": event.preview.as_deref().unwrap_or_else(|| n.text(event.line))
+                });
+                if let Some(time) = event.time {
+                    obj["startTime"] = json!(time.start.format_hhmm());
+                    if let Some(end) = time.end {
+                        obj["endTime"] = json!(end.format_hhmm());
+                    }
+                    obj["timeLabel"] = json!(time.format_label());
+                }
+                obj
             })
             .collect(),
     ))

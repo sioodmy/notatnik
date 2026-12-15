@@ -55,6 +55,17 @@ export async function shareBackup(json: string) {
   }
 }
 
+export async function shareInvitationImage(png: string) {
+  if (!await Sharing.isAvailableAsync()) throw new Error('share');
+  const file = temporary('png');
+  try {
+    file.write(png, { encoding: 'base64' });
+    await Sharing.shareAsync(file.uri, { mimeType: 'image/png', UTI: 'public.png' });
+  } finally {
+    removeCached(file.uri);
+  }
+}
+
 export async function pickBackup() {
   const pick = await DocumentPicker.getDocumentAsync({ type: ['application/json', 'text/plain'], copyToCacheDirectory: true });
   if (pick.canceled) return;

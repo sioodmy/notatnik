@@ -11,3 +11,9 @@
 
 Tabele zawierają wybrane jednowyrazowe hasła oraz ich formy. Generuje je
 `python3 desktop/scripts/proofreading-data.py SGJP.tsv.gz Słowosieć.xml.gz desktop/sheet/ocr_data/kwjp-words.tsv.gz`.
+
+Katalog `context-gru` zawiera wytrenowane wagi ContextGRU-LM,
+słownik kandydatów i filtr poprawnych form. Model pochodzi z treningu
+[Sputnik Training v1.1.0](https://github.com/sioodmy/sputnik-training/tree/v1.1.0).
+Filtr i odmiany terminów technicznych korzystają z listy odmian SJP.PL
+z 4 grudnia 2026 na licencji CC BY 4.0. [Źródło](https://sjp.pl/sl/odmiany/) · [Informacja o licencji](SJP-LICENSE.txt).

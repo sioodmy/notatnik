@@ -39,9 +39,15 @@ class NotatnikCoreModule : Module() {
   }
 
   private external fun executeNative(directory: String, command: String): String
+  private val dictation = DictationAudio()
 
   override fun definition() = ModuleDefinition {
     Name("NotatnikCore")
+
+    AsyncFunction("startDictationAudio") { id: String -> dictation.start(id) }
+    AsyncFunction("readDictationAudio") { id: String, finish: Boolean -> dictation.read(id, finish) }
+    AsyncFunction("cancelDictationAudio") { id: String -> dictation.cancel(id) }
+    OnDestroy { dictation.cancel(null) }
 
     AsyncFunction("execute") { command: String, promise: Promise ->
       worker.execute {
@@ -66,8 +72,12 @@ class NotatnikCoreModule : Module() {
     AsyncFunction("modelDirectory") { promise: Promise ->
       mediaWorker.execute {
         try {
-          val root = requireNotNull(appContext.reactContext?.noBackupFilesDir)
-          val dir = File(root, "notatnik-models").also { check(it.isDirectory || it.mkdirs()) }
+          val context = requireNotNull(appContext.reactContext)
+          // Expo FileSystem grants write access to new files under filesDir and cacheDir.
+          val dir = File(context.filesDir, "notatnik-models")
+          val previous = File(context.noBackupFilesDir, "notatnik-models")
+          if (!dir.exists() && previous.isDirectory) previous.renameTo(dir)
+          check(dir.isDirectory || dir.mkdirs())
           promise.resolve(dir.absolutePath)
         } catch (_: Exception) {
           promise.reject("ERR_STORAGE", "Could not open local model directory.", null)

@@ -3,17 +3,28 @@
 mod audio;
 mod dates;
 mod editor;
+mod heading_links;
+mod image_search;
+mod kanban;
 mod emoji;
 mod media;
+mod motion;
+mod note_links;
+mod note_search;
+mod search_list;
 mod panels;
 mod pdf_viewer;
 mod proofreading;
 mod rich_doc;
 mod rich_editor;
 mod sheet;
+mod social_preview;
 mod store;
+mod themes;
 mod transcript;
 mod ui;
+mod variable_picker;
+mod variable_ui;
 mod whisper;
 
 use chrono::{Datelike, Local, NaiveDate};
@@ -34,6 +45,7 @@ use ui::*;
 
 type Cx<'a> = Context<'a, Notebook>;
 type Field = Entity<InputState>;
+const CONFLICT_DELAY: Duration = Duration::from_secs(3);
 
 fn ensure_ui_font_has_bold(cx: &mut App) {
     // Embed the display family so packaged builds use the same typography.
@@ -44,6 +56,10 @@ fn ensure_ui_font_has_bold(cx: &mut App) {
         include_bytes!("../assets/fonts/InterDisplay-Bold.ttf"),
         include_bytes!("../assets/fonts/InterDisplay-Italic.ttf"),
         include_bytes!("../assets/fonts/InterDisplay-BoldItalic.ttf"),
+        include_bytes!("../assets/fonts/Lexend-Regular.ttf"),
+        include_bytes!("../assets/fonts/Lexend-Medium.ttf"),
+        include_bytes!("../assets/fonts/Lexend-SemiBold.ttf"),
+        include_bytes!("../assets/fonts/Lexend-Bold.ttf"),
     ];
     if cx
         .text_system()
@@ -112,18 +128,22 @@ fn input(
     })
 }
 
-#[derive(PartialEq, Clone, Copy, Default)]
+#[derive(PartialEq, Eq, Clone, Copy, Default)]
 enum Panel {
     #[default]
     None,
     Search,
+    NoteSearch,
     Create,
     Rename,
     Settings,
+    Themes,
     Unlock,
     Share,
     Join,
     Date,
+    VariablePicker,
+    Variables,
     Album,
     Voice,
     Gallery,
@@ -133,19 +153,21 @@ enum Panel {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum MicCaptureKind {
-    #[default]
-    Voice,
-    Dictate,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum MicUiMode {
     #[default]
     Idle,
     Picker,
-    Recording(MicCaptureKind),
-    TranscribingDictation(u64),
+    Recording,
+    Dictating,
+    FinishingDictation,
+}
+
+struct Dictation {
+    id: u64,
+    token: std::sync::Arc<()>,
+    language: String,
+    inserted: bool,
+    finish_note: bool,
 }
 
 struct Draft {
@@ -156,11 +178,20 @@ struct Draft {
     media: Vec<Media>,
     media_changed: bool,
     read_only: bool,
+    conflict_since: Option<Instant>,
+}
+
+struct PairingCode {
+    id: String,
+    code: String,
+    qr: std::sync::Arc<Image>,
+    expires_at: u64,
 }
 
 struct Notebook {
     focus: FocusHandle,
     db: Snapshot,
+    preview_theme: Option<&'static str>,
     selected: Option<String>,
     collapsed: bool,
     agenda: bool,
@@ -171,10 +202,14 @@ struct Notebook {
     emoji_picker: emoji::EmojiPicker,
     draft: Option<Draft>,
     panel: Panel,
+    delete_target: Option<(String, String)>,
     form: Field,
     secret: Field,
     color: String,
-    invite: Option<String>,
+    invite: Option<PairingCode>,
+    share_read_only: bool,
+    share_network: bool,
+    choosing_qr: bool,
     addresses: Vec<String>,
     query: Field,
     scope: bool,
@@ -183,19 +218,23 @@ struct Notebook {
     matches: Vec<Hit>,
     cursor: usize,
     list_scroll: ListState,
-    view_motion: Option<ui::ViewMotion>,
-    was_reading: bool,
+    motion: motion::Navigation,
+    library_revision: u64,
     note_move: Option<ui::NoteMove>,
     task_pulse: Option<(String, usize, Instant)>,
     rows: Vec<usize>,
     book_counts: HashMap<String, usize>,
     search_scroll: ScrollHandle,
+    note_search: Option<note_search::NoteSearch>,
+    image_search: image_search::ImageSearch,
+    search_list: search_list::SearchList,
     expanded: HashSet<String>,
     comparing: Option<String>,
     live_sent: Option<Note>,
     live_sync_pending: bool,
     live_sync_failed: bool,
     finish_after_live: bool,
+    returning_draft: Option<Draft>,
     media: Option<Media>,
     pending_files: Option<panels::PendingFiles>,
     photo: usize,
@@ -209,12 +248,17 @@ struct Notebook {
     pdf_viewer: Option<pdf_viewer::PdfViewer>,
     pdf_seq: u64,
     whisper: whisper::WhisperHandle,
-    proofreading: proofreading::Model,
-    bielik_badge: Entity<proofreading::Badge>,
     whisper_state: whisper::WhisperState,
     mic_mode: MicUiMode,
     dictation_seq: u64,
-    dictation_preview: Option<(u64, std::sync::Arc<()>)>,
+    variable_history: Option<variable_ui::History>,
+    variable_picker: Option<variable_picker::Picker>,
+    variable_jump: Option<(String, usize, usize)>,
+    note_link_jump: Option<(String, usize)>,
+    link_search: Option<note_links::LinkSearch>,
+    insert_open: bool,
+    board: Option<kanban::Session>,
+    dictation: Option<Dictation>,
     expanded_transcripts: HashSet<(String, String)>,
     transcribing_media: HashSet<(String, String)>,
     lazy_queued_media: HashSet<(String, String)>,
@@ -239,27 +283,13 @@ struct Notebook {
 
 impl Notebook {
     fn new(w: &mut Window, cx: &mut Cx) -> Self {
+        #[cfg(target_os = "linux")]
+        sheet::tablet::wayland::install(w, cx);
+
         let (worker, results) = store::start();
         let (audio, sound) = audio::start();
         let (pdf_render, pdf_pages) = pdf_viewer::start_renderer();
-        let (proofreading, proofreading_events) = proofreading::Model::start();
-        let (whisper, whisper_events) = whisper::start(proofreading.clone());
-        let notebook = cx.weak_entity();
-        let bielik_badge = cx.new(|_| proofreading::Badge::new(notebook, proofreading.clone()));
-        cx.spawn_in(w, async move |this, cx| {
-            while proofreading_events.recv().await.is_ok() {
-                if this.update_in(cx, |_, _, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-        cx.on_app_quit(|s, _| {
-            s.proofreading.shutdown();
-            async {}
-        })
-        .detach();
-
+        let (whisper, whisper_events) = whisper::start();
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(response) = results.recv().await {
                 if this
@@ -356,8 +386,12 @@ impl Notebook {
         });
         let query = input("", "Szukaj…", false, w, cx);
         cx.subscribe_in(&query, w, |s, _, ev: &InputEvent, _, cx| {
-            if s.panel == Panel::Search && matches!(ev, InputEvent::Change) {
-                s.search(cx);
+            if matches!(ev, InputEvent::Change) {
+                match s.panel {
+                    Panel::Search => s.search(cx),
+                    Panel::NoteSearch => s.search_note(cx),
+                    _ => {}
+                }
             }
         })
         .detach();
@@ -380,12 +414,17 @@ impl Notebook {
             pdf_viewer: None,
             pdf_seq: 0,
             whisper,
-            proofreading,
-            bielik_badge,
             whisper_state: whisper::WhisperState::Idle,
             mic_mode: MicUiMode::Idle,
             dictation_seq: 0,
-            dictation_preview: None,
+            dictation: None,
+            variable_history: None,
+            variable_picker: None,
+            variable_jump: None,
+            note_link_jump: None,
+            link_search: None,
+            insert_open: false,
+            board: None,
             expanded_transcripts: HashSet::new(),
             transcribing_media: HashSet::new(),
             lazy_queued_media: HashSet::new(),
@@ -399,6 +438,7 @@ impl Notebook {
             form: input("", "", false, w, cx),
             secret: input("", "", true, w, cx),
             db: Snapshot::default(),
+            preview_theme: None,
             selected: None,
             collapsed: false,
             agenda: false,
@@ -409,27 +449,35 @@ impl Notebook {
             emoji_picker,
             draft: None,
             panel: Panel::None,
+            delete_target: None,
             color: String::new(),
             invite: None,
+            share_read_only: false,
+            share_network: false,
+            choosing_qr: false,
             scope: false,
             search_id: 0,
             search_pending: false,
             matches: vec![],
             cursor: 0,
             list_scroll: ListState::new(0, ListAlignment::Top, px(360.)),
-            view_motion: None,
-            was_reading: false,
+            motion: motion::Navigation::default(),
+            library_revision: 0,
             note_move: None,
             task_pulse: None,
             rows: Vec::new(),
             book_counts: HashMap::new(),
             search_scroll: ScrollHandle::new(),
+            note_search: None,
+            image_search: Default::default(),
+            search_list: Default::default(),
             expanded: HashSet::new(),
             comparing: None,
             live_sent: None,
             live_sync_pending: false,
             live_sync_failed: false,
             finish_after_live: false,
+            returning_draft: None,
             media: None,
             pending_files: None,
             photo: 0,
@@ -450,6 +498,7 @@ impl Notebook {
             sheet_morph: None,
             sheet_card_bounds: HashMap::new(),
         };
+        this.start_image_search(cx);
         this.command(Effect::Refresh, json!({"op":"snapshot"}), cx);
         this
     }
@@ -473,6 +522,11 @@ impl Notebook {
     }
     fn writable(&self, id: &str) -> bool {
         self.book(id).is_some_and(|b| !b.read_only)
+    }
+
+    fn input_blocked(&self) -> bool {
+        self.busy.is_some()
+            && !(self.busy == Some(Effect::Save) && self.returning_draft.is_some())
     }
 
     fn command(&mut self, effect: Effect, cmd: Value, cx: &mut Cx) {
@@ -503,6 +557,15 @@ impl Notebook {
     fn receive(&mut self, (epoch, effect, result): store::Response, w: &mut Window, cx: &mut Cx) {
         // A reply from before a lock, or from an obsolete query, must never re-open private data.
         if epoch != self.epoch {
+            if effect == Effect::Save
+                && let Some(draft) = self.returning_draft.take()
+            {
+                if let Err(error) = result {
+                    self.restore_returning_draft(draft, error, w, cx);
+                }
+                cx.notify();
+                return;
+            }
             // A concurrent lock invalidates the snapshot, but a committed public
             // edit must still close its draft so a new note isn't created twice.
             if effect == Effect::Save
@@ -524,6 +587,15 @@ impl Notebook {
             self.live_sync_failed = result.is_err();
             self.live_sync_pending = false;
         }
+        let returning = effect == Effect::Save && self.returning_draft.is_some();
+        let resuming_return =
+            effect == Effect::LiveSave && self.finish_after_live && self.returning_draft.is_some();
+        if resuming_return {
+            self.busy = None;
+            if result.is_ok() {
+                self.draft = self.returning_draft.take();
+            }
+        }
         if effect == Effect::LiveSave && result.is_err() {
             self.live_sent = None;
             self.finish_after_live = false;
@@ -536,6 +608,16 @@ impl Notebook {
         }
         match result {
             Err(error) => {
+                if matches!(effect, Effect::Save | Effect::LiveSave)
+                    && let Some(draft) = self.returning_draft.take()
+                {
+                    self.restore_returning_draft(draft, error, w, cx);
+                    return;
+                }
+                if effect == Effect::Settings && self.preview_theme.take().is_some() {
+                    themes::apply(&self.db.settings.theme, w, cx);
+                }
+                if matches!(effect, Effect::Save | Effect::LiveSave) { self.variable_jump = None; self.note_link_jump = None; }
                 if effect == Effect::MoveNote {
                     self.note_move = None;
                 }
@@ -553,17 +635,28 @@ impl Notebook {
                 Effect::Search(_) => {
                     self.matches = hits;
                     self.cursor = 0;
+                    self.scroll_link_preview();
                     self.search_scroll.set_offset(point(px(0.), px(0.)));
                 }
                 _ => self.events = hits,
             },
             Ok(Reply::Touched) => return,
-            Ok(Reply::Invite(invite)) => {
-                if self.panel == Panel::Share {
-                    self.invite = Some(invite);
+            Ok(Reply::ScannedQr(code)) => {
+                if self.panel == Panel::Join {
+                    self.secret.update(cx, |f, cx| f.set_value(code, w, cx));
+                    self.message = Some(self.t("Odczytano kod QR.", "QR code scanned.").into());
                 }
             }
-            Ok(Reply::Addresses(items)) => self.addresses = items,
+            Ok(Reply::Addresses(items)) => {
+                if self.panel == Panel::Share
+                    && self.form.read(cx).value().trim().is_empty()
+                    && let Some(address) = items.first()
+                {
+                    self.form
+                        .update(cx, |f, cx| f.set_value(address.clone(), w, cx));
+                }
+                self.addresses = items;
+            }
             Ok(Reply::Exported) => {
                 self.message = Some(self.t("Kopia została zapisana.", "Backup saved.").into())
             }
@@ -615,6 +708,7 @@ impl Notebook {
                         duration_secs,
                         recorded_at: Some(now_ms),
                         audio_policy: None,
+                        pdf_annotations: vec![],
                         files: vec![file],
                     };
                     d.media.push(block);
@@ -636,15 +730,28 @@ impl Notebook {
                 }
             }
             Ok(Reply::Snapshot(mut db, recovered, pending)) => {
+                if let Some(invite) = db.invitation.take()
+                    && self.panel == Panel::Share
+                {
+                    use base64::{Engine as _, engine::general_purpose::STANDARD};
+                    if let Ok(bytes) = STANDARD.decode(invite.qr) {
+                        self.invite = Some(PairingCode {
+                            id: invite.id,
+                            code: invite.code,
+                            qr: std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+                            expires_at: invite.expires_at,
+                        });
+                    }
+                }
                 let first = self.db.books.is_empty();
-                if first || self.db.settings.theme != db.settings.theme {
-                    let mode = if db.settings.theme == "dark" {
-                        ThemeMode::Dark
-                    } else {
-                        ThemeMode::Light
-                    };
-                    Theme::change(mode, Some(w), cx);
-                    ensure_ui_font_has_bold(cx);
+                let displayed_theme = self.theme_id();
+                if first || ((self.preview_theme.is_none() || effect == Effect::Settings)
+                    && displayed_theme != db.settings.theme)
+                {
+                    themes::apply(&db.settings.theme, w, cx);
+                }
+                if effect == Effect::Settings {
+                    self.preview_theme = None;
                 }
                 if first {
                     self.selected = db.books.first().map(|b| b.id.clone());
@@ -665,8 +772,11 @@ impl Notebook {
                     self.finish_note_move();
                 }
                 if !self.agenda
-                    && self.selected.is_some()
-                    && variant.as_ref().is_some_and(|id| self.note(id).is_some())
+                    && let Some(book_id) = &self.selected
+                    && variant
+                        .as_ref()
+                        .and_then(|id| self.note(id))
+                        .is_some_and(|note| &note.book_id == book_id)
                 {
                     self.list_scroll.scroll_to_end();
                 }
@@ -680,7 +790,11 @@ impl Notebook {
                 ) {
                     self.refresh_editor(effect, variant, w, cx);
                     if effect == Effect::LiveSave && std::mem::take(&mut self.finish_after_live) {
-                        self.finish(w, cx);
+                        if resuming_return {
+                            self.finish_editor(true, w, cx);
+                        } else {
+                            self.finish(w, cx);
+                        }
                     }
                 }
                 if effect == Effect::Lock && pending {
@@ -698,15 +812,18 @@ impl Notebook {
                 } else {
                     None
                 };
-                if matches!(
-                    effect,
-                    Effect::Save | Effect::Finish | Effect::Unlock | Effect::Import
-                ) {
+                if !returning
+                    && matches!(effect, Effect::Save | Effect::Finish | Effect::Unlock | Effect::Import)
+                {
                     self.dismiss(w, cx);
                 }
                 if effect == Effect::Save {
-                    self.draft = None;
-                    self.focus.focus(w, cx);
+                    if returning {
+                        self.returning_draft = None;
+                    } else {
+                        self.draft = None;
+                        self.focus.focus(w, cx);
+                    }
                     if self.close_after_save {
                         w.remove_window();
                         return;
@@ -728,14 +845,43 @@ impl Notebook {
                 if let Some(files) = files {
                     self.resume_files(files, w, cx);
                 }
+                self.refresh_image_library();
                 if self.panel == Panel::Search {
                     self.search(cx);
                 }
+                self.refresh_variables(cx);
+                if effect == Effect::Save && let Some((id, line, column)) = self.variable_jump.take() {
+                    self.reveal_variable_note(&id, line, column, w, cx);
+                }
+                if effect == Effect::Save { self.finish_note_link_jump(w, cx); }
                 self.calendar(cx);
                 self.enqueue_lazy_transcriptions();
+                self.update_conflict(cx);
             }
         }
         cx.notify();
+    }
+
+    fn update_conflict(&mut self, cx: &mut Cx) {
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        let note = &draft.original;
+        let stale = !note.id.is_empty()
+            && self
+                .note(&note.id)
+                .is_none_or(|latest| latest.revision != note.revision);
+        let draft = self.draft.as_mut().unwrap();
+        if !stale {
+            draft.conflict_since = None;
+        } else if draft.conflict_since.is_none() {
+            draft.conflict_since = Some(Instant::now());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(CONFLICT_DELAY).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
     }
 
     fn refresh_editor(
@@ -809,6 +955,7 @@ impl Notebook {
         d.media = remote.media.clone();
         d.media_changed = false;
         d.original = remote;
+        self.refresh_note_search(cx);
     }
 
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -818,6 +965,24 @@ impl Notebook {
         if self.last_input.elapsed().as_secs() >= 300 {
             self.lock(w, cx);
             self.last_input = Instant::now();
+        }
+        if self.panel == Panel::Share
+            && self.busy.is_none()
+            && self.last_poll.elapsed().as_secs() >= 2
+            && self.active().is_some_and(|book| book.address.is_some())
+        {
+            self.last_poll = Instant::now();
+            if self.invite.as_ref().is_some_and(|invite| {
+                invite.expires_at <= Local::now().timestamp_millis().max(0) as u64
+            }) {
+                self.invite = None;
+                cx.notify();
+            }
+            self.command(
+                Effect::Poll,
+                json!({"op":"snapshot","changesOnly":true}),
+                cx,
+            );
         }
         if w.is_window_active()
             && self.busy.is_none()
@@ -875,17 +1040,32 @@ impl Notebook {
     }
 
     fn lock(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.dictation_preview = None;
+        self.cancel_dictation(cx);
         self.sound(audio::Action::Stop);
-        if matches!(self.panel, Panel::Unlock | Panel::Share | Panel::Join) {
+        if matches!(self.panel, Panel::Unlock | Panel::Share)
+            || (self.panel == Panel::Join && !self.choosing_qr)
+        {
             self.dismiss(w, cx);
         }
         if !self.db.books.iter().any(|b| b.unlocked) && self.busy != Some(Effect::Unlock) {
             return;
         }
+        self.insert_open = false;
+        if self.link_search.is_some() {
+            self.dismiss(w, cx);
+        }
+        let saving = self.busy == Some(Effect::Save)
+            && !(self.returning_draft.is_some() && self.finish_after_live);
+        // The lock job owns recovery of private drafts, even if the editor is already closed.
+        if (self.finish_after_live
+            || self.returning_draft.as_ref().is_some_and(|d| d.original.hidden))
+            && let Some(draft) = self.returning_draft.take()
+        {
+            self.draft = Some(draft);
+        }
         let private = self.draft.as_ref().is_some_and(|d| d.original.hidden);
-        let saving = self.busy == Some(Effect::Save);
         let draft = if private {
+            self.board = None;
             self.emoji_picker.close();
             let note = self.changed(cx);
             self.draft = None;
@@ -894,12 +1074,24 @@ impl Notebook {
             None
         };
         media::clear_image_cache(cx);
+        self.image_search.close();
         self.live_sent = None;
         self.finish_after_live = false;
         self.live_sync_pending = false;
         self.epoch += 1;
         self.busy = None;
+        if self.preview_theme.take().is_some() {
+            themes::apply(&self.db.settings.theme, w, cx);
+        }
         self.db.notes.retain(|n| !n.hidden);
+        self.refresh_image_library();
+        self.db.variables.clear();
+        self.variable_history = None;
+        if self.panel == Panel::VariablePicker {
+            self.dismiss(w, cx);
+        }
+        self.variable_jump = None; self.note_link_jump = None;
+        self.refresh_variables(cx);
         self.index_rows();
         self.db.books.iter_mut().for_each(|b| b.unlocked = false);
         self.events.clear();
@@ -922,7 +1114,12 @@ impl Notebook {
         self.copied_transcript = None;
         self.sheet_morph = None;
         self.sheet_card_bounds.clear();
-        if private || !matches!(self.panel, Panel::Album | Panel::Voice | Panel::Settings) {
+        if private
+            || !matches!(
+                self.panel,
+                Panel::Album | Panel::Voice | Panel::Settings | Panel::Themes
+            )
+        {
             self.dismiss(w, cx);
         }
         self.send(Effect::Lock, Job::Lock { draft, saving }, cx);
@@ -959,7 +1156,9 @@ impl Notebook {
     }
 
     fn select(&mut self, id: Option<String>) {
-        self.view_motion = Some(ui::ViewMotion::new(9.));
+        if self.selected != id {
+            self.library_revision = self.library_revision.wrapping_add(1);
+        }
         self.note_move = None;
         self.selected = id;
         self.agenda = false;
@@ -971,14 +1170,20 @@ impl Notebook {
         self.last_input = Instant::now();
         let key = e.keystroke.key.as_str();
         let ctrl = e.keystroke.modifiers.control && !e.keystroke.modifiers.alt;
-        if self.busy.is_some() {
+        if self.input_blocked() {
             cx.stop_propagation();
             w.prevent_default();
             return;
         }
         if let Some(session) = &self.sheet {
-            let view = session.view.clone();
-            let consumed = view.update(cx, |ed, cx| ed.handle_keystroke(e, w, cx));
+            let consumed = if let Some(view) = session.view().cloned() {
+                view.update(cx, |ed, cx| ed.handle_keystroke(e, w, cx))
+            } else {
+                if key == "escape" {
+                    self.close_sheet_for_lock(false, w, cx);
+                }
+                true
+            };
             if consumed {
                 cx.stop_propagation();
                 w.prevent_default();
@@ -1016,13 +1221,44 @@ impl Notebook {
                     }
                     return;
                 }
+                "k" if ctrl => {}
                 _ => return,
             }
+        }
+        if self.panel == Panel::None && self.board_has_focus(w, cx) {
+            if key == "escape" {
+                self.close_board(w, cx);
+                cx.stop_propagation();
+                w.prevent_default();
+            } else if key == "enter" && self.board_enter(ctrl, w, cx) {
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+            return;
+        }
+        if self.insert_open && key == "escape" {
+            self.insert_open = false;
+            cx.notify();
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if self.panel == Panel::None
+            && let Some(draft) = &self.draft
+            && draft.body.update(cx, |ed, cx| ed.handle_variable_key(&e.keystroke, w, cx))
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
+            return;
         }
         if self.panel == Panel::None
             && key == "escape"
             && let Some(draft) = &self.draft
-            && draft.body.update(cx, |ed, cx| ed.dismiss_suggestion(cx))
+            && draft.body.update(cx, |ed, cx| {
+                ed.dismiss_suggestion(cx)
+                    || (ed.date_menu(w).is_some() && ed.ignore_date_at_cursor(cx))
+            })
         {
             cx.stop_propagation();
             w.prevent_default();
@@ -1030,16 +1266,36 @@ impl Notebook {
         }
         match (self.panel, key) {
             (Panel::None, "escape") if self.mic_mode != MicUiMode::Idle => {
-                self.dictation_preview = None;
-                if matches!(self.mic_mode, MicUiMode::Recording(_)) {
-                    self.sound(audio::Action::Stop);
+                match self.mic_mode {
+                    MicUiMode::Dictating => self.stop_dictation(),
+                    MicUiMode::FinishingDictation => {}
+                    MicUiMode::Recording => {
+                        self.sound(audio::Action::Stop);
+                        self.mic_mode = MicUiMode::Idle;
+                    }
+                    _ => self.mic_mode = MicUiMode::Idle,
                 }
-                self.mic_mode = MicUiMode::Idle;
             }
             (Panel::None, "escape") if self.draft.is_some() => self.finish(w, cx),
             (Panel::None, "escape") if self.agenda => self.agenda = false,
+            (Panel::Themes, "escape") => self.show(Panel::Settings, w, cx),
+            (Panel::PdfViewer, "escape")
+                if self.pdf_viewer.as_ref().is_some_and(|viewer| viewer.search_open) =>
+            {
+                self.close_pdf_search(w, cx);
+            }
             (_, "escape") => self.dismiss(w, cx),
-            (Panel::None, "k") if ctrl && self.draft.is_none() => self.show(Panel::Search, w, cx),
+            (Panel::VariablePicker, "tab") if self.tab_variable_picker(w, cx) => {}
+            (Panel::VariablePicker, "enter") => self.confirm_variable_picker(w, cx),
+            (Panel::None, "k") if ctrl && e.keystroke.modifiers.shift && self.draft.is_some() => {
+                self.open_link_search(w, cx);
+            }
+            (Panel::None, "k") if ctrl => self.show(
+                if self.draft.is_some() { Panel::NoteSearch } else { Panel::Search }, w, cx,
+            ),
+            (Panel::Search | Panel::NoteSearch, "k") if ctrl && !e.keystroke.modifiers.shift => {
+                self.query.update(cx, |input, cx| input.focus(w, cx));
+            }
             (Panel::None, "n") if ctrl && self.draft.is_none() => self.new_note(w, cx),
             (Panel::None, "enter")
                 if self
@@ -1061,54 +1317,53 @@ impl Notebook {
                     d.body.update(cx, |ed, cx| ed.toggle_mark(mark, w, cx));
                 }
             }
-            (Panel::Search, "up" | "down") | (Panel::Search, "n" | "p")
+            (Panel::Search | Panel::NoteSearch, "up" | "down" | "n" | "p")
                 if ctrl || matches!(key, "up" | "down") =>
             {
-                if !self.matches.is_empty() {
+                let backward = matches!(key, "up" | "p");
+                if self.link_search.is_some() {
                     let len = self.matches.len();
-                    self.cursor = if matches!(key, "up" | "p") {
-                        (self.cursor + len - 1) % len
-                    } else {
-                        (self.cursor + 1) % len
-                    };
-                    self.search_scroll.scroll_to_item(self.cursor + 1);
+                    if len > 0 {
+                        self.cursor = if backward {
+                            (self.cursor + len - 1) % len
+                        } else {
+                            (self.cursor + 1) % len
+                        };
+                        self.search_scroll.scroll_to_item(self.cursor + 1);
+                        self.scroll_link_preview();
+                    }
+                } else {
+                    self.step_search_result(backward);
                 }
             }
             (Panel::Gallery, "left" | "right") => self.step_photo(key == "right"),
-            (Panel::PdfViewer, "left" | "pageup")
-                if !self
-                    .pdf_viewer
-                    .as_ref()
-                    .is_some_and(|v| v.search_input.read(cx).focus_handle(cx).is_focused(w)) =>
-            {
+            (Panel::PdfViewer, "left" | "pageup") if !self.pdf_search_focused(w, cx) => {
                 self.step_pdf_page(-1);
             }
-            (Panel::PdfViewer, "right" | "pagedown")
-                if !self
-                    .pdf_viewer
-                    .as_ref()
-                    .is_some_and(|v| v.search_input.read(cx).focus_handle(cx).is_focused(w)) =>
-            {
+            (Panel::PdfViewer, "right" | "pagedown") if !self.pdf_search_focused(w, cx) => {
                 self.step_pdf_page(1);
             }
             (Panel::PdfViewer, "=" | "+") if ctrl => self.zoom_pdf(0.2),
             (Panel::PdfViewer, "-") if ctrl => self.zoom_pdf(-0.2),
-            (Panel::PdfViewer, "f") if ctrl => {
-                if let Some(v) = self.pdf_viewer.as_mut() {
-                    v.search_open = true;
-                    v.search_input.update(cx, |inp, cx| inp.focus(w, cx));
+            (Panel::PdfViewer, "f") if ctrl => self.open_pdf_search(w, cx),
+            (Panel::PdfViewer, "z")
+                if ctrl && !e.keystroke.modifiers.shift && !self.pdf_search_focused(w, cx) =>
+            {
+                self.undo_pdf_annotation(w, cx);
+            }
+            (Panel::PdfViewer, "tab")
+                if self.pdf_search_focused(w, cx) && !e.keystroke.modifiers.shift =>
+            {
+                if !self.accept_pdf_suggestion(0, w, cx) {
+                    return;
                 }
             }
-            (Panel::PdfViewer, "enter")
-                if self
-                    .pdf_viewer
-                    .as_ref()
-                    .is_some_and(|v| v.search_input.read(cx).focus_handle(cx).is_focused(w)) =>
-            {
-                self.step_pdf_search(!e.keystroke.modifiers.shift);
+            (Panel::PdfViewer, "enter" | "up" | "down") if self.pdf_search_focused(w, cx) => {
+                self.step_pdf_search(key != "up" && !e.keystroke.modifiers.shift);
             }
             (
                 Panel::Search
+                | Panel::NoteSearch
                 | Panel::Date
                 | Panel::Unlock
                 | Panel::Join

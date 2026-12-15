@@ -7,9 +7,24 @@ import UIKit
 public final class NotatnikCoreModule: Module {
   private static let worker = DispatchQueue(label: "pl.notatnik.core", qos: .userInitiated)
   private static let mediaWorker = DispatchQueue(label: "pl.notatnik.media", qos: .userInitiated)
+  private static let dictationWorker = DispatchQueue(label: "pl.notatnik.dictation", qos: .userInitiated)
+  private let dictation = DictationAudio()
 
   public func definition() -> ModuleDefinition {
     Name("NotatnikCore")
+
+    AsyncFunction("startDictationAudio") { (id: String) in
+      try self.dictation.start(id: id)
+    }.runOnQueue(Self.dictationWorker)
+    AsyncFunction("readDictationAudio") { (id: String, finish: Bool) in
+      try self.dictation.read(id: id, finish: finish)
+    }.runOnQueue(Self.dictationWorker)
+    AsyncFunction("cancelDictationAudio") { (id: String) in
+      self.dictation.cancel(id: id)
+    }.runOnQueue(Self.dictationWorker)
+    OnDestroy { [dictation] in
+      Self.dictationWorker.async { dictation.cancel() }
+    }
 
     AsyncFunction("execute") { (command: String, promise: Promise) in
       let directory: String

@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub const MARKER_COLORS: &[(&str, &str)] = &[
-    ("#b44635", "Terakota"),
+    ("#484f86", "Indygo"),
     ("#285d8f", "Kobalt"),
     ("#356e4d", "Las"),
     ("#754c91", "Śliwka"),
-    ("#c48a28", "Bursztyn"),
+    ("#366879", "Morski"),
     ("#6c655f", "Grafit"),
 ];
 
@@ -90,7 +90,17 @@ fn is_valid_hex_color(s: &str) -> bool {
 }
 
 pub fn parse_hex_rgb(hex: &str) -> u32 {
-    u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0xb44635)
+    u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0x484f86)
+}
+
+fn marker_display_color(hex: &str) -> &str {
+    if hex.eq_ignore_ascii_case("#b44635") {
+        MARKER_COLORS[0].0
+    } else if hex.eq_ignore_ascii_case("#c48a28") {
+        "#366879"
+    } else {
+        hex
+    }
 }
 
 pub fn normalize_markers(raw: &[Marker]) -> Vec<Marker> {
@@ -195,6 +205,7 @@ pub fn build_marker_tree(markers: &[Marker]) -> MarkerTree {
         let effective_color = marker
             .color
             .as_deref()
+            .map(marker_display_color)
             .or(inherited_color)
             .unwrap_or(MARKER_COLORS[0].0)
             .to_owned();
@@ -549,7 +560,11 @@ pub fn outdent_marker(markers: &[Marker], id: &str) -> Vec<Marker> {
 
 pub fn cycle_marker_color(markers: &[Marker], id: &str) -> Vec<Marker> {
     update_marker(markers, id, |m| {
-        let cur = m.color.as_deref().unwrap_or(MARKER_COLORS[0].0);
+        let cur = m
+            .color
+            .as_deref()
+            .map(marker_display_color)
+            .unwrap_or(MARKER_COLORS[0].0);
         let idx = MARKER_COLORS
             .iter()
             .position(|(hex, _)| hex.eq_ignore_ascii_case(cur))
@@ -626,7 +641,7 @@ mod tests {
             tree.by_id[&m2.id].breadcrumb,
             "Dział 1: Wektory › Zadanie 1a"
         );
-        assert_eq!(tree.by_id[&m2.id].effective_color, "#b44635");
+        assert_eq!(tree.by_id[&m2.id].effective_color, "#484f86");
 
         let rows = flatten_visible_tree(&tree, &HashSet::new(), "wektory zad");
         assert_eq!(rows.len(), 2);

@@ -1,0 +1,107 @@
+import { linkMarkup, positionLink, resolvePosition } from '../src/noteLinks';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { headingChoices, resolveHeading } from '../src/headingChoices';
+import { headingMarkup } from '../src/headingLinks';
+import { moveCard } from '../src/kanbanData';
+import type { Note } from '../src/model';
+import { applyNoteLink, applyVisibleEdit, parseBlockLine, projectBlock, serializeBlock } from '../src/richText';
+import { readSocialPreview, socialPreviewSource } from '../src/socialPreviews';
+
+const draft: Note = {
+  id: 'one', bookId: 'space', title: 'Dziennik', revision: '1', modified: 0,
+  body: '## Żółty plan\nPierwszy akapit.\n## Żółty plan\nDrugi akapit.', emoji: '', media: [], hidden: false,
+};
+
+test('heading suggestions search one notebook and preview matching headings in context', () => {
+  const other = { ...draft, id: 'two', title: 'Zespół', body: '## Łódź i zadania\n**Kontekst**\nSzczegóły\n## Następny' };
+  const privateOtherBook = { ...other, id: 'three', bookId: 'outside' };
+  const local = headingChoices(draft, [other], undefined, 'zolty-plan', -1, 'Bez tytułu', 'pl');
+  assert.deepEqual(local.map(choice => [choice.link.occurrence, choice.line]), [[0, 0], [1, 2]]);
+  const found = headingChoices(draft, [other, privateOtherBook], 'zespol', 'lodz', -1, 'Bez tytułu', 'pl');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].context, 'Kontekst Szczegóły');
+  assert.deepEqual(resolveHeading(found[0].link, draft, [other], 'pl'), { local: false, line: 0 });
+  assert.equal(resolveHeading(found[0].link, draft, [privateOtherBook], 'pl'), undefined);
+});
+
+test('clickable heading chips share a lossless spelling and edit atomically', () => {
+  const link = { noteId: 'two', occurrence: 1, heading: 'Łódź | 50% *@ <r> ~$ 🐈' };
+  const block = parseBlockLine('Patrz #lodz, proszę @{2026-12-28}.');
+  assert.equal(block.type, 'text');
+  if (block.type !== 'text') return;
+  const inserted = applyNoteLink(block, { start: 6, end: 11 }, link, 'pl').block;
+  const saved = serializeBlock(inserted);
+  assert.equal(saved, `Patrz ${headingMarkup(link)}, proszę @{2026-12-28}.`);
+  const restored = parseBlockLine(saved, block.id);
+  assert.deepEqual(restored, inserted);
+  const projection = projectBlock(inserted.runs, 'pl');
+  const chip = projection.spans.find(span => span.type === 'link')!;
+  const result = applyVisibleEdit(inserted, projection.text.slice(0, chip.end - 1) + projection.text.slice(chip.end),
+    'pl', { start: chip.end, end: chip.end }, undefined);
+  assert.equal(result.block.runs.some(run => run.type === 'link'), false);
+  assert.equal(result.block.runs.some(run => run.type === 'date'), true);
+});
+
+test('moving a card preserves its canvas, date tag and heading links', () => {
+  const card = { id: 'card', text: 'Sprawdź szkic', canvasId: 'canvas',
+    dateTag: '@{2026-12-15|1w}',
+    links: [{ noteId: 'two', occurrence: 0, heading: 'Plan' }] };
+  const board = { columns: [{ id: 'a', title: 'Do zrobienia', cards: [card] }, { id: 'b', title: 'Gotowe', cards: [] }] };
+  const moved = moveCard(board, 'a', 'card', 'b', 0);
+  assert.deepEqual(moved.columns[0].cards, []);
+  assert.equal(moved.columns[1].cards[0], card);
+  assert.equal(board.columns[0].cards[0], card);
+});
+
+test('position links follow a paragraph that has moved and survive rich-text serialization', () => {
+  const link = positionLink('two', 2, 'Łódź 🦊', 'Łódź | 50% *@ <r>');
+  assert.equal(link.anchor, 'b91cb1fd');
+  const source = parseBlockLine('Patrz tutaj.');
+  assert.equal(source.type, 'text');
+  if (source.type !== 'text') return;
+  const { block } = applyNoteLink(source, { start: 6, end: 11 }, link, 'pl');
+  const restored = parseBlockLine(serializeBlock(block), block.id);
+  assert.deepEqual(restored, block);
+  assert.equal(resolvePosition(link, `Wstęp\nNowy wiersz\nŁódź 🦊 ${linkMarkup(link)}`), 3);
+});
+
+test('pasting a URL creates an atomic chip with a short label and preserves its full destination', () => {
+  const url = 'https://www.example.org/w%C4%99ze%C5%82/detail?a=1&b=%40#item';
+  const empty = parseBlockLine('');
+  if (empty.type !== 'text') return;
+  const { block } = applyVisibleEdit(empty, url, 'pl');
+  const run = block.runs[0];
+  assert.deepEqual(run, { type: 'link', link: { kind: 'web', url } });
+  assert.equal(projectBlock(block.runs, 'pl').text.trim(), '↗ example.org/węzeł');
+  assert.deepEqual(parseBlockLine(serializeBlock(block), block.id), block);
+});
+
+test('social link mode round-trips independently of the visible text and URL', () => {
+  const url = 'https://x.com/NASA/status/1546877352243859458?s=20';
+  const expanded = { kind: 'web', url } as const;
+  const compact = { ...expanded, compact: true };
+  assert.equal(serializeBlock(parseBlockLine(`  ${url} `)), `  ${linkMarkup(expanded)} `);
+  const body = `Przeczytaj ${linkMarkup(compact)} jutro.`;
+  const saved = parseBlockLine(body);
+  assert.equal(serializeBlock(saved), body);
+  assert.equal(saved.type, 'text');
+  if (saved.type !== 'text') return;
+  assert.deepEqual(saved.runs[1], { type: 'link', link: compact });
+  assert.equal(
+    projectBlock(saved.runs, 'pl').text,
+    projectBlock(saved.runs.map(run => run.type === 'link' ? { ...run, link: expanded } : run), 'pl').text,
+  );
+  assert.deepEqual(socialPreviewSource(compact), {
+    provider: 'X / Twitter',
+    endpoint: 'https://api.fxtwitter.com/2/status/1546877352243859458',
+  });
+  assert.equal(socialPreviewSource({ ...expanded, url: url.replace('x.com', 'x.com.example') }), undefined);
+  assert.equal(readSocialPreview('X / Twitter', { status: {
+    type: 'status', author: { name: 'NASA' },
+    media: { photos: [
+      { url: 'https://127.0.0.1/image.jpg' },
+      { url: 'https://pbs.twimg.com/media/photo.jpg?name=orig' },
+    ] },
+  } })?.image, 'https://pbs.twimg.com/media/photo.jpg?name=medium');
+});

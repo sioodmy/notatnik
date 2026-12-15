@@ -160,11 +160,11 @@ fn icon_btn_toned(
 
     let styled = if danger {
         base.text_color(rgb(0x4a433d))
-            .hover(|b| b.bg(rgb(0xfbe9e7)).text_color(rgb(0xb44635)))
+            .hover(|b| b.bg(rgb(0xf5eaf2)).text_color(rgb(0x853e67)))
     } else if active {
-        base.bg(rgb(0xf9eae5))
-            .text_color(rgb(0xb44635))
-            .hover(|b| b.bg(rgb(0xf5dfd8)))
+        base.bg(rgb(0xedf0fb))
+            .text_color(rgb(0x484f86))
+            .hover(|b| b.bg(rgb(0xe1e6f8)))
     } else {
         base.text_color(rgb(0x4a433d))
             .hover(|b| b.bg(rgba(0x2624230d)).text_color(rgb(0x1f1c1a)))
@@ -207,7 +207,7 @@ struct JumpItem {
 }
 
 impl Render for CanvasEditor {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_col()
             .id("sheet-editor-root")
             .track_focus(&self.focus_handle)
@@ -247,7 +247,7 @@ impl Render for CanvasEditor {
                     .w_full()
                     .items_stretch()
                     .when(self.toc_open, |el| el.child(self.render_toc_sidebar(cx)))
-                    .child(self.render_canvas_stage(cx))
+                    .child(self.render_canvas_stage(w, cx))
                     .when(self.pdf.open, |el| el.child(self.render_pdf_drawer(cx))),
             )
             .when(self.quick_jump.open, |el| {
@@ -296,7 +296,7 @@ impl CanvasEditor {
                     .w(px(5.))
                     .h(px(5.))
                     .rounded_full()
-                    .bg(rgb(0xb44635)),
+                    .bg(rgb(0x484f86)),
             )
         })
         .tooltip(sheet_tooltip(
@@ -440,13 +440,13 @@ impl CanvasEditor {
             .h(px(30.))
             .rounded(px(9.))
             .bg(if self.saving {
-                rgb(0xd4b6ae)
+                rgb(0xa9afc8)
             } else {
-                rgb(0xb44635)
+                rgb(0x484f86)
             })
             .text_color(rgb(0xffffff))
             .cursor_pointer()
-            .hover(|b| b.bg(rgb(0x9e3b2b)))
+            .hover(|b| b.bg(rgb(0x383e72)))
             .active(|b| b.opacity(0.8))
             .child(ic(if self.read_only { I::X } else { I::Check }, 16.))
             .tooltip(sheet_tooltip(
@@ -499,9 +499,9 @@ impl CanvasEditor {
                         .px(px(9.))
                         .py(px(3.))
                         .rounded(px(999.))
-                        .bg(rgb(0xf9eae5))
+                        .bg(rgb(0xedf0fb))
                         .text_size(px(11.5))
-                        .text_color(rgb(0xb44635))
+                        .text_color(rgb(0x484f86))
                         .truncate()
                         .child(msg),
                 )
@@ -657,7 +657,7 @@ impl CanvasEditor {
                 .get(&m.id)
                 .map(|n| n.effective_color.clone())
                 .or_else(|| m.color.clone())
-                .unwrap_or_else(|| "#b44635".into());
+                .unwrap_or_else(|| "#484f86".into());
             let pin_x = (paper_left_stage - 20.0).max(4.0);
             let m_id = m.id.clone();
             let m_y = m.y;
@@ -1078,7 +1078,7 @@ impl CanvasEditor {
                 .rounded(px(8.))
                 .bg(rgba(0xfffefaea))
                 .border_1()
-                .border_color(rgba(0xb4463566))
+                .border_color(rgba(0x484f8666))
                 .shadow_sm()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -1122,7 +1122,7 @@ impl CanvasEditor {
                 .bg(rgba(0xfcfbfaf8))
                 .border_1()
                 .border_color(if d.error.is_some() {
-                    rgb(0xd46a5a)
+                    rgb(0x9b5279)
                 } else {
                     rgb(0xe2dbd2)
                 })
@@ -1233,7 +1233,7 @@ impl CanvasEditor {
                             .py(px(2.))
                             .rounded(px(6.))
                             .bg(rgb(0xf2ede6))
-                            .hover(|b| b.bg(rgb(0xf9eae5)).text_color(rgb(0xb44635)))
+                            .hover(|b| b.bg(rgb(0xedf0fb)).text_color(rgb(0x484f86)))
                             .cursor_pointer()
                             .text_size(px(11.5))
                             .font_family("DejaVu Sans Mono")
@@ -1267,9 +1267,9 @@ impl CanvasEditor {
                         .px(px(8.))
                         .py(px(4.))
                         .rounded(px(8.))
-                        .bg(rgb(0xfbe9e7))
+                        .bg(rgb(0xf5eaf2))
                         .text_size(px(11.5))
-                        .text_color(rgb(0xb44635))
+                        .text_color(rgb(0x484f86))
                         .child(err.clone()),
                 );
             }
@@ -1286,7 +1286,7 @@ impl CanvasEditor {
                             .py(px(4.))
                             .rounded(px(8.))
                             .bg(rgb(0xf5f1eb))
-                            .hover(|b| b.bg(rgb(0xf9eae5)).text_color(rgb(0xb44635)))
+                            .hover(|b| b.bg(rgb(0xedf0fb)).text_color(rgb(0x484f86)))
                             .cursor_pointer()
                             .text_size(px(11.5))
                             .text_color(rgb(0x3a342f))
@@ -1334,18 +1334,20 @@ impl CanvasEditor {
                         .py(px(6.))
                         .gap(px(8.))
                         .rounded(px(999.))
-                        .bg(rgba(0x1f1c1af2))
-                        .text_color(rgb(0xfaf8f5))
-                        .shadow_lg()
+                        .bg(rgba(0xf9fafff8))
+                        .border_1()
+                        .border_color(rgb(0xdce1f4))
+                        .text_color(rgb(0x333958))
+                        .shadow_md()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(ic(I::WandSparkles, 13.).text_color(rgb(0xf09c8a)))
+                        .child(ic(I::WandSparkles, 14.).text_color(rgb(0x484f86)))
                         .child(div().text_size(px(12.)).child(detail))
                         .child(
                             div()
                                 .id("ocr-cancel-btn")
                                 .cursor_pointer()
-                                .text_color(rgb(0xb2a89d))
-                                .hover(|b| b.text_color(rgb(0xffffff)))
+                                .text_color(rgb(0x6a728c))
+                                .hover(|b| b.text_color(rgb(0x333958)))
                                 .child(ic(I::X, 13.))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     cx.stop_propagation();
@@ -1374,12 +1376,22 @@ impl CanvasEditor {
                         .gap(px(8.))
                         .rounded(px(999.))
                         .bg(if toast.is_error {
-                            rgba(0xb44635f2)
+                            rgb(0xf8f1f7)
                         } else {
-                            rgba(0x1f1c1af2)
+                            rgb(0xf9faff)
                         })
-                        .text_color(rgb(0xfaf8f5))
-                        .shadow_lg()
+                        .border_1()
+                        .border_color(if toast.is_error {
+                            rgb(0xe6d3e2)
+                        } else {
+                            rgb(0xdce1f4)
+                        })
+                        .text_color(if toast.is_error {
+                            rgb(0x853e67)
+                        } else {
+                            rgb(0x333958)
+                        })
+                        .shadow_md()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
@@ -1392,7 +1404,7 @@ impl CanvasEditor {
                             el.child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0xdcd4ca))
+                                    .text_color(rgb(0x626980))
                                     .truncate()
                                     .child(toast.summary.clone()),
                             )
@@ -1425,11 +1437,11 @@ impl CanvasEditor {
             ShapeKind::Line => I::Minus,
         };
         let ocr_dot_col = if self.active_scan.is_some() || self.ocr_state.status == "loading" {
-            Some(rgb(0xebc242))
+            Some(rgb(0xb4bff5))
         } else if self.ocr_state.status == "ready" {
             Some(rgb(0x356e4d))
         } else if self.ocr_state.status == "error" {
-            Some(rgb(0xb44635))
+            Some(rgb(0x853e67))
         } else {
             None
         };
@@ -1799,7 +1811,7 @@ impl CanvasEditor {
                                     .w(px(dot_sz))
                                     .h(px(dot_sz))
                                     .rounded_full()
-                                    .bg(if active { rgb(0xb44635) } else { rgb(0x3a342f) }),
+                                    .bg(if active { rgb(0x484f86) } else { rgb(0x3a342f) }),
                                 active,
                                 false,
                                 28.,
@@ -1963,7 +1975,7 @@ impl CanvasEditor {
                                 .h(px(dot))
                                 .rounded_full()
                                 .border(px(1.5))
-                                .border_color(if active { rgb(0xb44635) } else { rgb(0x4a433d) }),
+                                .border_color(if active { rgb(0x484f86) } else { rgb(0x4a433d) }),
                             active,
                             false,
                             28.,
@@ -2172,7 +2184,7 @@ impl CanvasEditor {
             .right_0()
             .flex()
             .justify_center()
-            .child(pop)
+            .child(crate::motion::appear(pop, ("sheet-popover-entrance", menu as usize), 6.))
     }
 
     // -----------------------------------------------------------------------
@@ -2232,13 +2244,13 @@ impl CanvasEditor {
                     .rounded(px(8.))
                     .when(!row_item.matched, |el| el.opacity(0.55))
                     .bg(if is_active {
-                        rgb(0xf9eae5)
+                        rgb(0xedf0fb)
                     } else {
                         rgba(0x00000000)
                     })
                     .hover(|b| {
                         b.bg(if is_active {
-                            rgb(0xf5dfd8)
+                            rgb(0xe1e6f8)
                         } else {
                             rgba(0x26242309)
                         })
@@ -2329,7 +2341,7 @@ impl CanvasEditor {
                         .text_color(if m.done {
                             rgb(0x9a9188)
                         } else if is_active {
-                            rgb(0xb44635)
+                            rgb(0x484f86)
                         } else {
                             rgb(0x2a2522)
                         })
@@ -2664,9 +2676,9 @@ impl CanvasEditor {
                         .px(px(8.))
                         .py(px(3.))
                         .rounded(px(7.))
-                        .bg(if active { rgb(0xf9eae5) } else { rgb(0xf2ede6) })
-                        .text_color(if active { rgb(0xb44635) } else { rgb(0x4a433d) })
-                        .hover(|b| b.bg(rgb(0xf5dfd8)))
+                        .bg(if active { rgb(0xedf0fb) } else { rgb(0xf2ede6) })
+                        .text_color(if active { rgb(0x484f86) } else { rgb(0x4a433d) })
+                        .hover(|b| b.bg(rgb(0xe1e6f8)))
                         .cursor_pointer()
                         .text_size(px(11.5))
                         .max_w(px(150.))
@@ -2696,7 +2708,7 @@ impl CanvasEditor {
                 .child(
                     div()
                         .text_size(px(12.5))
-                        .text_color(rgb(0xb44635))
+                        .text_color(rgb(0x484f86))
                         .child(err.clone()),
                 )
                 .into_any_element()
@@ -2839,9 +2851,9 @@ impl CanvasEditor {
                         .w(px(sw))
                         .h(px(sh))
                         .rounded(px(3.))
-                        .bg(rgba(0xb446351c))
+                        .bg(rgba(0x484f861c))
                         .border_1()
-                        .border_color(rgb(0xb44635)),
+                        .border_color(rgb(0x484f86)),
                 );
                 if !self.pdf.dragging_sel && sw > 16.0 && sh > 12.0 {
                     let bx = (sx + sw - 92.0).clamp(4.0, (disp_w - 96.0).max(4.0));
@@ -2884,7 +2896,7 @@ impl CanvasEditor {
                                 icon_btn(
                                     cx,
                                     "pdf-snip-pin",
-                                    ic(I::Bookmark, 13.).text_color(rgb(0xf09c8a)),
+                                    ic(I::Bookmark, 13.).text_color(rgb(0xbfc9ff)),
                                     false,
                                     self.pdf.cropping,
                                     26.,
@@ -2938,7 +2950,7 @@ impl CanvasEditor {
             .h_full()
             .flex_none()
             .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|b| b.bg(rgba(0xb4463533)))
+            .hover(|b| b.bg(rgba(0x484f8633)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| {
@@ -3093,7 +3105,7 @@ impl CanvasEditor {
                         .gap(px(8.))
                         .rounded(px(9.))
                         .bg(if selected {
-                            rgb(0xf9eae5)
+                            rgb(0xedf0fb)
                         } else {
                             rgba(0x00000000)
                         })
@@ -3121,7 +3133,7 @@ impl CanvasEditor {
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if selected {
-                                            rgb(0xb44635)
+                                            rgb(0x484f86)
                                         } else {
                                             rgb(0x242120)
                                         })
@@ -3263,7 +3275,7 @@ fn swatch_dot(
         })
         .border(px(if active { 2.0 } else { 1.0 }))
         .border_color(if active {
-            rgb(0xb44635)
+            rgb(0x484f86)
         } else {
             rgba(0x3a32272e)
         })

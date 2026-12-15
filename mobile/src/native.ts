@@ -12,6 +12,9 @@ type NotatnikCore = {
   modelDirectory(): Promise<string>;
   renderPdfPage(base64Pdf: string, pageIndex: number, widthPx: number): Promise<RenderedPdfPage>;
   decodeAudioToWav16k(base64Audio: string, mime: string): Promise<string>;
+  startDictationAudio(id: string): Promise<void>;
+  readDictationAudio(id: string, finish: boolean): Promise<string>;
+  cancelDictationAudio(id: string): Promise<void>;
   compressAudioForSpeech?(inputPath: string, targetBitrate: number, targetSampleRate: number): Promise<string>;
 };
 
@@ -34,6 +37,18 @@ export function renderPdfPage(base64Pdf: string, pageIndex: number, widthPx: num
 
 export function decodeAudioToWav16k(base64Audio: string, mime: string): Promise<string> {
   return coreModule().decodeAudioToWav16k(base64Audio, mime);
+}
+
+export function startDictationAudio(id: string): Promise<void> {
+  return coreModule().startDictationAudio(id);
+}
+
+export function readDictationAudio(id: string, finish: boolean): Promise<string> {
+  return coreModule().readDictationAudio(id, finish);
+}
+
+export async function cancelDictationAudio(id: string): Promise<void> {
+  await coreModule().cancelDictationAudio(id);
 }
 
 export async function compressAudioForSpeech(

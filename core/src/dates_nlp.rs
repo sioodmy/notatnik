@@ -1,9 +1,7 @@
-//! Natural-language date & recurrence tagger for spoken voice notes and dictation.
-//! Converts spoken Polish and English date expressions (e.g. "jutro trzeba kupić masło",
-//! "w czwartek jechać z kotem", "co tydzień w poniedziałek", "next Friday", "15 maja")
-//! into canonical Notatnik inline date tags (`@{YYYY-MM-DD}` / `@{YYYY-MM-DD|Nr}`).
+//! Recognizes Polish and English dates and recurrences in text and transcriptions.
 
 use chrono::{Datelike, Duration, Months, NaiveDate, Weekday};
+use std::ops::Range;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 fn fold_token(s: &str) -> String {
@@ -43,9 +41,11 @@ fn tokenize(input: &str) -> Vec<Token> {
                 let Some(next) = input[i..].chars().next() else {
                     break;
                 };
-                if next.is_alphanumeric() || next == '-' || next == '.' {
-                    // Keep internal dots/dashes only if surrounded by digits (e.g. 15.05.2027, 2027-05-15)
-                    if (next == '.' || next == '-')
+                if next.is_alphanumeric()
+                    || is_combining_mark(next)
+                    || matches!(next, '-' | '.' | '/')
+                {
+                    if matches!(next, '-' | '.' | '/')
                         && (!input[start..i]
                             .chars()
                             .next_back()
@@ -77,15 +77,9 @@ fn tokenize(input: &str) -> Vec<Token> {
     tokens
 }
 
-fn has_sentence_break_between(input: &str, a_end: usize, b_start: usize) -> bool {
-    let between = &input[a_end..b_start];
-    between.contains('\n')
-        || between.contains('.')
-        || between.contains('!')
-        || between.contains('?')
-        || between.contains(';')
-        || between.contains(':')
-        || between.contains(',')
+fn horizontal_space(gap: &str) -> bool {
+    gap.chars()
+        .all(|c| c.is_whitespace() && !matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
 }
 
 fn parse_weekday(word: &str) -> Option<Weekday> {
@@ -158,10 +152,14 @@ fn parse_small_number(word: &str) -> Option<u32> {
 
 fn parse_day_number(tokens: &[Token], idx: usize, input: &str) -> Option<(u32, usize)> {
     let w = tokens.get(idx)?.folded.as_str();
+    if matches!(w, "a" | "an") {
+        return None;
+    }
     // Compound Polish ordinals: "dwudziestego trzeciego" -> 23, "trzydziestego pierwszego" -> 31
     if matches!(w, "dwudziestego" | "dwudziesty" | "dwadziescia" | "twenty")
         && let Some(next) = tokens.get(idx + 1)
-        && !has_sentence_break_between(input, tokens[idx].end, next.start)
+        && (horizontal_space(&input[tokens[idx].end..next.start])
+            || (w == "twenty" && &input[tokens[idx].end..next.start] == "-"))
         && let Some(unit) = parse_small_number(&next.folded)
         && (1..=9).contains(&unit)
     {
@@ -171,7 +169,8 @@ fn parse_day_number(tokens: &[Token], idx: usize, input: &str) -> Option<(u32, u
         w,
         "trzydziestego" | "trzydziesty" | "trzydziesci" | "thirty"
     ) && let Some(next) = tokens.get(idx + 1)
-        && !has_sentence_break_between(input, tokens[idx].end, next.start)
+        && (horizontal_space(&input[tokens[idx].end..next.start])
+            || (w == "thirty" && &input[tokens[idx].end..next.start] == "-"))
         && let Some(unit) = parse_small_number(&next.folded)
         && unit == 1
     {
@@ -211,14 +210,10 @@ fn resolve_month_day(
     if let Some(y) = explicit_year {
         return NaiveDate::from_ymd_opt(y, month, day);
     }
-    let year = anchor.year();
-    if let Some(d) = NaiveDate::from_ymd_opt(year, month, day)
-        && d >= anchor
-    {
-        return Some(d);
-    }
-    NaiveDate::from_ymd_opt(year + 1, month, day)
-        .or_else(|| NaiveDate::from_ymd_opt(year + 4, month, day)) // Feb 29
+    // Feb 29 can be up to eight years away across a non-leap century.
+    (anchor.year()..=9999.min(anchor.year() + 8))
+        .filter_map(|year| NaiveDate::from_ymd_opt(year, month, day))
+        .find(|&date| date >= anchor)
 }
 
 fn format_tag(date: NaiveDate, repeat: Option<(u32, char)>) -> String {
@@ -240,32 +235,29 @@ fn is_month_unit(w: &str) -> bool {
 }
 
 fn parse_numeric_date(raw: &str, anchor: NaiveDate) -> Option<NaiveDate> {
-    // ISO YYYY-MM-DD
-    if raw.len() == 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
-        return NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok();
+    let separator = raw.chars().find(|c| matches!(c, '-' | '.' | '/'))?;
+    let mut parts = raw.split(separator);
+    let first = parts.next()?;
+    let month = parts.next()?;
+    let last = parts.next();
+    if parts.next().is_some() || month.len() > 2 {
+        return None;
     }
-    // DD.MM.YYYY or DD.MM
-    let parts: Vec<&str> = raw.split('.').collect();
-    match parts.as_slice() {
-        [d, m, y] => {
-            let d: u32 = d.parse().ok()?;
-            let m: u32 = m.parse().ok()?;
-            let y: i32 = y.parse().ok()?;
-            if !(1970..=2200).contains(&y) {
-                return None;
-            }
-            NaiveDate::from_ymd_opt(y, m, d)
+    let month = month.parse().ok()?;
+    let year = |s: &str| match s.len() {
+        4 => s.parse::<i32>().ok().filter(|y| *y > 0),
+        2 => s.parse::<i32>().ok().map(|y| 2000 + y),
+        _ => None,
+    };
+    match last {
+        Some(day) if first.len() == 4 && day.len() <= 2 => {
+            resolve_month_day(anchor, month, day.parse().ok()?, Some(year(first)?))
         }
-        [d, m] => {
-            if d.len() > 2 || m.len() != 2 {
-                return None;
-            }
-            let d: u32 = d.parse().ok()?;
-            let m: u32 = m.parse().ok()?;
-            if !(1..=31).contains(&d) || !(1..=12).contains(&m) {
-                return None;
-            }
-            resolve_month_day(anchor, m, d, None)
+        Some(y) if first.len() <= 2 => {
+            resolve_month_day(anchor, month, first.parse().ok()?, Some(year(y)?))
+        }
+        None if separator == '.' && first.len() <= 2 => {
+            resolve_month_day(anchor, month, first.parse().ok()?, None)
         }
         _ => None,
     }
@@ -285,17 +277,25 @@ fn match_at(
 
     let adjacent = |a: usize, b: usize| -> bool {
         if let (Some(ta), Some(tb)) = (tokens.get(a), tokens.get(b)) {
-            !has_sentence_break_between(input, ta.end, tb.start)
+            horizontal_space(&input[ta.end..tb.start])
         } else {
             false
         }
     };
 
-    // 1. Numeric dates like 2027-05-15 or 15.05.2027 or 15.05
-    if (t0.raw.contains('-') || t0.raw.contains('.'))
+    let short_dot_date_after_time_cue = t0.raw.matches('.').count() == 1
+        && idx.checked_sub(1).is_some_and(|prev| {
+            let token = &tokens[prev];
+            let gap = &input[token.end..t0.start];
+            matches!(token.folded.as_str(), "o" | "at" | "godz" | "godzinie")
+                && horizontal_space(gap.strip_prefix('.').unwrap_or(gap))
+        });
+    if t0.raw.starts_with(|c: char| c.is_ascii_digit())
+        && !short_dot_date_after_time_cue
+        && !input[..t0.start].ends_with(['/', '_', '@'])
+        && !input[t0.end..].starts_with(['/', '_', '@'])
         && let Some(date) = parse_numeric_date(&t0.raw, anchor)
     {
-        // Include optional leading "dnia" / "na" / "on"
         return Some((1, format_tag(date, None)));
     }
 
@@ -412,6 +412,12 @@ fn match_at(
         "pojutrze" => {
             return Some((1, format_tag(anchor + Duration::days(2), None)));
         }
+        "wczoraj" | "yesterday" => {
+            return Some((1, format_tag(anchor - Duration::days(1), None)));
+        }
+        "przedwczoraj" => {
+            return Some((1, format_tag(anchor - Duration::days(2), None)));
+        }
         "day"
             if adjacent(idx, idx + 1)
                 && adjacent(idx + 1, idx + 2)
@@ -435,75 +441,37 @@ fn match_at(
 
     // 6. Weekdays with optional preposition & modifier:
     //    "w czwartek", "we wtorek", "na piątek", "w przyszły poniedziałek", "next friday", "on tuesday"
-    if matches!(
-        w0,
-        "w" | "we"
-            | "na"
-            | "on"
-            | "przyszly"
-            | "przyszla"
-            | "nastepny"
-            | "nastepna"
-            | "najblizszy"
-            | "najblizsza"
-            | "next"
-            | "this"
-    ) {
-        let mut cursor = idx;
-        let mut has_prep = false;
-        let mut force_next = false;
-        let mut has_mod = false;
-        if matches!(tokens[cursor].folded.as_str(), "w" | "we" | "na" | "on") {
-            has_prep = true;
-            if adjacent(cursor, cursor + 1) {
-                cursor += 1;
-            } else {
-                cursor = usize::MAX;
-            }
-        }
-        if cursor != usize::MAX
-            && let Some(tok) = tokens.get(cursor)
-            && matches!(
-                tok.folded.as_str(),
-                "przyszly"
-                    | "przyszla"
-                    | "przyszlym"
-                    | "nastepny"
-                    | "nastepna"
-                    | "najblizszy"
-                    | "najblizsza"
-                    | "ten"
-                    | "te"
-                    | "next"
-                    | "this"
-            )
-        {
-            has_mod = true;
-            force_next = matches!(
-                tok.folded.as_str(),
-                "przyszly" | "przyszla" | "przyszlym" | "nastepny" | "nastepna" | "next"
-            );
-            if adjacent(cursor, cursor + 1) {
-                cursor += 1;
-            } else {
-                cursor = usize::MAX;
-            }
-        }
-        if cursor != usize::MAX
-            && (has_prep || has_mod)
-            && let Some(tok) = tokens.get(cursor)
-            && let Some(wd) = parse_weekday(&tok.folded)
-        {
-            let date = next_weekday(anchor, wd, force_next);
-            return Some((cursor - idx + 1, format_tag(date, None)));
-        }
+    let mut cursor = idx;
+    if matches!(w0, "w" | "we" | "na" | "on") && adjacent(cursor, cursor + 1) {
+        cursor += 1;
     }
-    // Bare weekday in Polish/English ("czwartek", "piątek", "friday") ONLY when it's accusative/clear or standalone
-    if let Some(wd) = parse_weekday(w0)
-        && allow_bare_today
+    let force_next = match tokens[cursor].folded.as_str() {
+        "przyszly" | "przyszla" | "przyszlym" | "nastepny" | "nastepna" | "nastepnym" | "next" => {
+            Some(true)
+        }
+        "najblizszy" | "najblizsza" | "najblizszym" | "ten" | "te" | "this" => Some(false),
+        _ => None,
+    };
+    if force_next.is_some() && adjacent(cursor, cursor + 1) {
+        cursor += 1;
+    }
+    if (cursor > idx || allow_bare_today)
+        && let Some(wd) = parse_weekday(&tokens[cursor].folded)
     {
-        return Some((1, format_tag(next_weekday(anchor, wd, false), None)));
+        let date = next_weekday(anchor, wd, force_next.unwrap_or(false));
+        return Some((cursor - idx + 1, format_tag(date, None)));
     }
+    // A numeric ordinal can be written with a dot before a named month.
+    let adjacent_month = |a: usize, b: usize| {
+        if let (Some(day), Some(month)) = (tokens.get(a), tokens.get(b)) {
+            let gap = &input[day.end..month.start];
+            adjacent(a, b)
+                || (day.raw.bytes().all(|b| b.is_ascii_digit())
+                    && gap.strip_prefix('.').is_some_and(horizontal_space))
+        } else {
+            false
+        }
+    };
 
     // 7. Explicit "dnia? <day> <month> [year]" (Polish & English: "15 maja", "na 3 kwietnia 2027", "dwudziestego trzeciego marca", "15th of May")
     {
@@ -513,7 +481,7 @@ fn match_at(
         }
         if let Some((day, day_len)) = parse_day_number(tokens, cursor, input) {
             let mut m_idx = cursor + day_len;
-            if adjacent(m_idx - 1, m_idx) {
+            if adjacent_month(m_idx - 1, m_idx) {
                 if tokens.get(m_idx).is_some_and(|t| t.folded == "of") && adjacent(m_idx, m_idx + 1)
                 {
                     m_idx += 1;
@@ -554,7 +522,10 @@ fn match_at(
             let mut consumed_end = cursor + 1 + day_len;
             let mut explicit_year = None;
             if let Some(ytok) = tokens.get(consumed_end)
-                && !input[tokens[consumed_end - 1].end..ytok.start].contains('\n')
+                && {
+                    let gap = &input[tokens[consumed_end - 1].end..ytok.start];
+                    horizontal_space(gap.strip_prefix(',').unwrap_or(gap))
+                }
                 && ytok.raw.len() == 4
                 && let Ok(y) = ytok.raw.parse::<i32>()
                 && (1970..=2200).contains(&y)
@@ -576,28 +547,56 @@ fn match_at(
 /// false positives on lecture filler ("Dzisiaj omówimy..."), while still catching concrete dates,
 /// "jutro", "w czwartek", "za 3 dni", and recurrences.
 pub fn apply_date_tags(input: &str, anchor: NaiveDate, is_long_transcript: bool) -> String {
-    let tokens = tokenize(input);
-    if tokens.is_empty() {
-        return input.to_owned();
-    }
-    let allow_bare_today = !is_long_transcript;
     let mut out = String::with_capacity(input.len() + 32);
-    let mut last_byte = 0usize;
-    let mut i = 0usize;
+    let mut last_byte = 0;
+    for (range, tag) in date_matches(input, anchor, !is_long_transcript) {
+        out.push_str(&input[last_byte..range.start]);
+        out.push_str(&tag);
+        last_byte = range.end;
+    }
+    out.push_str(&input[last_byte..]);
+    out
+}
+
+/// Preserve dismissed ranges outside the edited span.
+pub fn remap_date_dismissals(old: &str, new: &str, ranges: &mut Vec<Range<usize>>) {
+    let (start, old_end, new_end) = crate::reconcile::EditSpan::between(old, new).bounds();
+    ranges.retain_mut(|range| {
+        if range.end <= start {
+            true
+        } else if range.start >= old_end {
+            *range = new_end + (range.start - old_end)..new_end + (range.end - old_end);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// Return source byte ranges and the corresponding canonical tags without editing the text.
+pub fn date_suggestions(input: &str, anchor: NaiveDate) -> Vec<(Range<usize>, String)> {
+    date_matches(input, anchor, true)
+}
+
+fn date_matches(
+    input: &str,
+    anchor: NaiveDate,
+    allow_bare_today: bool,
+) -> Vec<(Range<usize>, String)> {
+    let tokens = tokenize(input);
+    let mut matches = Vec::new();
+    let mut i = 0;
     while i < tokens.len() {
         if let Some((consumed, tag)) = match_at(&tokens, i, input, anchor, allow_bare_today) {
             let span_start = tokens[i].start;
             let span_end = tokens[i + consumed - 1].end;
-            out.push_str(&input[last_byte..span_start]);
-            out.push_str(&tag);
-            last_byte = span_end;
+            matches.push((span_start..span_end, tag));
             i += consumed;
         } else {
             i += 1;
         }
     }
-    out.push_str(&input[last_byte..]);
-    out
+    matches
 }
 
 pub fn anchor_date(anchor_date: Option<&str>, anchor_ms: Option<u64>) -> NaiveDate {
@@ -676,6 +675,42 @@ mod tests {
         // Never double-tags existing canonical tags
         let already = "@{2026-12-15} kupić masło";
         assert_eq!(apply_date_tags(already, mon, false), already);
+    }
+
+    #[test]
+    fn suggestions_cover_original_phrases_and_skip_existing_tags_and_times() {
+        let text = "📌 jutro o 09.05, pojutrze, poniedziałek, następny wtorek, w przyszłą środę, 15. maja 2027, 16/05/27, 17-05-2027, 2027-05-18, @{2027-05-19}, 31.02.2027";
+        let matches: Vec<_> = date_suggestions(text, d(2026, 12, 14))
+            .into_iter()
+            .map(|(range, tag)| (&text[range], tag))
+            .collect();
+        assert_eq!(
+            matches
+                .iter()
+                .map(|(source, tag)| (*source, tag.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("jutro", "@{2026-12-15}"),
+                ("pojutrze", "@{2026-12-16}"),
+                ("poniedziałek", "@{2026-12-21}"),
+                ("następny wtorek", "@{2026-12-22}"),
+                ("w przyszłą środę", "@{2026-12-23}"),
+                ("15. maja 2027", "@{2027-05-15}"),
+                ("16/05/27", "@{2027-05-16}"),
+                ("17-05-2027", "@{2027-05-17}"),
+                ("2027-05-18", "@{2027-05-18}"),
+            ]
+        );
+        assert!(date_suggestions("15 @{2027-05-19} maja; 15\nmaja", d(2026, 12, 14)).is_empty());
+    }
+
+    #[test]
+    fn dismissed_dates_follow_unchanged_text_through_edits() {
+        let mut ranges = vec![0..5, 7..15];
+        remap_date_dismissals("jutro, pojutrze", "🌿 jutro, pojutrze", &mut ranges);
+        assert_eq!(ranges, [5..10, 12..20]);
+        remap_date_dismissals("🌿 jutro, pojutrze", "🌿 dziś, pojutrze", &mut ranges);
+        assert_eq!(ranges, [12..20]);
     }
 
     #[test]

@@ -1,10 +1,13 @@
-mod badge;
-mod bielik;
+mod context_gru;
 mod polish;
 
-pub(crate) use badge::Badge;
-pub use bielik::{Activity, Model, Outcome, sentences};
-pub use polish::{correction, load};
+pub use context_gru::{contextual_correction, spelling};
+pub use polish::correction;
+
+pub fn load() {
+    polish::load();
+    context_gru::load();
+}
 
 use std::ops::Range;
 
@@ -17,7 +20,7 @@ pub struct Slice {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
-    Grammar,
+    Spelling,
     Punctuation,
     Repetition,
 }
@@ -65,8 +68,9 @@ pub fn prose_token(text: &str, range: &Range<usize>) -> bool {
             .starts_with(['.', '-', '\''])
 }
 
-/// Fix unambiguous Polish punctuation locally, including while Bielik is loading.
-pub fn punctuation(slice: &Slice) -> Option<Hint> {
+/// Find unambiguous Polish punctuation corrections.
+pub fn punctuation(slice: &Slice) -> Vec<Hint> {
+    let mut hints = Vec::new();
     let mut previous: Vec<(Range<usize>, &str)> = Vec::new();
     for (range, token) in words(&slice.text) {
         if let Some((left, word)) = previous.last() {
@@ -76,7 +80,7 @@ pub fn punctuation(slice: &Slice) -> Option<Hint> {
                 && prose_token(&slice.text, left)
                 && prose_token(&slice.text, &range)
             {
-                return Some(Hint {
+                hints.push(Hint {
                     block: slice.block,
                     range: slice.start + left.start..slice.start + range.start,
                     original: slice.text[left.start..range.start].to_owned(),
@@ -115,7 +119,7 @@ pub fn punctuation(slice: &Slice) -> Option<Hint> {
                         if slice.text[negation.end..verb.start].chars().all(char::is_whitespace))))
         {
             let original = &slice.text[verb.clone()];
-            return Some(Hint {
+            hints.push(Hint {
                 block: slice.block,
                 range: slice.start + verb.start..slice.start + verb.end,
                 original: original.to_owned(),
@@ -125,7 +129,7 @@ pub fn punctuation(slice: &Slice) -> Option<Hint> {
         }
         previous.push((range, token));
     }
-    None
+    hints
 }
 
 #[cfg(test)]
@@ -139,12 +143,12 @@ mod tests {
             start: 5,
             text: text.to_owned(),
         };
-        let hint = punctuation(&slice("Nie wiem czy dzisiaj wrócę")).unwrap();
+        let hint = punctuation(&slice("Nie wiem czy dzisiaj wrócę")).pop().unwrap();
         assert_eq!(hint.kind, Kind::Punctuation);
         assert_eq!(hint.choices, ["wiem,"]);
-        let hint = punctuation(&slice("Tak , to właśnie ona.")).unwrap();
+        let hint = punctuation(&slice("Tak , to właśnie ona.")).pop().unwrap();
         assert_eq!(hint.choices, ["Tak, "]);
-        assert!(punctuation(&slice("Wiem, że już wracasz.")).is_none());
-        assert!(punctuation(&slice("Nie wiem czy")).is_none());
+        assert!(punctuation(&slice("Wiem, że już wracasz.")).is_empty());
+        assert!(punctuation(&slice("Nie wiem czy")).is_empty());
     }
 }

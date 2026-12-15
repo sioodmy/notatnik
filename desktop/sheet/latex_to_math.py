@@ -164,7 +164,7 @@ OCR_SLASH_COMMAND = r"(?<![\w/])/(?=(?:int|sum|prod|lim|sqrt|[dtc]?frac)(?![A-Za
 TEX_MARKUP = re.compile(r"\\(?:[A-Za-z]+|[()[\]])|\$[^$\n]+\$|∫|" + OCR_SLASH_COMMAND)
 RAW_FORMULA_SYNTAX = re.compile(r"^int(?:$|[_^]|\s)|[_^]\s*\{")
 NUMBER_WITH_UNIT = re.compile(
-    r"\d\s*(?:kOhm|MOhm|mOhm|ohm|kHz|MHz|GHz|Hz|mH|uH|uF|nF|pF|mA|uA|kA|mV|kV|mW|kW|km/h|m/s|V|A|W|N|J)\b"
+    r"\d\s*(?:kOhm|MOhm|mOhm|ohm|[kMm]?Ω|kHz|MHz|GHz|Hz|mH|[uµμ]H|[uµμ]F|nF|pF|mA|[uµμ]A|kA|mV|kV|mW|kW|km/h|m/s|V|A|W|N|J)\b"
 )
 
 
@@ -242,11 +242,17 @@ def _strip_outer_math_delimiters(s):
 
 def _parse_matrix_body(body):
     rows = []
-    for raw_row in re.split(r"\\\\|\n", body):
+    row_split = r"\\\\" if r"\\" in body else r"\n"
+    for raw_row in re.split(row_split, body):
         raw_row = raw_row.strip()
         if not raw_row:
             continue
-        cells = [latex_to_math(cell.strip()) for cell in raw_row.split("&")]
+        cells = []
+        for cell in raw_row.split("&"):
+            cell = cell.strip()
+            if re.fullmatch(r"[+-]?\d+(?:\{,\}|,)\d+", cell):
+                cell = cell.replace("{,}", ".").replace(",", ".")
+            cells.append(latex_to_math(cell))
         rows.append("[" + ", ".join(cells) + "]")
     return "[" + ", ".join(rows) + "]"
 
@@ -265,6 +271,14 @@ def _replace_environments(s):
     s = re.sub(
         r"\\begin\{cases\}([\s\S]*?)\\end\{cases\}",
         repl_cases,
+        s,
+    )
+
+    # Augmented matrices: \left[\begin{array}{cc|c} ... \end{array}\right]
+    s = re.sub(
+        r"(?:\\left\s*\[\s*)?\\begin\{array\}\s*\{[clr|]+\}([\s\S]*?)"
+        r"\\end\{array\}(?:\s*\\right\s*\])?",
+        lambda m: _parse_matrix_body(m.group(1)),
         s,
     )
 
@@ -801,8 +815,10 @@ def looks_like_math_candidate(raw_text):
         return True
 
     # Explicit LaTeX delimiters or math macros
-    if TEX_MARKUP.search(s):
+    if TEX_MARKUP.search(s) or re.search(r"\[\s*\[", s):
         return True
+    if _is_prose_with_units(s):
+        return False
 
     # Math operators, powers, units, equations
     if re.search(r"(=|:=|\^|√|∫|∑|∏|∠|\|\||Ω|±|÷|×|²|³|⁻¹)", s):
@@ -915,7 +931,7 @@ def _split_formula_lines(raw_formula):
     if not s:
         return []
     # Keep matrices, determinants, and cases intact!
-    if re.search(r"\\begin\{(?:cases|[bpBv]?matrix|smallmatrix)\}", s):
+    if re.search(r"\\begin\{(?:cases|array|[bpBv]?matrix|smallmatrix)\}", s):
         return [s]
     # Split on LaTeX `\\` or newlines
     parts = re.split(r"\\\\|\n", s)
@@ -925,6 +941,31 @@ def _split_formula_lines(raw_formula):
         if p:
             out.append(p)
     return out
+
+
+def _latex_transcription(text_output, formula_output, mode):
+    """Keep structured formulas that can be typeset but cannot be calculated."""
+    if not formula_output or (
+        mode == "auto" and any(
+            re.search(r"[^\W\d_]{3,}", line) and not looks_like_math_candidate(line)
+            for line in text_output.splitlines()
+        )
+    ):
+        return None
+    formula = _strip_outer_math_delimiters(formula_output)
+    if len(formula) > 1600 or "?" in formula or re.search(r"\{\s*\}", formula):
+        return None
+    matrix = re.search(
+        r"\\begin\{(array|[bpBvV]?matrix|smallmatrix)\}(?:\{[clr|]+\})?"
+        r"([\s\S]*?)\\end\{\1\}", formula,
+    )
+    if matrix:
+        rows = [row.strip().split("&") for row in matrix[2].split(r"\\")]
+        if not rows or not all(len(row) == len(rows[0]) and all(cell.strip() for cell in row) for row in rows):
+            return None
+    elif not re.search(r"\\(?:frac|int|lim|sum|prod|partial|nabla|sqrt)(?![A-Za-z])", formula):
+        return None
+    return {"items": [{"kind": "latex", "sourceLatex": formula}], "decision": "math"}
 
 
 def _is_coupled_equation_system(exprs, scope_names):
@@ -1005,7 +1046,11 @@ def _has_unparsed_math(raw):
 def _is_prose_with_units(text):
     # A number with a unit in a sentence is part of the prose. An explicit formula or
     # a label followed by one is handled by the normal math path.
-    if not NUMBER_WITH_UNIT.search(text) or TEX_MARKUP.search(text) or re.search(r"[:=^+*√∫∑∏±]", text):
+    if (
+        not NUMBER_WITH_UNIT.search(text)
+        or TEX_MARKUP.search(text)
+        or re.search(r"[:=^+*√∫∑∏±]|\d\s*(?:[A-Za-zΩµμ]+)?\s*[/×÷-]\s*\d", text)
+    ):
         return False
     words = re.findall(r"(?<!\w)[^\W\d_]{3,}(?!\w)", text)
     return len(words) >= 2 and _has_non_ascii_prose_letters(" ".join(words))
@@ -1061,7 +1106,7 @@ def classify_and_parse(
         mixed = _try_split_mixed_line(raw_text, existing_formulas, scope_names, calc_fn)
         if mixed:
             return {"items": mixed, "decision": "mixed"}
-        if "\n" not in raw_text and _is_prose_with_units(raw_text):
+        if _is_prose_with_units(raw_text):
             return {"items": [{"kind": "text", "text": clean_plain_text(raw_text)}], "decision": "text"}
 
     # Try math parsing (preferring Formula Recognition output when available, falling back to Text output)
@@ -1085,10 +1130,12 @@ def classify_and_parse(
             if not raw_lines:
                 continue
             translated = []
+            translated_sources = []
             for ln in raw_lines:
                 expr, _ = strip_trailing_equals(latex_to_math(ln))
                 if expr:
                     translated.append(expr)
+                    translated_sources.append(ln)
             if not translated:
                 continue
 
@@ -1119,8 +1166,9 @@ def classify_and_parse(
                 if validated:
                     return {
                         "items": [
-                            {"kind": "math", "formula": expr, "computed": val}
-                            for expr, val in zip(translated, validated)
+                            {"kind": "math", "formula": expr, "computed": val,
+                             "sourceLatex": ln if re.search(r"\\begin\{array\}\s*\{[clr]*\|", ln) else ""}
+                            for expr, val, ln in zip(translated, validated, translated_sources)
                         ],
                         "decision": "math",
                     }
@@ -1167,6 +1215,9 @@ def classify_and_parse(
                 if src == raw_text and has_text:
                     return {"items": [], "decision": "unrecognized_math"}
 
+    transcription = _latex_transcription(raw_text, raw_formula, mode)
+    if transcription:
+        return transcription
     if mode == "math" or any(_has_unparsed_math(line) for line in raw_text.splitlines()):
         return {"items": [], "decision": "unrecognized_math"}
     cleaned = clean_plain_text(raw_text or raw_formula)

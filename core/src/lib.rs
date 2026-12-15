@@ -4,6 +4,9 @@ mod archive;
 mod crypto;
 pub mod dates_nlp;
 mod model;
+pub mod note_links;
+pub mod note_widgets;
+pub mod social_preview;
 pub mod pdf;
 pub mod queries;
 mod reconcile;
@@ -11,7 +14,10 @@ mod storage;
 mod sync;
 #[cfg(test)]
 mod tests;
+pub mod themes;
+pub mod time_nlp;
 mod transport;
+pub mod variables;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use crypto::{Secret, Vault};
@@ -29,12 +35,29 @@ use storage::Storage;
 use sync::{Connection, Listener};
 use zeroize::Zeroizing;
 
+pub fn is_pairing_invitation(code: &str) -> bool {
+    sync::Invite::parse(code).is_ok()
+}
+
+#[derive(Deserialize)]
+struct LinkDraft {
+    id: Option<Id>,
+    title: String,
+    body: String,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum Command {
     Snapshot {
         #[serde(default)]
         changes_only: bool,
+    },
+    PreviewVariables {
+        book_id: Id,
+        id: Option<Id>,
+        title: String,
+        body: String,
     },
     CreateBook {
         name: String,
@@ -62,6 +85,10 @@ enum Command {
     Move {
         id: Id,
         direction: i8,
+    },
+    SwapNotes {
+        id: Id,
+        target_id: Id,
     },
     ResolveConflict {
         id: Id,
@@ -97,6 +124,7 @@ enum Command {
     Search {
         query: String,
         book_id: Option<Id>,
+        link_draft: Option<LinkDraft>,
     },
     Calendar {
         month: String,
@@ -117,9 +145,17 @@ enum Command {
     Invite {
         book_id: Id,
         read_only: bool,
+        #[serde(default)]
+        address: Option<SocketAddr>,
     },
     Join {
         invite: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    RevokeDevice {
+        book_id: Id,
+        device_id: Id,
     },
     Sync {
         book_id: Id,
@@ -162,6 +198,10 @@ enum Command {
         anchor_ms: Option<u64>,
         #[serde(default)]
         is_long: bool,
+    },
+    DateSuggestions {
+        text: String,
+        anchor_date: String,
     },
 }
 
@@ -210,6 +250,12 @@ pub struct Engine {
     indexed_library: Weak<Library>,
     displayed_library: Weak<Library>,
     mobile_cache: SnapshotCache,
+    join_attempt: Option<(Id, [u8; 32])>,
+}
+
+fn variable_clock(book: &Book) -> u64 {
+    let last = book.data.notes.iter().map(|note| note.modified).max().unwrap_or(0);
+    variables::next_change_time(archive::now(), last)
 }
 
 const DAY_MS: u64 = 86_400_000;
@@ -275,6 +321,7 @@ fn sweep_expired_audio(
                     title: current.title.clone(),
                     emoji: current.emoji.clone(),
                     body: current.body.clone(),
+                    variable_times: variables::retime(&current.body, &[(&current.body, &current.variable_times, entry.modified)], entry.modified),
                     media: updated_media,
                 });
                 let mut updated = Entry::write(entry.id, updated_content, key.filter(|_| private))?;
@@ -311,6 +358,7 @@ impl Engine {
             indexed_library: Weak::new(),
             displayed_library: Weak::new(),
             mobile_cache: SnapshotCache::default(),
+            join_attempt: None,
         };
         // A missing Wi-Fi interface must not prevent offline startup. `sync`
         // retries the bind and returns the actual error to the UI.
@@ -356,6 +404,38 @@ impl Engine {
         self.indexed_library = Arc::downgrade(library);
         Ok(())
     }
+    fn book_variables(
+        &self,
+        book: &Book,
+        draft: Option<(Option<Id>, &str, &str)>,
+    ) -> variables::NotebookVariables {
+        let ids: Vec<_> = book.data.notes.iter().map(|n| n.id.to_string()).collect();
+        let mut sources: Vec<_> = book.data.notes.iter().zip(&ids).filter_map(|(n, id)| {
+            let c = &self.index.get(&n.id)?.content;
+            Some(variables::NoteSource {
+                id, title: &c.title, body: &c.body, modified: n.modified,
+                times: &c.variable_times, conflict: n.conflict_of.is_some(),
+            })
+        }).collect();
+        let draft_id;
+        let times;
+        if let Some((id, title, body)) = draft {
+            let now = variable_clock(book);
+            let entry = book.data.notes.iter().find(|n| Some(n.id) == id);
+            let old = entry.and_then(|n| self.index.get(&n.id).map(|i| {
+                (i.content.body.as_str(), i.content.variable_times.as_slice(), n.modified)
+            }));
+            draft_id = id.map(|id| id.to_string()).unwrap_or_default();
+            sources.retain(|n| n.id != draft_id);
+            times = variables::retime(body, old.as_slice(), now);
+            sources.push(variables::NoteSource {
+                id: &draft_id, title, body, modified: now, times: &times,
+                conflict: entry.is_some_and(|n| n.conflict_of.is_some()),
+            });
+        }
+        variables::evaluate(&sources)
+    }
+
     fn snapshot(
         &mut self,
         library: &Arc<Library>,
@@ -365,14 +445,25 @@ impl Engine {
     ) -> Result<Value> {
         self.refresh(library)?;
         let mut books = Vec::new();
+        let mut variables = serde_json::Map::new();
         let mut notes = Vec::new();
         let reuse = base.flatten().is_some() && base.flatten() == self.mobile_cache.token;
         let mut rows = HashMap::new();
         for b in &library.books {
+            let view = self.book_variables(b, None);
+            if !view.notes.is_empty() || !view.history.is_empty() {
+                variables.insert(b.id.to_string(), serde_json::to_value(view)?);
+            }
             let address = b.connection.as_ref().and_then(Connection::address);
+            let devices = b
+                .connection
+                .as_ref()
+                .map(Connection::devices)
+                .unwrap_or_default();
             books.push(json!({"id":b.id,"name":b.data.name,"color":b.data.color,
                 "unlocked":self.keys.contains_key(&b.id),"protected":b.data.vault.is_some(),
                 "connected":b.connection.is_some(),"readOnly":b.read_only(),"address":address,
+                "devices":devices,
                 "listening":address.is_some_and(|a|self.listeners.contains_key(&a))}));
             for n in &b.data.notes {
                 if let Some(i) = self.index.get(&n.id) {
@@ -404,7 +495,7 @@ impl Engine {
                         .filter(|(_, old)| reuse && inherited == Some((n.id, old.revision)))
                         .map_or_else(|| json!(&c.media), |(pos, _)| json!(pos));
                     let mut row = json!({"id":n.id,"bookId":b.id,"revision":n.revision,"modified":n.modified,
-                        "lastMediaUse":last_media_use,
+                        "lastMediaUse":last_media_use,"variableTimes":c.variable_times,
                         "conflictOf":conflict,"hidden":n.hidden(),"title":c.title,"emoji":c.emoji,"body":c.body});
                     row["media"] = media;
                     notes.push(row);
@@ -421,6 +512,7 @@ impl Engine {
             value["snapshotToken"] = json!(token);
         }
         value["books"] = Value::Array(books);
+        value["variables"] = Value::Object(variables);
         value["notes"] = Value::Array(notes);
         if let Some(id) = created {
             value["createdId"] = json!(id)
@@ -446,6 +538,8 @@ impl Engine {
         let mut key_update = None;
         let mut close_vault = None;
         let mut new_listener = None;
+        let mut invitation = None;
+        let mut joined = false;
         use Command::*;
         match cmd {
             Snapshot { changes_only } => {
@@ -453,6 +547,18 @@ impl Engine {
                     return Ok(Value::Null);
                 }
                 return self.snapshot(&next, None, base, None);
+            }
+            PreviewVariables { book_id, id, title, body } => {
+                ensure!(body.len() <= 1024 * 1024 && title.len() <= 4096, "Note text is too long");
+                self.refresh(&next)?;
+                let book = next.books.iter().find(|b| b.id == book_id).context("Notebook not found")?;
+                if let Some(id) = id {
+                    ensure!(
+                        book.data.notes.iter().any(|entry| entry.id == id) && self.index.contains_key(&id),
+                        "Note unavailable"
+                    );
+                }
+                return Ok(serde_json::to_value(self.book_variables(book, Some((id, &title, &body))))?);
             }
             Addresses => return Ok(json!(transport::addresses()?)),
             TouchMedia { media_id, note_id } => {
@@ -480,16 +586,38 @@ impl Engine {
                 }
                 return Ok(Value::Null);
             }
-            Search { query, book_id } => {
+            Search { query, book_id, link_draft } => {
                 ensure!(query.len() <= 2048, "Query too long");
                 self.refresh(&next)?;
+                let draft = if let Some(draft) = link_draft {
+                    let book_id = book_id.context("Link search requires a notebook")?;
+                    ensure!(
+                        next.books.iter().any(|book| book.id == book_id),
+                        "Notebook unavailable"
+                    );
+                    ensure!(
+                        draft.body.len() <= 1024 * 1024 && draft.title.len() <= 4096,
+                        "Note text is too long"
+                    );
+                    Some((draft.id.unwrap_or(Id::nil()), Indexed::new(Id::nil(), Arc::new(Content {
+                        title: draft.title,
+                        body: draft.body,
+                        emoji: String::new(),
+                        variable_times: vec![],
+                        media: vec![],
+                    }))))
+                } else {
+                    None
+                };
                 let notes = next
                     .books
                     .iter()
                     .filter(|b| book_id.is_none_or(|id| id == b.id))
                     .flat_map(|b| &b.data.notes)
-                    .filter_map(|n| Some((n.id, self.index.get(&n.id)?)));
-                return queries::search(notes, &query);
+                    .filter(|n| draft.as_ref().is_none_or(|(id, _)| n.id != *id))
+                    .filter_map(|n| Some((n.id, self.index.get(&n.id)?)))
+                    .chain(draft.iter().map(|(id, note)| (*id, note)));
+                return queries::search(notes, &query, draft.is_some());
             }
             Calendar { month } => {
                 self.refresh(&next)?;
@@ -561,12 +689,8 @@ impl Engine {
                         }
                     }
                 }
-                let content = Arc::new(Content {
-                    title,
-                    emoji,
-                    body,
-                    media,
-                });
+                let now = variable_clock(b);
+                let mut content = Content { title, emoji, body, media, variable_times: Vec::new() };
                 if let Some(id) = id {
                     let entry = b
                         .data
@@ -578,11 +702,15 @@ impl Engine {
                     let revision = revision.context("Missing revision")?;
                     let private = entry.hidden() || was_hidden;
                     ensure!(!private || key.is_some(), "Unlock the notebook first");
+                    let current = entry.read(key)?.context("Unlock the notebook first")?;
+                    content.variable_times = variables::retime(
+                        &content.body, &[(&current.body, &current.variable_times, entry.modified)], now,
+                    );
+                    let content = Arc::new(content);
                     let mut merged = Some(content.clone());
                     if revision != entry.revision {
                         let base =
                             base.context("Note changed on another device. Reopen before saving.")?;
-                        let current = entry.read(key)?.context("Unlock the notebook first")?;
                         merged = reconcile::Ancestor::capture(&base)
                             .merge(
                                 &content,
@@ -591,6 +719,7 @@ impl Engine {
                                     &reconcile::EditSpan::between(&base.body, &content.body),
                                     &reconcile::EditSpan::between(&base.body, &current.body),
                                 )),
+                                (now, entry.modified),
                             )
                             .map(Arc::new);
                     }
@@ -615,7 +744,8 @@ impl Engine {
                 } else {
                     ensure!(revision.is_none(), "Unexpected revision");
                     let id = Id::new_v4();
-                    b.data.notes.push(Entry::write(id, content, None)?);
+                    content.variable_times = variables::retime(&content.body, &[], now);
+                    b.data.notes.push(Entry::write(id, Arc::new(content), None)?);
                     created = Some(id);
                 }
             }
@@ -633,6 +763,22 @@ impl Engine {
                 if let Some(other) = other {
                     b.data.notes.swap(pos, other)
                 }
+            }
+            SwapNotes { id, target_id } => {
+                let (book, source) = Arc::make_mut(&mut next).locate(id)?;
+                book.writable()?;
+                let target = book
+                    .data
+                    .notes
+                    .iter()
+                    .position(|note| note.id == target_id)
+                    .context("Target note missing from notebook")?;
+                ensure!(
+                    self.keys.contains_key(&book.id)
+                        || (!book.data.notes[source].hidden() && !book.data.notes[target].hidden()),
+                    "Unlock the notebook first"
+                );
+                book.data.notes.swap(source, target);
             }
             ResolveConflict {
                 id,
@@ -722,7 +868,12 @@ impl Engine {
                         && !b.data.notes.iter().any(|v| v.conflict_of == Some(id)),
                     "Resolve competing versions first"
                 );
-                b.data.notes[i] = Entry::write(id, content, hidden.then_some(key))?;
+                let modified = b.data.notes[i].modified;
+                let mut content = (*content).clone();
+                content.variable_times = variables::retime(
+                    &content.body, &[(&content.body, &content.variable_times, modified)], modified,
+                );
+                b.data.notes[i] = Entry::write(id, Arc::new(content), hidden.then_some(key))?;
                 if hidden {
                     close_vault = Some(b.id);
                 }
@@ -735,6 +886,8 @@ impl Engine {
                 audio_cleanup_min_mb,
             } => {
                 let lib = Arc::make_mut(&mut next);
+                let audio_cleanup_changed = lib.settings.audio_cleanup_days != audio_cleanup_days
+                    || lib.settings.audio_cleanup_min_mb != audio_cleanup_min_mb;
                 lib.settings = model::Settings {
                     language,
                     theme,
@@ -742,7 +895,7 @@ impl Engine {
                     audio_cleanup_days,
                     audio_cleanup_min_mb,
                 };
-                if audio_cleanup_days > 0 {
+                if audio_cleanup_days > 0 && audio_cleanup_changed {
                     let _ = sweep_expired_audio(lib, &self.keys, archive::now());
                 }
             }
@@ -777,18 +930,27 @@ impl Engine {
                     new_listener = Some((address, Listener::start(address, &self.repo)?));
                 }
             }
-            Invite { book_id, read_only } => {
-                let pairing = Arc::make_mut(&mut next)
-                    .book_mut(book_id)?
-                    .connection
-                    .as_ref()
-                    .context("Enable pairing first")?;
-                if let Some(address) = pairing.address() {
-                    self.listen(address)?;
+            Invite {
+                book_id,
+                read_only,
+                address,
+            } => {
+                let book = Arc::make_mut(&mut next).book_mut(book_id)?;
+                if book.connection.is_none() {
+                    book.connection = Some(Connection::listen(
+                        address.context("Choose a local address")?,
+                    )?);
                 }
-                return Ok(json!({"invite":pairing.invite(read_only)?}));
+                let pairing = book.connection.as_mut().context("Enable pairing first")?;
+                let address = pairing
+                    .address()
+                    .context("Only the inviting device can share this notebook")?;
+                if !self.listeners.contains_key(&address) {
+                    new_listener = Some((address, Listener::start(address, &self.repo)?));
+                }
+                invitation = Some(pairing.invite(read_only)?);
             }
-            Join { invite } => {
+            Join { invite, name } => {
                 let invite = sync::Invite::parse(&invite)?;
                 ensure!(
                     !next.books.iter().any(|b| b
@@ -797,9 +959,31 @@ impl Engine {
                         .is_some_and(|c| c.space() == invite.space())),
                     "This notebook is already paired"
                 );
-                let b = invite.join()?;
+                // Retain the credential until the local commit succeeds so a
+                // retry can recover a pairing whose reply was interrupted.
+                let claim = if let Some(id) = invite.device() {
+                    let previous = self.join_attempt.filter(|(attempt, _)| *attempt == id);
+                    let secret = match previous {
+                        Some((_, secret)) => secret,
+                        None => crypto::random()?,
+                    };
+                    self.join_attempt = Some((id, secret));
+                    Some((secret, previous.is_some()))
+                } else {
+                    None
+                };
+                let b = invite.join(claim, name.unwrap_or_else(|| "Device".into()))?;
                 created = Some(b.id);
+                joined = true;
                 Arc::make_mut(&mut next).books.push(b);
+            }
+            RevokeDevice { book_id, device_id } => {
+                Arc::make_mut(&mut next)
+                    .book_mut(book_id)?
+                    .connection
+                    .as_mut()
+                    .context("Notebook not paired")?
+                    .revoke(device_id)?;
             }
             Sync {
                 book_id,
@@ -904,6 +1088,7 @@ impl Engine {
                     title: current.title.clone(),
                     emoji: current.emoji.clone(),
                     body: current.body.clone(),
+                    variable_times: variables::retime(&current.body, &[(&current.body, &current.variable_times, entry.modified)], entry.modified),
                     media: updated_media,
                 });
                 let mut updated_entry =
@@ -932,6 +1117,7 @@ impl Engine {
                     title: current.title.clone(),
                     emoji: current.emoji.clone(),
                     body: current.body.clone(),
+                    variable_times: variables::retime(&current.body, &[(&current.body, &current.variable_times, entry.modified)], entry.modified),
                     media: updated_media,
                 });
                 let mut updated_entry =
@@ -973,6 +1159,7 @@ impl Engine {
                     title: current.title.clone(),
                     emoji: current.emoji.clone(),
                     body: current.body.clone(),
+                    variable_times: variables::retime(&current.body, &[(&current.body, &current.variable_times, entry.modified)], entry.modified),
                     media: updated_media,
                 });
                 let mut updated_entry =
@@ -996,6 +1183,23 @@ impl Engine {
                 let anchor = dates_nlp::anchor_date(anchor_date.as_deref(), anchor_ms);
                 let tagged = dates_nlp::apply_date_tags(&text, anchor, is_long);
                 return Ok(json!({ "text": tagged }));
+            }
+            DateSuggestions { text, anchor_date } => {
+                let anchor = dates_nlp::anchor_date(Some(&anchor_date), None);
+                let mut last_byte = 0;
+                let mut last_offset = 0;
+                let matches: Vec<_> = dates_nlp::date_suggestions(&text, anchor)
+                    .into_iter()
+                    .map(|(range, tag)| {
+                        // React Native selection offsets are UTF-16 code units.
+                        let start = last_offset + text[last_byte..range.start].encode_utf16().count();
+                        let end = start + text[range.clone()].encode_utf16().count();
+                        last_byte = range.end;
+                        last_offset = end;
+                        json!({ "start": start, "end": end, "tag": tag })
+                    })
+                    .collect();
+                return Ok(json!({ "matches": matches }));
             }
         }
         let next = {
@@ -1032,6 +1236,13 @@ impl Engine {
                 .iter()
                 .any(|b| b.connection.as_ref().and_then(Connection::address) == Some(*addr))
         });
-        self.snapshot(&next, created, base, inherited)
+        if joined {
+            self.join_attempt = None;
+        }
+        let mut snapshot = self.snapshot(&next, created, base, inherited)?;
+        if let Some(invitation) = invitation {
+            snapshot["invitation"] = json!(invitation);
+        }
+        Ok(snapshot)
     }
 }

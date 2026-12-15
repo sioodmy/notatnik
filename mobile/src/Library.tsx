@@ -5,6 +5,7 @@ import { execute } from './native';
 import type { Book, Mutate, Note, Settings, Snapshot } from './model';
 import { Paragraph } from './NoteView';
 import { mediaPattern } from './text';
+import { ThemeGallery } from './ThemeGallery';
 import { Action, Button, Field, Group, Icon, Row, Segments, Sheet, Txt, styles, useUI } from './ui';
 
 export type Panel =
@@ -45,7 +46,7 @@ export function Library({ data, bookId, select, navigate, close }: {
       <Row icon="add-circle-outline" label={t('Nowy notatnik', 'New notebook')} color={c.accent} onPress={() => navigate({ kind: 'create' })} />
     </Group>
     <Group title={t('Na tym urządzeniu', 'This device')}>
-      <Row icon="link-outline" label={t('Dołącz z zaproszeniem', 'Join with invitation')} onPress={() => navigate({ kind: 'join' })} />
+      <Row icon="qr-code-outline" label={t('Dołącz do notatnika', 'Join notebook')} onPress={() => navigate({ kind: 'join' })} />
       <Row icon="settings-outline" label={t('Ustawienia', 'Settings')} onPress={() => navigate({ kind: 'settings' })} />
     </Group>
   </Sheet>;
@@ -129,21 +130,25 @@ export function NoteMenu({ original, book, note, mutate, close, navigate, open, 
 }
 
 export function SettingsSheet({ mutate, close }: { mutate: Mutate; close: () => void }) {
-  const { language, theme, sleepDays, audioCleanupDays = 0, audioCleanupMinMb = 5, t } = useUI();
+  const { c, family, dark, language, theme, sleepDays, audioCleanupDays = 0, audioCleanupMinMb = 5, t } = useUI();
   const [busy, setBusy] = useState(false);
+  const [choosingTheme, setChoosingTheme] = useState(false);
   async function update(changes: Partial<Settings>) {
     if (busy) return;
     setBusy(true);
-    await mutate({
-      op: 'settings',
-      language,
-      theme,
-      sleepDays,
-      audioCleanupDays,
-      audioCleanupMinMb,
-      ...changes,
-    });
-    setBusy(false);
+    try {
+      await mutate({
+        op: 'settings',
+        language,
+        theme,
+        sleepDays,
+        audioCleanupDays,
+        audioCleanupMinMb,
+        ...changes,
+      });
+    } finally {
+      setBusy(false);
+    }
   }
   async function backup(importing: boolean) {
     if (busy) return;
@@ -165,11 +170,14 @@ export function SettingsSheet({ mutate, close }: { mutate: Mutate; close: () => 
       setBusy(false);
     }
   }
+  if (choosingTheme) return <ThemeGallery back={() => setChoosingTheme(false)} close={close} busy={busy}
+    choose={next => { if (next !== theme) void update({ theme: next }); }} />;
+  const variant = dark ? t('Ciemny', 'Dark') : t('Jasny', 'Light');
   return <Sheet title={t('Ustawienia', 'Settings')} close={close}>
-    <Group title={t('Wygląd', 'Appearance')}>
-      <Segments<Settings['theme']> items={[['light', t('Jasny', 'Light')], ['dark', t('Ciemny', 'Dark')], ['rose', t('Różany', 'Rose')]]}
-        value={theme} onChange={theme => update({ theme })} />
-    </Group>
+    <View style={{ backgroundColor: c.wash, borderRadius: 14, paddingHorizontal: 12 }}>
+      <Row icon="color-palette-outline" label={t('Motywy', 'Themes')} color={c.accent}
+        detail={`${t(family.pl, family.en)} · ${variant}`} onPress={() => setChoosingTheme(true)} />
+    </View>
     <Group title={t('Język', 'Language')}>
       <Segments<Settings['language']> items={[['pl', 'Polski'], ['en', 'English']]} value={language} onChange={language => update({ language })} />
     </Group>

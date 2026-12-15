@@ -13,7 +13,7 @@ use super::markers::{
 };
 use super::math_render::{
     MATH_RENDER_VERSION, MathEvalResult, decode_data_url_to_render_image, formula_card_data_url,
-    run_math_engine_scoped,
+    run_math_engine_scoped, supports_ocr_tex,
 };
 use super::model::{
     EraserMode, FontKind, NibKind, PAGE_HEIGHT, PaperStyle, PointF, RectF, SHEET_WIDTH, SceneFile,
@@ -29,7 +29,7 @@ use super::pdf_drawer::{
     NotePdfRef, PdfDrawerState, PdfWorkReq, PdfWorkRes, decode_note_pdf, parse_pdf_bytes,
     start_pdf_worker,
 };
-use super::tablet::TabletMonitor;
+use super::tablet::{TabletMonitor, TabletSample};
 use crate::store;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{prelude::*, *};
@@ -124,6 +124,14 @@ impl ViewportTransform {
             size(px(r.width() * self.zoom), px(r.height() * self.zoom)),
         )
     }
+
+    fn paper_clip(&self) -> Bounds<Pixels> {
+        let paper_x = px(self.paper_origin_x());
+        self.stage_bounds.intersect(&Bounds::new(
+            point(paper_x, self.stage_bounds.top()),
+            size(px(SHEET_WIDTH * self.zoom), self.stage_bounds.size.height),
+        ))
+    }
 }
 
 pub enum DragInteraction {
@@ -148,7 +156,6 @@ pub enum DragInteraction {
     Lasso {
         points: Vec<PointF>,
         captured: Vec<String>,
-        motes: Vec<(PointF, f32)>,
     },
     Erase {
         scene_pts: Vec<PointF>,
@@ -231,6 +238,15 @@ pub struct ActiveOcrScan {
     pub pending: Option<(String, Vec<String>)>,
 }
 
+const OCR_REVEAL_DURATION: Duration = Duration::from_millis(340);
+
+struct OcrReveal {
+    started: Option<Instant>,
+    bounds: RectF,
+    strokes: Vec<SheetElement>,
+    result_ids: HashSet<String>,
+}
+
 pub struct CanvasEditor {
     pub focus_handle: FocusHandle,
     pub read_only: bool,
@@ -268,6 +284,7 @@ pub struct CanvasEditor {
     // Pointer & Selection
     pub interaction: Option<DragInteraction>,
     pub hover_scene: Option<PointF>,
+    hover_tablet: TabletSample,
     pub selected_ids: HashSet<String>,
     pub clipboard_elements: Vec<(SheetElement, Option<SceneFile>)>,
 
@@ -295,10 +312,11 @@ pub struct CanvasEditor {
     pub ocr_state: OcrBackendState,
     pub ocr_seq: u64,
     pub active_scan: Option<ActiveOcrScan>,
+    ocr_reveal: Option<OcrReveal>,
     pub ocr_toast: Option<OcrToast>,
 
     // Caches & Async
-    pub image_cache: HashMap<String, (Arc<RenderImage>, f32, f32)>,
+    image_cache: SheetImages,
     pub page_jpeg_cache: HashMap<u32, (u64, Vec<u8>)>,
     pub math_debounce_seq: u64,
     pub last_saved_sig: u64,
@@ -312,6 +330,55 @@ impl EventEmitter<SheetEvent> for CanvasEditor {}
 impl Focusable for CanvasEditor {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[derive(Default)]
+struct SheetImages(HashMap<String, Option<Arc<RenderImage>>>);
+
+impl SheetImages {
+    fn prepare(&mut self, scene: &SheetScene) {
+        for id in scene
+            .elements
+            .iter()
+            .filter(|element| !element.is_deleted)
+            .filter_map(|element| element.file_id.as_ref())
+        {
+            if !self.0.contains_key(id)
+                && let Some(file) = scene.files.get(id)
+            {
+                let image =
+                    decode_data_url_to_render_image(&file.data_url).map(|(image, _, _)| image);
+                self.0.insert(id.clone(), image);
+            }
+        }
+    }
+}
+
+pub(super) struct PreparedSheet {
+    scene: SheetScene,
+    marker_tree: MarkerTree,
+    image_cache: SheetImages,
+    signature: u64,
+}
+
+impl PreparedSheet {
+    pub fn from_attachment(title: &str, data: Option<&str>) -> Self {
+        let mut scene: SheetScene = data
+            .and_then(|data| STANDARD.decode(data.as_bytes()).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        scene.elements.retain(|element| !element.is_deleted);
+        let marker_tree = build_marker_tree(&scene.markers);
+        let signature = scene_signature(title, &scene);
+        let mut image_cache = SheetImages::default();
+        image_cache.prepare(&scene);
+        Self {
+            scene,
+            marker_tree,
+            image_cache,
+            signature,
+        }
     }
 }
 
@@ -357,9 +424,9 @@ fn now_millis() -> u64 {
 
 impl CanvasEditor {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(super) fn new(
         title: String,
-        mut scene: SheetScene,
+        prepared: PreparedSheet,
         byte_limit: usize,
         read_only: bool,
         note_pdfs: Vec<NotePdfRef>,
@@ -368,8 +435,12 @@ impl CanvasEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        scene.elements.retain(|e| !e.is_deleted);
-        let marker_tree = build_marker_tree(&scene.markers);
+        let PreparedSheet {
+            scene,
+            marker_tree,
+            image_cache,
+            signature,
+        } = prepared;
         let start_y = focus_marker_id
             .as_deref()
             .and_then(|id| marker_tree.by_id.get(id))
@@ -451,7 +522,6 @@ impl CanvasEditor {
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let init_sig = scene_signature(&title, &scene);
         let flash_marker = focus_marker_id.map(|id| (id, Instant::now()));
 
         let mut this = Self {
@@ -479,7 +549,7 @@ impl CanvasEditor {
             nib: NibKind::Pen,
             pen_color: "#262423".into(),
             pen_width: 2.0,
-            highlight_color: "#ebc242".into(),
+            highlight_color: "#b4bff5".into(),
             shape_fill: "transparent".into(),
             shape_style: StrokeStyle::Solid,
             stabilizer: StabilizerLevel::Light,
@@ -489,6 +559,7 @@ impl CanvasEditor {
             eraser_ink_only: true,
             interaction: None,
             hover_scene: None,
+            hover_tablet: TabletSample::default(),
             selected_ids: HashSet::new(),
             clipboard_elements: Vec::new(),
             inline_math: None,
@@ -512,17 +583,17 @@ impl CanvasEditor {
             ocr_state: OcrBackendState::default(),
             ocr_seq: 0,
             active_scan: None,
+            ocr_reveal: None,
             ocr_toast: None,
-            image_cache: HashMap::new(),
+            image_cache,
             page_jpeg_cache: HashMap::new(),
             math_debounce_seq: 0,
-            last_saved_sig: init_sig,
+            last_saved_sig: signature,
             status_banner: None,
             hold_snap_seq: 0,
             stroke_epoch: Instant::now(),
         };
         let _ = TabletMonitor::global();
-        this.rebuild_marker_tree();
         if !this.read_only
             && this.scene.elements.iter().any(|el| {
                 !el.is_deleted
@@ -586,6 +657,7 @@ impl CanvasEditor {
             self.history
                 .undo(&self.scene.elements, &self.scene.markers, self.scene.paper)
         {
+            self.ocr_reveal = None;
             self.scene.elements = snap.elements;
             self.scene.markers = snap.markers;
             self.scene.paper = snap.paper;
@@ -1247,7 +1319,7 @@ impl CanvasEditor {
                 created: now_millis(),
             },
         );
-        self.image_cache.remove(&file_id);
+        self.image_cache.0.remove(&file_id);
         let sig = serde_json::to_string(val).unwrap_or_default();
         let mut custom = json!({
             "formula": source,
@@ -1328,13 +1400,20 @@ impl CanvasEditor {
                     }
                     let mut changed = false;
                     for ((ids, formulas), vals) in batches.into_iter().zip(val_groups) {
-                        for ((id, src), val) in ids.into_iter().zip(formulas).zip(vals) {
-                            let sig = serde_json::to_string(&val).unwrap_or_default();
+                        for ((id, src), mut val) in ids.into_iter().zip(formulas).zip(vals) {
                             let Some(el) = s.scene.elements.iter_mut().find(|e| {
                                 !e.is_deleted && e.id == id && e.formula() == Some(src.as_str())
                             }) else {
                                 continue;
                             };
+                            if let Some(ocr) = el.custom_data.as_ref().and_then(|c| c.get("ocr"))
+                                && ocr.get("sourceFormula").and_then(|v| v.as_str())
+                                    == Some(src.as_str())
+                                && let Some(latex) = ocr.get("sourceLatex").and_then(|v| v.as_str())
+                            {
+                                val.input_latex = Some(latex.to_owned());
+                            }
+                            let sig = serde_json::to_string(&val).unwrap_or_default();
                             let cur_sig = el
                                 .custom_data
                                 .as_ref()
@@ -1445,11 +1524,13 @@ impl CanvasEditor {
         }
         self.ensure_ocr_ready(w, cx);
 
-        let strokes: Vec<&SheetElement> = self
+        let ids: HashSet<&str> = stroke_ids.iter().map(String::as_str).collect();
+        let strokes: Vec<SheetElement> = self
             .scene
             .elements
             .iter()
-            .filter(|e| !e.is_deleted && stroke_ids.contains(&e.id))
+            .filter(|e| !e.is_deleted && ids.contains(e.id.as_str()))
+            .cloned()
             .collect();
         if strokes.is_empty() {
             return;
@@ -1463,11 +1544,6 @@ impl CanvasEditor {
             });
         }
         let Some(cluster_bounds) = bounds else { return };
-        let Some(png_b64) = rasterize_strokes_for_ocr(&strokes) else {
-            return;
-        };
-        let color = dominant_stroke_color(&strokes);
-
         let existing_formulas = existing_formulas_above_in_scope(
             &self.scene.elements,
             &self.scene.markers,
@@ -1480,31 +1556,63 @@ impl CanvasEditor {
 
         self.ocr_seq = self.ocr_seq.wrapping_add(1);
         let job_id = format!("ocr-{}", self.ocr_seq);
-        let ready_now = self.ocr_state.status == "ready" || self.ocr_state.status == "standby";
-        if ready_now {
-            self.active_scan = Some(ActiveOcrScan {
-                job_id: job_id.clone(),
-                stroke_ids,
-                bounds: cluster_bounds,
-                started: Instant::now(),
-                color,
-                pending: None,
+        self.ocr_toast = None;
+        self.active_scan = Some(ActiveOcrScan {
+            job_id: job_id.clone(),
+            stroke_ids,
+            bounds: cluster_bounds,
+            started: Instant::now(),
+            color: String::new(),
+            pending: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let (png, color) = cx
+                .background_executor()
+                .spawn(async move {
+                    let strokes: Vec<&SheetElement> = strokes.iter().collect();
+                    (
+                        rasterize_strokes_for_ocr(&strokes),
+                        dominant_stroke_color(&strokes),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                let Some(scan) = s.active_scan.as_mut().filter(|scan| scan.job_id == job_id) else {
+                    return;
+                };
+                if let Some(png) = png {
+                    scan.color = color;
+                    scan.pending = Some((png, existing_formulas));
+                    s.submit_ocr_crop(cx);
+                } else {
+                    s.active_scan = None;
+                    s.show_ocr_toast("Błąd OCR", "Nie udało się przygotować pisma", true, cx);
+                }
+                cx.notify();
             });
-            if let Err(err) = self.ocr.recognize(&job_id, &png_b64, &existing_formulas) {
-                self.active_scan = None;
-                self.show_ocr_toast("Błąd OCR", err, true, cx);
-            }
-        } else {
-            self.active_scan = Some(ActiveOcrScan {
-                job_id,
-                stroke_ids,
-                bounds: cluster_bounds,
-                started: Instant::now(),
-                color,
-                pending: Some((png_b64, existing_formulas)),
-            });
-        }
+        })
+        .detach();
         cx.notify();
+    }
+
+    fn submit_ocr_crop(&mut self, cx: &mut Context<Self>) {
+        let Some(scan) = self.active_scan.as_mut() else {
+            return;
+        };
+        let error = match self.ocr_state.status.as_str() {
+            "ready" | "standby" => {
+                let Some((png, formulas)) = scan.pending.take() else {
+                    return;
+                };
+                self.ocr.recognize(&scan.job_id, &png, &formulas).err()
+            }
+            "error" => Some(self.ocr_state.error.clone()),
+            _ => None,
+        };
+        if let Some(error) = error {
+            self.active_scan = None;
+            self.show_ocr_toast("Błąd OCR", error, true, cx);
+        }
     }
 
     fn show_ocr_toast(
@@ -1537,32 +1645,19 @@ impl CanvasEditor {
         match ev {
             OcrWorkerEvent::State(st) => {
                 self.ocr_state = st;
-                if self.ocr_state.status == "ready"
-                    && let Some(scan) = self.active_scan.as_mut()
-                    && let Some((png_b64, existing_formulas)) = scan.pending.take()
-                {
-                    let jid = scan.job_id.clone();
-                    if let Err(err) = self.ocr.recognize(&jid, &png_b64, &existing_formulas) {
-                        self.active_scan = None;
-                        self.show_ocr_toast("Błąd OCR", err, true, cx);
-                    }
-                } else if self.ocr_state.status == "error"
-                    && self
-                        .active_scan
-                        .as_ref()
-                        .is_some_and(|s| s.pending.is_some())
-                {
-                    self.active_scan = None;
-                    let err = self.ocr_state.error.clone();
-                    self.show_ocr_toast("Błąd OCR", err, true, cx);
-                }
+                self.submit_ocr_crop(cx);
                 cx.notify();
             }
             OcrWorkerEvent::Result(res) => {
-                let Some(scan) = self.active_scan.take() else {
+                if self
+                    .active_scan
+                    .as_ref()
+                    .is_none_or(|scan| scan.job_id != res.job_id)
+                {
                     return;
-                };
-                if scan.job_id != res.job_id || res.cancelled {
+                }
+                let scan = self.active_scan.take().unwrap();
+                if res.cancelled {
                     cx.notify();
                     return;
                 }
@@ -1576,8 +1671,12 @@ impl CanvasEditor {
                     cx.notify();
                     return;
                 }
-                if res.items.is_empty() {
-                    let label = if res.decision == "unrecognized_math" {
+                if res.items.is_empty()
+                    || res.items.iter().any(|item| {
+                        item.kind == "latex" && !supports_ocr_tex(&item.source_latex)
+                    })
+                {
+                    let label = if matches!(res.decision.as_str(), "math" | "unrecognized_math") {
                         "Nie udało się odczytać wzoru"
                     } else {
                         "Nie rozpoznano tekstu"
@@ -1611,7 +1710,12 @@ impl CanvasEditor {
                     text_lines_total.max(res.items.len()),
                 );
 
-                // Commit atomically so one Ctrl+Z restores every circled stroke!
+                let previous_strokes = if cx.reduce_motion() {
+                    Vec::new()
+                } else {
+                    source_strokes.into_iter().cloned().collect()
+                };
+                // Commit atomically so one Ctrl+Z restores every circled stroke.
                 self.push_history();
                 let id_set: HashSet<&str> = scan.stroke_ids.iter().map(String::as_str).collect();
                 self.scene
@@ -1621,11 +1725,22 @@ impl CanvasEditor {
                 let mut cursor_y = scan.bounds.top;
                 let mut created_ids = Vec::new();
                 let mut math_count = 0usize;
+                let mut transcribed = false;
                 let mut first_summary = String::new();
 
                 for item in res.items {
-                    if item.kind == "math" && !item.formula.is_empty() {
-                        let val = item.computed.unwrap_or_default();
+                    if (item.kind == "math" && !item.formula.is_empty()) || item.kind == "latex" {
+                        let latex_only = item.kind == "latex";
+                        let mut val = item.computed.unwrap_or_default();
+                        let source_latex =
+                            supports_ocr_tex(&item.source_latex).then_some(item.source_latex);
+                        if let Some(latex) = &source_latex {
+                            val.input_latex = Some(latex.clone());
+                        }
+                        if latex_only {
+                            // Typeset the recognized expression even if it cannot be evaluated.
+                            val.is_definition = Some(true);
+                        }
                         let (data_url, raw_w, raw_h) = formula_card_data_url(&item.formula, &val);
                         let card_scale = (est_font_size / 24.0).clamp(0.88, 1.75);
                         let w = (raw_w * card_scale).round();
@@ -1645,18 +1760,28 @@ impl CanvasEditor {
                         el.width = w;
                         el.height = h;
                         el.file_id = Some(file_id);
-                        el.custom_data = Some(json!({
-                            "formula": item.formula,
-                            "renderedSource": item.formula,
-                            "renderVersion": MATH_RENDER_VERSION,
-                            "signature": sig,
-                            "cardScale": card_scale,
-                            "ocr": {"kind": "math", "rawText": res.raw_text},
-                        }));
+                        let mut meta = json!({"kind": item.kind, "rawText": res.raw_text});
+                        if let Some(latex) = source_latex {
+                            meta["sourceLatex"] = json!(latex);
+                            meta["sourceFormula"] = json!(item.formula);
+                        }
+                        if latex_only {
+                            el.custom_data = Some(json!({"ocr": meta}));
+                            transcribed = true;
+                        } else {
+                            el.custom_data = Some(json!({
+                                "formula": item.formula,
+                                "renderedSource": item.formula,
+                                "renderVersion": MATH_RENDER_VERSION,
+                                "signature": sig,
+                                "cardScale": card_scale,
+                                "ocr": meta,
+                            }));
+                            math_count += 1;
+                        }
                         created_ids.push(el.id.clone());
                         self.scene.elements.push(el);
                         cursor_y += h + 10.0;
-                        math_count += 1;
                     } else if item.kind == "text" && !item.text.trim().is_empty() {
                         let text = item.text.trim().to_owned();
                         if first_summary.is_empty() {
@@ -1681,6 +1806,13 @@ impl CanvasEditor {
                 }
 
                 self.selected_ids = created_ids.into_iter().collect();
+                self.ocr_reveal = (!previous_strokes.is_empty() && !self.selected_ids.is_empty())
+                    .then(|| OcrReveal {
+                        started: None,
+                        bounds: scan.bounds,
+                        strokes: previous_strokes,
+                        result_ids: self.selected_ids.clone(),
+                    });
                 if math_count > 0 {
                     self.schedule_math_recalc(cx);
                     let lbl = if math_count > 1 {
@@ -1689,6 +1821,8 @@ impl CanvasEditor {
                         "Obliczono wzór".into()
                     };
                     self.show_ocr_toast(lbl, first_summary, false, cx);
+                } else if transcribed {
+                    self.show_ocr_toast("Przepisano wzór", first_summary, false, cx);
                 } else {
                     self.show_ocr_toast("Zamieniono na tekst", first_summary, false, cx);
                 }
@@ -2149,6 +2283,7 @@ impl CanvasEditor {
         self.push_history();
         self.scene.elements.clear();
         self.selected_ids.clear();
+        self.ocr_reveal = None;
         cx.notify();
     }
 
@@ -2485,7 +2620,6 @@ impl CanvasEditor {
                 self.interaction = Some(DragInteraction::Lasso {
                     points: vec![scene_pt],
                     captured: Vec::new(),
-                    motes: Vec::new(),
                 });
                 cx.notify();
             }
@@ -2609,6 +2743,8 @@ impl CanvasEditor {
         cx.emit(SheetEvent::Activity);
         let scene_pt = self.viewport().window_to_scene(e.position);
         self.hover_scene = Some(scene_pt);
+        let tablet = TabletMonitor::global().sample();
+        self.hover_tablet = tablet;
 
         let Some(mut inter) = self.interaction.take() else {
             if matches!(
@@ -2662,7 +2798,6 @@ impl CanvasEditor {
                 ..
             } => {
                 let t = self.stroke_time_ms();
-                let tablet = TabletMonitor::global().sample();
                 let hw_pressure = tablet.pressure;
                 if hw_pressure.is_some() {
                     *has_hw_pressure = true;
@@ -2744,28 +2879,13 @@ impl CanvasEditor {
                     }
                 }
             }
-            DragInteraction::Lasso {
-                points,
-                captured,
-                motes,
-            } => {
+            DragInteraction::Lasso { points, captured } => {
                 if points
                     .last()
                     .is_none_or(|p| (p.x - scene_pt.x).hypot(p.y - scene_pt.y) >= 4.0)
                 {
                     points.push(scene_pt);
                     *captured = lasso_capture_strokes(&self.scene.elements, points);
-                    let m_idx = motes.len();
-                    motes.push((
-                        PointF::new(
-                            scene_pt.x + ((m_idx % 5) as f32 - 2.0) * 1.4,
-                            scene_pt.y + ((m_idx % 3) as f32 - 1.0) * 1.4,
-                        ),
-                        1.0,
-                    ));
-                    if motes.len() > 14 {
-                        motes.remove(0);
-                    }
                 }
             }
             DragInteraction::Erase {
@@ -3706,29 +3826,26 @@ impl CanvasEditor {
     // GPU Canvas Element
     // -----------------------------------------------------------------------
 
-    pub fn render_canvas_stage(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub fn render_canvas_stage(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let entity = cx.entity().clone();
 
-        // Ensure image_cache holds decoded RenderImages for all visible image/math elements
-        let needed_fids: Vec<(String, String)> = self
-            .scene
-            .elements
-            .iter()
-            .filter(|e| !e.is_deleted)
-            .filter_map(|e| e.file_id.as_ref())
-            .filter(|fid| !self.image_cache.contains_key(*fid))
-            .filter_map(|fid| {
-                self.scene
-                    .files
-                    .get(fid)
-                    .map(|f| (fid.clone(), f.data_url.clone()))
-            })
-            .collect();
-        for (fid, data_url) in needed_fids {
-            if let Some(decoded) = decode_data_url_to_render_image(&data_url) {
-                self.image_cache.insert(fid, decoded);
-            }
+        self.image_cache.prepare(&self.scene);
+
+        if self.ocr_reveal.as_ref().is_some_and(|reveal| {
+            cx.reduce_motion()
+                || reveal
+                    .started
+                    .is_some_and(|start| start.elapsed() >= OCR_REVEAL_DURATION)
+        }) {
+            self.ocr_reveal = None;
         }
+        let fade = self.ocr_reveal.as_mut().map(|reveal| {
+            w.request_animation_frame();
+            let started = reveal.started.get_or_insert_with(Instant::now);
+            let t = (started.elapsed().as_secs_f32() / OCR_REVEAL_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        });
 
         let view_state = entity.clone();
         let canvas_el = canvas(
@@ -3825,7 +3942,50 @@ impl CanvasEditor {
             .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| s.handle_stage_scroll(e, cx)))
             .on_pinch(cx.listener(|s, e: &PinchEvent, _, cx| s.handle_stage_pinch(e, cx)))
             .child(canvas_el)
+            .when_some(fade, |stage, opacity| {
+                stage
+                    .child(Self::render_ocr_layer(cx, true, 1.0 - opacity))
+                    .child(Self::render_ocr_layer(cx, false, opacity))
+            })
             .children(self.render_canvas_overlays(cx))
+    }
+
+    fn render_ocr_layer(cx: &Context<Self>, outgoing: bool, opacity: f32) -> Div {
+        let view = cx.entity().clone();
+        div().absolute().inset_0().opacity(opacity).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    view.update(cx, |s, cx| {
+                        let Some(reveal) = &s.ocr_reveal else { return };
+                        let vp = ViewportTransform {
+                            stage_bounds: bounds,
+                            ..s.viewport()
+                        };
+                        window.with_content_mask(
+                            Some(ContentMask {
+                                bounds: vp.paper_clip(),
+                            }),
+                            |window| {
+                                let elements = if outgoing {
+                                    &reveal.strokes
+                                } else {
+                                    &s.scene.elements
+                                };
+                                for el in elements {
+                                    if outgoing
+                                        || (!el.is_deleted && reveal.result_ids.contains(&el.id))
+                                    {
+                                        s.paint_element(el, &vp, false, false, window, cx);
+                                    }
+                                }
+                            },
+                        );
+                    });
+                },
+            )
+            .size_full(),
+        )
     }
 
     fn paint_canvas(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -3861,16 +4021,28 @@ impl CanvasEditor {
             });
             window.paint_quad(fill(paper_rect, rgb(0xfffefa)));
 
-            // Clip drawing strictly to the A4 paper width horizontally
-            let clip_paper = Bounds::new(
-                point(px(paper_x).max(bounds.left()), bounds.top()),
-                size(
-                    px(paper_w).min(bounds.right() - px(paper_x).max(bounds.left())),
-                    bounds.size.height,
-                ),
-            );
+            let clip_paper = vp.paper_clip();
             window.with_content_mask(Some(ContentMask { bounds: clip_paper }), |window| {
                 self.paint_paper_pattern(&vp, bounds, window, cx);
+
+                if let Some(scan) = &self.active_scan {
+                    let t = (scan.started.elapsed().as_secs_f32() / 0.46).min(1.0);
+                    let intensity = if cx.reduce_motion() {
+                        0.70
+                    } else {
+                        if t < 1.0 {
+                            window.request_animation_frame();
+                        }
+                        0.70 * (1.0 - (1.0 - t).powi(3)) + 0.30 * (std::f32::consts::PI * t).sin()
+                    };
+                    Self::paint_ocr_glow(scan.bounds, &vp, intensity, window);
+                } else if let Some(reveal) = &self.ocr_reveal
+                    && let Some(started) = reveal.started
+                {
+                    let t = (started.elapsed().as_secs_f32() / OCR_REVEAL_DURATION.as_secs_f32())
+                        .min(1.0);
+                    Self::paint_ocr_glow(reveal.bounds, &vp, (1.0 - t).powi(2), window);
+                }
 
                 let view_top = vp.window_to_scene(bounds.origin).y - 80.0;
                 let view_bot = vp.window_to_scene(bounds.bottom_left()).y + 80.0;
@@ -3921,7 +4093,12 @@ impl CanvasEditor {
                 };
 
                 for el in &self.scene.elements {
-                    if el.is_deleted {
+                    if el.is_deleted
+                        || self
+                            .ocr_reveal
+                            .as_ref()
+                            .is_some_and(|reveal| reveal.result_ids.contains(&el.id))
+                    {
                         continue;
                     }
                     let b = element_bounds(el);
@@ -3936,31 +4113,9 @@ impl CanvasEditor {
                 // Live interaction previews
                 self.paint_live_interaction(&vp, window);
 
-                // Active OCR shimmer scan
-                if let Some(scan) = &self.active_scan {
-                    window.request_animation_frame();
-                    let t = (scan.started.elapsed().as_secs_f32() * 1.6) % 1.0;
-                    let pad_b = scan.bounds.expand(8.0);
-                    let tl = vp.scene_to_window(PointF::new(pad_b.left, pad_b.top));
-                    let br = vp.scene_to_window(PointF::new(pad_b.right, pad_b.bottom));
-                    let scan_bounds = Bounds::from_corners(tl, br);
-                    window.paint_quad(PaintQuad {
-                        bounds: scan_bounds,
-                        corner_radii: Corners::all(px(8.0)),
-                        background: rgba(0xb4463512).into(),
-                        border_widths: Edges::all(px(1.2)),
-                        border_color: rgba(0xb4463544).into(),
-                        border_style: BorderStyle::Solid,
-                    });
-                    let bar_x = tl.x + (br.x - tl.x) * t;
-                    window.paint_quad(fill(
-                        Bounds::new(point(bar_x - px(2.0), tl.y), size(px(4.0), br.y - tl.y)),
-                        rgba(0xb4463566),
-                    ));
-                }
-
                 // Selection box + 8 resize handles
                 if !self.selected_ids.is_empty()
+                    && self.ocr_reveal.is_none()
                     && !matches!(self.interaction, Some(DragInteraction::Marquee { .. }))
                 {
                     self.paint_selection_overlay(&vp, window);
@@ -3970,7 +4125,7 @@ impl CanvasEditor {
             // Custom Eraser / Pen Nib / Lasso hover cursor (with Wacom eraser-end auto feedback)
             if let Some(hp) = self.hover_scene {
                 let win_p = vp.scene_to_window(hp);
-                let tablet = TabletMonitor::global().sample();
+                let tablet = self.hover_tablet;
                 let stylus_eraser = tablet.is_eraser || tablet.barrel_primary;
                 if self.tool == ToolKind::Eraser
                     || (self.tool == ToolKind::Pen && stylus_eraser)
@@ -3981,7 +4136,7 @@ impl CanvasEditor {
                     add_circle_path(&mut pb, win_p, r);
                     if let Ok(path) = pb.build() {
                         let ring_col = if stylus_eraser {
-                            rgba(0xb44635c8)
+                            rgba(0x484f86c8)
                         } else {
                             rgba(0x504842b0)
                         };
@@ -4013,7 +4168,7 @@ impl CanvasEditor {
                     window.paint_quad(PaintQuad {
                         bounds: Bounds::centered_at(win_p, size(px(7.0), px(7.0))),
                         corner_radii: Corners::all(px(3.5)),
-                        background: rgba(0xb44635d0).into(),
+                        background: rgba(0x484f86d0).into(),
                         border_widths: Edges::all(px(1.2)),
                         border_color: rgb(0xfffefa).into(),
                         border_style: BorderStyle::Solid,
@@ -4021,6 +4176,39 @@ impl CanvasEditor {
                 }
             }
         });
+    }
+
+    fn paint_ocr_glow(bounds: RectF, vp: &ViewportTransform, intensity: f32, w: &mut Window) {
+        let region = bounds.expand(9.0 / vp.zoom);
+        let glow = Bounds::from_corners(
+            vp.scene_to_window(PointF::new(region.left, region.top)),
+            vp.scene_to_window(PointF::new(region.right, region.bottom)),
+        );
+        if !glow.dilate(px(16.0)).intersects(&vp.stage_bounds) {
+            return;
+        }
+        let corners = Corners::all(px(11.0));
+        w.paint_drop_shadows(
+            glow,
+            corners,
+            &[BoxShadow::new(
+                px(0.0),
+                px(0.0),
+                rgb(0x8e9ae9).opacity(0.28 * intensity).into(),
+            )
+            .blur_radius(px(15.0))],
+        );
+        w.paint_quad(
+            fill(
+                glow,
+                linear_gradient(
+                    125.0,
+                    linear_color_stop(rgb(0x96a6f1).opacity(0.26 * intensity), 0.0),
+                    linear_color_stop(rgb(0xc0adf0).opacity(0.13 * intensity), 1.0),
+                ),
+            )
+            .corner_radii(corners),
+        );
     }
 
     fn paint_paper_pattern(
@@ -4120,7 +4308,7 @@ impl CanvasEditor {
                 let vis_h = (f32::from(bounds.bottom()) - top_y).max(0.0);
                 window.paint_quad(fill(
                     Bounds::new(point(px(margin_x), px(top_y)), size(px(1.0), px(vis_h))),
-                    rgb(0xebd7d1),
+                    rgb(0xdbe1ef),
                 ));
             }
         }
@@ -4207,7 +4395,7 @@ impl CanvasEditor {
                     let mut glow = PathBuilder::stroke(px(5.0 * vp.zoom));
                     glow.add_polygon(&win_pts, true);
                     if let Ok(path) = glow.build() {
-                        window.paint_path(path, rgba(0xb446353a));
+                        window.paint_path(path, rgba(0x484f863a));
                     }
                 }
 
@@ -4394,7 +4582,7 @@ impl CanvasEditor {
             }
             "image" => {
                 if let Some(fid) = &el.file_id
-                    && let Some((render_img, _, _)) = self.image_cache.get(fid)
+                    && let Some(Some(render_img)) = self.image_cache.0.get(fid)
                 {
                     let tl = vp.scene_to_window(PointF::new(el.x, el.y));
                     let br = vp.scene_to_window(PointF::new(el.x + el.width, el.y + el.height));
@@ -4466,7 +4654,7 @@ impl CanvasEditor {
                     window.paint_path(path, col);
                 }
             }
-            DragInteraction::Lasso { points, motes, .. } => {
+            DragInteraction::Lasso { points, .. } => {
                 if points.len() >= 2 {
                     let win_pts: Vec<Point<Pixels>> =
                         points.iter().map(|&p| vp.scene_to_window(p)).collect();
@@ -4477,10 +4665,10 @@ impl CanvasEditor {
                             }));
                         fill_pb.add_polygon(&win_pts, true);
                         if let Ok(path) = fill_pb.build() {
-                            window.paint_path(path, rgba(0xb4463514));
+                            window.paint_path(path, rgba(0x484f8614));
                         }
                     }
-                    let mut pb = PathBuilder::stroke(px(1.8)).dash_array(&[px(5.0), px(4.0)]);
+                    let mut pb = PathBuilder::stroke(px(1.5));
                     pb.move_to(win_pts[0]);
                     for &p in &win_pts[1..] {
                         pb.line_to(p);
@@ -4489,37 +4677,18 @@ impl CanvasEditor {
                         pb.line_to(win_pts[0]);
                     }
                     if let Ok(path) = pb.build() {
-                        window.paint_path(path, rgba(0xb44635d8));
+                        window.paint_path(path, rgba(0x484f86d8));
                     }
                     if let Some(&tip) = win_pts.last() {
                         window.paint_quad(PaintQuad {
                             bounds: Bounds::centered_at(tip, size(px(8.0), px(8.0))),
                             corner_radii: Corners::all(px(4.0)),
-                            background: rgb(0xb44635).into(),
+                            background: rgb(0x484f86).into(),
                             border_widths: Edges::all(px(1.5)),
                             border_color: rgb(0xfffefa).into(),
                             border_style: BorderStyle::Solid,
                         });
                     }
-                }
-                for (i, (mp, _)) in motes.iter().enumerate() {
-                    let wp = vp.scene_to_window(*mp);
-                    let alpha = (i as f32 / motes.len().max(1) as f32) * 0.65;
-                    let sz = 2.0 + (i % 3) as f32 * 0.9;
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::centered_at(wp, size(px(sz * 2.0), px(sz * 2.0))),
-                        corner_radii: Corners::all(px(sz)),
-                        background: Rgba {
-                            r: 0.78,
-                            g: 0.42,
-                            b: 0.24,
-                            a: alpha,
-                        }
-                        .into(),
-                        border_widths: Edges::default(),
-                        border_color: transparent_black(),
-                        border_style: BorderStyle::Solid,
-                    });
                 }
             }
             DragInteraction::Erase {
@@ -4658,9 +4827,9 @@ impl CanvasEditor {
                 window.paint_quad(PaintQuad {
                     bounds: mb,
                     corner_radii: Corners::all(px(3.0)),
-                    background: rgba(0xb4463514).into(),
+                    background: rgba(0x484f8614).into(),
                     border_widths: Edges::all(px(1.2)),
-                    border_color: rgba(0xb44635aa).into(),
+                    border_color: rgba(0x484f86aa).into(),
                     border_style: BorderStyle::Solid,
                 });
             }
@@ -4672,7 +4841,7 @@ impl CanvasEditor {
                             point(x, vp.stage_bounds.top()),
                             size(px(1.0), vp.stage_bounds.size.height),
                         ),
-                        rgba(0xb4463566),
+                        rgba(0x484f8666),
                     ));
                 }
                 if let Some(sy) = snap_y {
@@ -4682,7 +4851,7 @@ impl CanvasEditor {
                             point(vp.stage_bounds.left(), y),
                             size(vp.stage_bounds.size.width, px(1.0)),
                         ),
-                        rgba(0xb4463566),
+                        rgba(0x484f8666),
                     ));
                 }
             }
@@ -4705,7 +4874,7 @@ impl CanvasEditor {
             corner_radii: Corners::all(px(4.0)),
             background: transparent_black().into(),
             border_widths: Edges::all(px(1.5)),
-            border_color: rgba(0xb44635b8).into(),
+            border_color: rgba(0x484f86b8).into(),
             border_style: BorderStyle::Solid,
         });
         for hp in handle_points(sb) {
@@ -4714,7 +4883,7 @@ impl CanvasEditor {
                 corner_radii: Corners::all(px(4.0)),
                 background: rgb(0xffffff).into(),
                 border_widths: Edges::all(px(1.5)),
-                border_color: rgb(0xb44635).into(),
+                border_color: rgb(0x484f86).into(),
                 border_style: BorderStyle::Solid,
             });
         }
@@ -5034,7 +5203,7 @@ mod tests {
         assert_eq!(global_batches[0].0.len(), 6);
 
         // 2. With markers at y=100 and y=380 -> 3 isolated sections: preamble, [100, 380), [380, +inf)
-        let (m1, markers) = create_marker(&[], "Zadanie 1", None, 100.0, 24.0, Some("#b44635"));
+        let (m1, markers) = create_marker(&[], "Zadanie 1", None, 100.0, 24.0, Some("#484f86"));
         let (_m2, markers) = create_marker(&markers, "Zadanie 2", Some(&m1.id), 380.0, 24.0, None);
 
         assert_eq!(

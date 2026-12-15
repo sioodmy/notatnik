@@ -28,7 +28,7 @@ pub struct EditSpan {
     new_end: usize,
 }
 impl EditSpan {
-    fn bounds(&self) -> (usize, usize, usize) {
+    pub(crate) fn bounds(&self) -> (usize, usize, usize) {
         (self.start, self.old_end, self.new_end)
     }
     pub fn between(base: &str, text: &str) -> Self {
@@ -103,6 +103,7 @@ impl Ancestor {
         local: &Content,
         remote: &Content,
         spans: Option<(&EditSpan, &EditSpan)>,
+        times: (u64, u64),
     ) -> Option<Content> {
         fn field(base: Hash, a: &str, b: &str) -> Option<String> {
             if a == b || hash(b.as_bytes()) == base {
@@ -129,6 +130,15 @@ impl Ancestor {
         Some(Content {
             title: field(self.title, &local.title, &remote.title)?,
             emoji: field(self.emoji, &local.emoji, &remote.emoji)?,
+            variable_times: if local.variable_times.is_empty() && remote.variable_times.is_empty() {
+                Vec::new()
+            } else {
+                crate::variables::retime(
+                    &body,
+                    &[(&local.body, &local.variable_times, times.0), (&remote.body, &remote.variable_times, times.1)],
+                    crate::archive::now(),
+                )
+            },
             body,
             media: media.clone(),
         })

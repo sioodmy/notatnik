@@ -3,7 +3,8 @@ import { FlatList, Pressable, StyleSheet, View } from 'react-native';
 import { advance, formatDate, monthDays, nextDates, today, type Rhythm, type Tag, type Unit } from './dates';
 import { execute } from './native';
 import type { Note, Occurrence } from './model';
-import { snippet } from './text';
+import { polishCountForm, snippet } from './text';
+import { extractTimesSkipping, splitTextByTimeMatches } from './timeNlp';
 import { Action, Button, Field, Icon, Segments, Sheet, Txt, dockClearance, pageInset, styles, useUI } from './ui';
 
 function Grid({ selected, visibleDay = selected, choose, browse = choose, marks }: {
@@ -39,24 +40,27 @@ function Grid({ selected, visibleDay = selected, choose, browse = choose, marks 
         const active = date === selected;
         return <Pressable key={col} onPress={() => choose(date)} accessibilityLabel={date} accessibilityRole="button"
           accessibilityState={{ selected: active }} style={[styles.grow, styles.center, { minHeight: 40, paddingBottom: marks ? 5 : 0 }]}>
-            <View style={[styles.center, { backgroundColor: active ? c.coral : date === now ? c.tint : 'transparent', minHeight: 36, minWidth: 36, borderRadius: 18 }]}>
-              <Txt style={{ color: active ? '#fff' : date === now ? c.accent : current ? c.ink : c.dim,
+            <View style={[styles.center, { backgroundColor: active ? c.accent : date === now ? c.tint : 'transparent', minHeight: 36, minWidth: 36, borderRadius: 18 }]}>
+              <Txt style={{ color: active ? c.paper : date === now ? c.accent : current ? c.ink : c.dim,
                 opacity: current || active || date === now ? 1 : 0.62, fontSize: 17, fontVariant: ['tabular-nums'],
                 fontWeight: active || date === now ? '600' : '400' }}>{+date.slice(-2)}</Txt>
             </View>
-            {marks?.has(date) && <View style={{ position: 'absolute', bottom: 0, width: 5, height: 5, borderRadius: 3, backgroundColor: c.coral }} />}
+            {marks?.has(date) && <View style={{ position: 'absolute', bottom: 0, width: 5, height: 5, borderRadius: 3, backgroundColor: c.accent }} />}
         </Pressable>;
       })}
     </View>)}
   </View>;
 }
 
-const presets: Rhythm[] = [
-  { every: 1, unit: 'd' }, { every: 3, unit: 'd' }, { every: 1, unit: 'w' },
-  { every: 2, unit: 'w' }, { every: 1, unit: 'm' },
+const presets: [Rhythm | undefined, Rhythm][] = [
+  [undefined, { every: 1, unit: 'd' }],
+  [{ every: 3, unit: 'd' }, { every: 1, unit: 'w' }],
+  [{ every: 2, unit: 'w' }, { every: 1, unit: 'm' }],
 ];
 
-export function DateSheet({ value, apply, close }: { value?: Tag; apply: (tag?: Tag) => void; close: () => void }) {
+export function DateSheet({ value, allowRemove = !!value, apply, close }: {
+  value?: Tag; allowRemove?: boolean; apply: (tag?: Tag) => void; close: () => void;
+}) {
   const { c, t, language } = useUI();
   const [date, setDate] = useState(value?.date ?? today());
   const [visibleDay, setVisibleDay] = useState(date);
@@ -67,23 +71,30 @@ export function DateSheet({ value, apply, close }: { value?: Tag; apply: (tag?: 
   const every = Math.min(365, Math.max(1, Number(input) || 1));
   const rhythm = repeat ? { every, unit } : undefined;
   const choose = (next: string) => { setDate(next); setVisibleDay(next); };
+  const returnToDate = () => setShowRepeat(false);
   const describe = (r?: Rhythm) => {
-    if (!r) return t('Jednorazowo', 'Once');
-    const few = new Intl.PluralRules('pl').select(r.every) === 'few';
+    if (!r) return t('Nie powtarzaj', 'Does not repeat');
+    if (r.every === 1) return {
+      d: t('Codziennie', 'Daily'),
+      w: t('Co tydzień', 'Weekly'),
+      m: t('Co miesiąc', 'Monthly'),
+    }[r.unit];
     const words = {
-      d: r.every === 1 ? 'dzień' : 'dni',
-      w: r.every === 1 ? 'tydzień' : few ? 'tygodnie' : 'tygodni',
-      m: r.every === 1 ? 'miesiąc' : few ? 'miesiące' : 'miesięcy',
+      d: 'dni',
+      w: polishCountForm(r.every, 'tydzień', 'tygodnie', 'tygodni'),
+      m: polishCountForm(r.every, 'miesiąc', 'miesiące', 'miesięcy'),
     };
-    const english = { d: 'day', w: 'week', m: 'month' }[r.unit];
-    return r.every === 1 ? t(`Co ${words[r.unit]}`, `Every ${english}`) : t(`Co ${r.every} ${words[r.unit]}`, `Every ${r.every} ${english}s`);
+    const english = { d: 'days', w: 'weeks', m: 'months' }[r.unit];
+    return t(`Co ${r.every} ${words[r.unit]}`, `Every ${r.every} ${english}`);
   };
-  return <Sheet title={showRepeat ? t('Powtarzaj', 'Repeat') : t('Data w tekście', 'Inline date')} close={close}
+  const upcoming = showRepeat && rhythm ? nextDates(date, rhythm, today()) : [];
+  return <Sheet title={showRepeat ? formatDate(date, language, { day: 'numeric', month: 'long', year: 'numeric' }) : t('Data w tekście', 'Inline date')}
+    back={showRepeat ? returnToDate : undefined} close={close}
     footer={<View style={[styles.row, { gap: 4, paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line }]}>
       <Button quiet={showRepeat} label={showRepeat ? t('Zmień datę', 'Change date') : t('Dzisiaj', 'Today')}
-        onPress={() => showRepeat ? setShowRepeat(false) : choose(today())} />
+        onPress={showRepeat ? returnToDate : () => choose(today())} style={{ paddingLeft: 0 }} />
       <View style={styles.grow} />
-      {value && !showRepeat && <Action icon="trash-outline" label={t('Usuń datę', 'Remove date')} color={c.dim} size={19} onPress={() => apply()} />}
+      {allowRemove && !showRepeat && <Action icon="trash-outline" label={t('Usuń datę', 'Remove date')} color={c.dim} size={19} onPress={() => apply()} />}
       <Button label={t('Gotowe', 'Done')} solid style={{ borderRadius: 10, paddingHorizontal: 23 }} onPress={() => apply({ date, rhythm })} />
     </View>}>
     {!showRepeat ? <>
@@ -96,24 +107,30 @@ export function DateSheet({ value, apply, close }: { value?: Tag; apply: (tag?: 
         <Icon name="chevron-forward" size={14} color={c.dim} />
       </Pressable>
     </> : <>
-      <View style={[styles.row, { gap: 8 }]}>
-        <Icon name="sync-outline" size={21} color={c.coral} />
-        <Txt style={styles.heading}>{describe(rhythm)}</Txt>
+      <View style={[styles.row, { gap: 8, marginBottom: 4 }]}>
+        <Icon name="sync-outline" size={22} color={c.accent} />
+        <Txt style={[styles.heading, styles.grow, { fontSize: 23 }]}>{describe(rhythm)}</Txt>
       </View>
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
-        {[undefined, ...presets].map((r, i) => {
-          const active = rhythm?.unit === r?.unit && rhythm?.every === r?.every;
-          return <View key={i} style={{ width: '50%', padding: 3 }}>
-            <Pressable accessibilityRole="button" accessibilityState={{ selected: active }}
-              onPress={() => { setRepeat(!!r); if (r) { setUnit(r.unit); setInput(String(r.every)); } }}
-              style={[styles.center, { minHeight: 44, paddingHorizontal: 5, borderRadius: 11, backgroundColor: active ? c.tint : c.wash }]}>
+      <View style={{ gap: 6 }}>
+        {presets.map((pair, row) => <View key={row} style={[styles.row, { gap: 6, alignItems: 'stretch' }]}>
+          {pair.map((r, col) => {
+            const active = rhythm?.unit === r?.unit && rhythm?.every === r?.every;
+            return <Pressable key={col} accessibilityRole="button" accessibilityState={{ selected: active }}
+              onPress={() => {
+                setRepeat(!!r);
+                setUnit(r?.unit ?? 'd');
+                setInput(String(r?.every ?? 1));
+              }}
+              style={({ pressed }) => [styles.grow, styles.center, { minHeight: 44, paddingHorizontal: 6, borderRadius: 11,
+                borderWidth: 1, borderColor: active ? `${c.accent}40` : 'transparent', backgroundColor: active ? c.tint : c.wash,
+                opacity: pressed ? 0.65 : 1 }]}>
               <Txt style={{ color: active ? c.accent : c.ink, fontWeight: '500', fontSize: 15, textAlign: 'center' }}>{describe(r)}</Txt>
-            </Pressable>
-          </View>;
-        })}
+            </Pressable>;
+          })}
+        </View>)}
       </View>
-      <View style={styles.row}>
-        <Txt style={styles.grow}>{t('Własny rytm', 'Custom interval')}</Txt>
+      <View style={[styles.row, { marginTop: 6 }]}>
+        <Txt style={styles.grow}>{t('Powtarzaj co:', 'Repeat every:')}</Txt>
         <View style={[styles.row, { gap: 0, backgroundColor: c.wash, borderRadius: 12 }]}>
           <Action icon="remove" label={t('Mniej', 'Decrease')} disabled={every <= 1} onPress={() => { setRepeat(true); setInput(String(every - 1)); }} />
           <Field keyboardType="number-pad" selectTextOnFocus accessibilityLabel={t('Odstęp 1–365', 'Interval 1–365')}
@@ -126,10 +143,16 @@ export function DateSheet({ value, apply, close }: { value?: Tag; apply: (tag?: 
           <Action icon="add" label={t('Więcej', 'Increase')} disabled={every >= 365} onPress={() => { setRepeat(true); setInput(String(every + 1)); }} />
         </View>
       </View>
-      <Segments<Unit> value={unit} onChange={next => { setUnit(next); setRepeat(true); }} items={[[ 'd', t('Dni', 'Days') ], [ 'w', t('Tygodnie', 'Weeks') ], [ 'm', t('Miesiące', 'Months') ]]} />
-      {rhythm && <Txt muted style={styles.small}>{t('Kolejne daty: ', 'Next dates: ')}
-        <Txt style={styles.small}>{nextDates(date, rhythm, today()).map(d => formatDate(d, language, { day: 'numeric', month: 'short', year: 'numeric' })).join('  ·  ')}</Txt>
-      </Txt>}
+      <Segments<Unit> value={rhythm?.unit ?? null} onChange={next => { setUnit(next); setRepeat(true); }} items={[[ 'd', t('Dni', 'Days') ], [ 'w', t('Tygodnie', 'Weeks') ], [ 'm', t('Miesiące', 'Months') ]]} />
+      <View style={{ minHeight: 48, paddingTop: 2, gap: 4 }}>
+        <Txt muted style={styles.small}>{!rhythm ? t('Tylko w wybranym dniu.', 'Only on the selected day.')
+          : upcoming.length ? t('Kolejne terminy', 'Next dates') : t('Brak kolejnych terminów.', 'No upcoming dates.')}</Txt>
+        {upcoming.length > 0 && <View style={[styles.row, { flexWrap: 'wrap', justifyContent: 'space-between', gap: 6 }]}>
+          {upcoming.map(d => <Txt key={d} style={{ fontSize: 14, fontWeight: '500' }}>
+            {formatDate(d, language, { day: 'numeric', month: 'short', ...(d.slice(0, 4) !== date.slice(0, 4) && { year: '2-digit' }) })}
+          </Txt>)}
+        </View>}
+      </View>
     </>}
   </Sheet>;
 }
@@ -173,9 +196,21 @@ export function Calendar({ notes, open }: { notes: Note[]; open: (note: Note, li
             <View style={[styles.row, { gap: 7 }]}>
               {!!note.emoji && <Txt style={{ fontSize: 18 }}>{note.emoji}</Txt>}
               <Txt numberOfLines={1} style={[styles.grow, { fontWeight: '600' }]}>{note.title || t('Bez tytułu', 'Untitled')}</Txt>
+              {!!e.timeLabel && <View style={[styles.row, { gap: 4, paddingHorizontal: 8, height: 22, borderRadius: 7, backgroundColor: c.tint }]}>
+                <Icon name="time-outline" size={12} color={c.accent} />
+                <Txt style={{ fontSize: 12.5, fontWeight: '700', color: c.accent, fontVariant: ['tabular-nums'] }}>{e.timeLabel}</Txt>
+              </View>}
               <Icon name="chevron-forward" size={14} color={c.dim} />
             </View>
-            {!!e.line && <Txt style={{ color: c.copy, lineHeight: 24 }}>{snippet(e.text, language, true)}</Txt>}
+            {!!e.line && (() => {
+              const text = snippet(e.text, language, true);
+              const matches = e.timeLabel ? extractTimesSkipping(text) : [];
+              const segs = splitTextByTimeMatches(text, 0, matches);
+              const timeBg = `${c.accent}2e`;
+              return <Txt style={{ color: c.copy, lineHeight: 24 }}>
+                {segs.map(seg => seg.highlighted ? <Txt key={seg.key} style={{ color: c.copy, backgroundColor: timeBg }}>{seg.text}</Txt> : seg.text)}
+              </Txt>;
+            })()}
           </Pressable>
         </View>;
     }} />;

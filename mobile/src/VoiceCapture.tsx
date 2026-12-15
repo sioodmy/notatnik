@@ -25,21 +25,20 @@ import { readAudio, removeCached } from './files';
 import type { Media } from './model';
 import { formatDuration } from './transcript';
 import { Icon, Txt, styles, useUI } from './ui';
-import { onWhisperStatus, transcribeDictation, type WhisperStatus } from './whisperRuntime';
+import { startLiveDictation } from './liveDictation';
+import { onWhisperStatus, type WhisperStatus } from './whisperRuntime';
 
-export type CaptureMode = 'voice' | 'dictate';
-type Phase = 'idle' | 'picker' | 'holding' | 'locked' | 'finishing' | 'transcribing';
+type Phase = 'idle' | 'picker' | 'holding' | 'locked' | 'finishing' | 'dictating' | 'finishingDictation';
 
 const HOLD_DELAY_MS = 145;
 const LOCK_DRAG_Y = 70;
-const MODE_LEFT_X = -24;
-const MODE_RIGHT_X = -4;
 const BAR_COUNT = 12;
 
 export type VoiceCaptureProps = {
   disabled?: boolean;
   limit: number;
-  onVoiceReady: (media: Media) => void;
+  onVoiceReady: (media: Media, recorded: boolean) => void;
+  onDictationStart: () => void;
   onDictationReady: (text: string) => void;
   onActiveChange?: (active: boolean) => void;
 };
@@ -48,8 +47,6 @@ export type VoiceCaptureProps = {
  * Apple-grade morphing microphone control for the mobile editor toolbar.
  * - Quick tap: morphs open a minimalist 2-option floating capsule (Voice Note / Dictation / Attach).
  * - Press & hold: immediately starts recording with sound-reactive waveform & floating orb.
- *   - Slide LEFT: switches to Dictation (speech -> text + auto date tags).
- *   - Slide RIGHT: switches back to Voice Note (compressed audio + transcript).
  *   - Slide UP into the floating Padlock: locks recording hands-free.
  *   - Release without lock: finishes immediately.
  */
@@ -57,11 +54,11 @@ export function useVoiceCapture({
   disabled,
   limit,
   onVoiceReady,
+  onDictationStart,
   onDictationReady,
   onActiveChange,
 }: VoiceCaptureProps) {
-  const { c, t, language, theme, reduced } = useUI();
-  const dark = theme === 'dark';
+  const { c, t, language, dark, reduced } = useUI();
   const dictateAccent = dark ? '#88a4ff' : '#4a66e0';
   const dictateTint = dark ? '#222a47' : '#edf1ff';
 
@@ -75,7 +72,6 @@ export function useVoiceCapture({
   const recState = useAudioRecorderState(recorder, 70);
 
   const [phase, setPhase] = useState<Phase>('idle');
-  const [mode, setMode] = useState<CaptureMode>('voice');
   const [paused, setPaused] = useState(false);
   const [bars, setBars] = useState<number[]>(() => new Array(BAR_COUNT).fill(0.12));
   const [whisper, setWhisper] = useState<WhisperStatus>({ kind: 'idle' });
@@ -84,7 +80,6 @@ export function useVoiceCapture({
   const [micFrame, setMicFrame] = useState({ x: 290, width: 40 });
 
   const phaseRef = useRef<Phase>('idle');
-  const modeRef = useRef<CaptureMode>('voice');
   const pausedRef = useRef(false);
   const disabledRef = useRef(!!disabled);
   disabledRef.current = !!disabled;
@@ -95,7 +90,7 @@ export function useVoiceCapture({
   const preparedRef = useRef(false);
   const startingRef = useRef(false);
   const cancelledStartRef = useRef(false);
-  const pendingFinishRef = useRef<{ cancel: boolean; mode: CaptureMode } | null>(null);
+  const pendingFinishRef = useRef<boolean | null>(null);
   const finishingRef = useRef(false);
   const attemptRef = useRef(0);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -111,6 +106,11 @@ export function useVoiceCapture({
 
   const onVoiceRef = useRef(onVoiceReady);
   onVoiceRef.current = onVoiceReady;
+  const dictationRef = useRef<ReturnType<typeof startLiveDictation> | undefined>(undefined);
+  const dictationStop = useRef<Promise<void> | undefined>(undefined);
+  const hasDictated = useRef(false);
+  const onDictationStartRef = useRef(onDictationStart);
+  onDictationStartRef.current = onDictationStart;
   const onDictateRef = useRef(onDictationReady);
   onDictateRef.current = onDictationReady;
   const onActiveRef = useRef(onActiveChange);
@@ -134,11 +134,6 @@ export function useVoiceCapture({
     setPhase(next);
   }, []);
 
-  const updateMode = useCallback((next: CaptureMode) => {
-    modeRef.current = next;
-    setMode(next);
-  }, []);
-
   const updatePaused = useCallback((next: boolean) => {
     pausedRef.current = next;
     setPaused(next);
@@ -160,12 +155,12 @@ export function useVoiceCapture({
   }, [phase]);
 
   useEffect(() => {
-    if (phase !== 'transcribing') return;
+    if (phase !== 'dictating' && phase !== 'finishingDictation') return;
     return onWhisperStatus(setWhisper);
   }, [phase]);
 
   useEffect(() => {
-    if (reduced || (phase !== 'holding' && phase !== 'locked' && phase !== 'transcribing') || paused) {
+    if (reduced || (phase !== 'holding' && phase !== 'locked') || paused) {
       pulseAnim.setValue(0);
       return;
     }
@@ -193,7 +188,7 @@ export function useVoiceCapture({
   }, [phase, pickerAnim]);
 
   useEffect(() => {
-    if (phase === 'holding' || phase === 'locked' || phase === 'transcribing' || phase === 'finishing') {
+    if (phase === 'holding' || phase === 'locked' || phase === 'finishing') {
       Animated.spring(hudAnim, {
         toValue: 1,
         tension: 300,
@@ -239,30 +234,25 @@ export function useVoiceCapture({
     }
   }, [phase, paused, recState.durationMillis, recState.isRecording, recState.metering, reduced, haloAnim]);
 
-  const releaseRecorder = useCallback(async (): Promise<string | null> => {
+  const releaseRecorder = useCallback(async (save = false): Promise<string | null> => {
     const rec = recorderRef.current;
     let uri: string | null = null;
     try {
       uri = rec.uri;
-    } catch {
-      // Native recorder already released
-    }
-    if (preparedRef.current) {
-      preparedRef.current = false;
-      try {
+      if (preparedRef.current) {
+        preparedRef.current = false;
         await rec.stop();
-      } catch {
-        // Already stopped
+        uri = rec.uri || uri;
       }
-      try {
-        uri = rec.uri ?? uri;
-      } catch {
-        // Ignore
-      }
+      return uri;
+    } catch (error) {
+      removeCached(uri);
+      if (save) throw error;
+      return null;
+    } finally {
+      recordStartMsRef.current = 0;
+      await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }).catch(() => {});
     }
-    recordStartMsRef.current = 0;
-    await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }).catch(() => {});
-    return uri;
   }, []);
 
   const resetToIdle = useCallback(() => {
@@ -276,10 +266,10 @@ export function useVoiceCapture({
   }, [dragX, dragY, haloAnim, updatePaused, updatePhase]);
 
   const finishRecording = useCallback(
-    async (cancel: boolean, chosenMode: CaptureMode) => {
+    async (cancel: boolean) => {
       if (finishingRef.current) return;
       if (startingRef.current) {
-        pendingFinishRef.current = { cancel, mode: chosenMode };
+        pendingFinishRef.current = cancel;
         if (cancel) cancelledStartRef.current = true;
         return;
       }
@@ -309,78 +299,57 @@ export function useVoiceCapture({
         recordStartMsRef.current > 0 ? Date.now() - recordStartMsRef.current : elapsedMs,
       );
 
-      updatePhase(chosenMode === 'dictate' ? 'transcribing' : 'finishing');
+      updatePhase('finishing');
       try {
-        const uri = await releaseRecorder();
-        if (!uri) {
-          if (mountedRef.current) resetToIdle();
-          return;
-        }
+        const uri = await releaseRecorder(true);
+        if (!uri) throw new Error(t('Nie udało się zapisać nagrania z mikrofonu.', 'Could not save the microphone recording.'));
         const durationSecs = Math.max(1, Math.round(finalElapsedMs / 1000));
-        if (chosenMode === 'dictate') {
-          // Dictation stores text only, so never cap it by remaining notebook media quota.
-          const clip = await readAudio(uri, 24 * 1024 * 1024, 'audio/mp4');
-          const text = await transcribeDictation(clip.data, clip.mime, language);
-          if (!mountedRef.current) return;
-          if (text.trim()) {
-            onDictateRef.current(text.trim());
-          } else {
-            Alert.alert(
-              t('Dyktowanie', 'Dictation'),
-              t('Nie rozpoznano mowy. Spróbuj ponownie.', 'No speech detected. Try again.'),
-            );
+        const file = await readAudio(uri, limit, 'audio/mp4', durationSecs);
+        const samples = levelsRef.current;
+        const count = Math.min(44, samples.length);
+        const peaks = Array.from({ length: count }, (_, i) => {
+          let peak = 0;
+          for (
+            let j = Math.floor((i * samples.length) / count);
+            j < Math.floor(((i + 1) * samples.length) / count);
+            j++
+          ) {
+            peak = Math.max(peak, samples[j]);
           }
-          resetToIdle();
-        } else {
-          const file = await readAudio(uri, limit, 'audio/mp4', durationSecs);
-          const samples = levelsRef.current;
-          const count = Math.min(44, samples.length);
-          const peaks = Array.from({ length: count }, (_, i) => {
-            let peak = 0;
-            for (
-              let j = Math.floor((i * samples.length) / count);
-              j < Math.floor(((i + 1) * samples.length) / count);
-              j++
-            ) {
-              peak = Math.max(peak, samples[j]);
-            }
-            return peak;
-          });
-          const title = durationSecs >= 900 ? t('Wykład', 'Lecture') : t('Głosówka', 'Voice note');
-          if (!mountedRef.current) return;
-          onVoiceRef.current({
-            id: randomUUID(),
-            kind: 'audio',
-            title,
-            files: [file],
-            peaks,
-            durationSecs,
-            recordedAt: Date.now(),
-          });
-          resetToIdle();
-        }
+          return peak;
+        });
+        const title = durationSecs >= 900 ? t('Wykład', 'Lecture') : t('Głosówka', 'Voice note');
+        if (!mountedRef.current) return;
+        onVoiceRef.current({
+          id: randomUUID(),
+          kind: 'audio',
+          title,
+          files: [file],
+          peaks,
+          durationSecs,
+          recordedAt: Date.now(),
+        }, true);
+        resetToIdle();
       } catch (err) {
         if (!mountedRef.current) return;
         resetToIdle();
         const detail = err instanceof Error && err.message ? err.message : '';
         Alert.alert(
-          chosenMode === 'dictate' ? t('Dyktowanie', 'Dictation') : t('Głosówka', 'Voice note'),
-          chosenMode === 'dictate'
-            ? detail || t('Nie udało się rozpoznać mowy.', 'Could not transcribe speech.')
-            : t(
-                'Nie można zapisać nagrania. Sprawdź limit 24 MiB na notatnik.',
-                'Cannot save recording. Check the 24 MiB notebook limit.',
-              ),
+          t('Głosówka', 'Voice note'),
+          detail && detail !== 'audio' ? detail : t(
+            'Nie można zapisać nagrania. Sprawdź limit 24 MiB na notatnik.',
+            'Cannot save recording. Check the 24 MiB notebook limit.',
+          ),
         );
       } finally {
         finishingRef.current = false;
       }
     },
-    [language, limit, releaseRecorder, resetToIdle, t, updatePhase],
+    [limit, releaseRecorder, resetToIdle, t, updatePhase],
   );
 
   const startRecording = useCallback(
-    async (initialMode: CaptureMode, startLocked: boolean) => {
+    async (startLocked: boolean) => {
       if (finishingRef.current || startingRef.current) return;
       const id = ++attemptRef.current;
       startingRef.current = true;
@@ -390,7 +359,6 @@ export function useVoiceCapture({
       levelsRef.current = [];
       updatePaused(false);
       setBars(new Array(BAR_COUNT).fill(0.14));
-      updateMode(initialMode);
       updatePhase(startLocked ? 'locked' : 'holding');
 
       const aborted = () => !mountedRef.current || attemptRef.current !== id || cancelledStartRef.current;
@@ -438,10 +406,10 @@ export function useVoiceCapture({
         recorderRef.current.record();
         startingRef.current = false;
 
-        const queued = pendingFinishRef.current as { cancel: boolean; mode: CaptureMode } | null;
+        const queued = pendingFinishRef.current as boolean | null;
         pendingFinishRef.current = null;
-        if (queued) {
-          void finishRecording(queued.cancel, queued.mode);
+        if (queued !== null) {
+          void finishRecording(queued);
         }
       } catch {
         startingRef.current = false;
@@ -455,8 +423,74 @@ export function useVoiceCapture({
         }
       }
     },
-    [finishRecording, releaseRecorder, resetToIdle, t, updateMode, updatePaused, updatePhase],
+    [finishRecording, releaseRecorder, resetToIdle, t, updatePaused, updatePhase],
   );
+
+  const startDictation = useCallback(async () => {
+    if (disabledRef.current || (phaseRef.current !== 'idle' && phaseRef.current !== 'picker')) return;
+    const attempt = ++attemptRef.current;
+    const current = () => mountedRef.current && attemptRef.current === attempt;
+    updatePhase('dictating');
+    setWhisper({ kind: 'idle' });
+    hasDictated.current = false;
+    const onError = (error: unknown) => {
+      if (!current()) return;
+      dictationRef.current = undefined;
+      void setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }).catch(() => {});
+      resetToIdle();
+      Alert.alert(t('Dyktowanie', 'Dictation'), error instanceof Error ? error.message
+        : t('Sprawdź dostęp do mikrofonu i spróbuj ponownie.', 'Check microphone access and try again.'));
+    };
+    try {
+      const permission = await requestRecordingPermissionsAsync();
+      if (!current()) return;
+      if (!permission.granted) {
+        resetToIdle();
+        Alert.alert(t('Brak dostępu do mikrofonu', 'Microphone permission needed'),
+          t('Zezwól aplikacji na dostęp do mikrofonu w ustawieniach.', 'Allow microphone access in Settings.'),
+          permission.canAskAgain ? undefined : [
+            { text: t('Anuluj', 'Cancel'), style: 'cancel' },
+            { text: t('Ustawienia', 'Settings'), onPress: () => void Linking.openSettings().catch(() => {}) },
+          ]);
+        return;
+      }
+      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      if (!current()) {
+        if (phaseRef.current === 'idle') void setAudioModeAsync({ allowsRecording: false }).catch(() => {});
+        return;
+      }
+      onDictationStartRef.current();
+      dictationRef.current = startLiveDictation(randomUUID(), language, text => {
+        if (!current()) return;
+        hasDictated.current = true;
+        onDictateRef.current(text);
+      }, onError);
+    } catch (error) {
+      onError(error);
+    }
+  }, [language, resetToIdle, t, updatePhase]);
+
+  const finishDictation = useCallback(() => {
+    if (dictationStop.current) return dictationStop.current;
+    if (phaseRef.current !== 'dictating') return Promise.resolve();
+    const session = dictationRef.current;
+    if (!session) {
+      ++attemptRef.current;
+      resetToIdle();
+      return Promise.resolve();
+    }
+    updatePhase('finishingDictation');
+    const task = session.stop().then(async () => {
+      if (dictationRef.current !== session) return;
+      await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }).catch(() => {});
+      if (dictationRef.current !== session || !mountedRef.current) return;
+      dictationRef.current = undefined;
+      resetToIdle();
+      if (!hasDictated.current) Alert.alert(t('Dyktowanie', 'Dictation'), t('Nie rozpoznano mowy.', 'No speech detected.'));
+    }).finally(() => { dictationStop.current = undefined; });
+    dictationStop.current = task;
+    return task;
+  }, [resetToIdle, t, updatePhase]);
 
   const pickAudioFile = useCallback(async () => {
     updatePhase('idle');
@@ -474,7 +508,7 @@ export function useVoiceCapture({
         files: [file],
         peaks: [],
         recordedAt: Date.now(),
-      });
+      }, false);
       resetToIdle();
     } catch {
       if (!mountedRef.current) return;
@@ -497,10 +531,12 @@ export function useVoiceCapture({
   // App backgrounding pauses long locked lectures instead of discarding them.
   useEffect(() => {
     const sub = AppState.addEventListener('change', next => {
-      if (next === 'background' && preparedRef.current) {
-        if (phaseRef.current === 'holding') {
-          void finishRecRef.current(true, modeRef.current);
-        } else if (phaseRef.current === 'locked' && !pausedRef.current) {
+      if (next === 'background') {
+        if (phaseRef.current === 'dictating') {
+          void finishDictation();
+        } else if (preparedRef.current && phaseRef.current === 'holding') {
+          void finishRecRef.current(true);
+        } else if (preparedRef.current && phaseRef.current === 'locked' && !pausedRef.current) {
           try {
             recorderRef.current.pause();
             updatePaused(true);
@@ -511,7 +547,7 @@ export function useVoiceCapture({
       }
     });
     return () => sub.remove();
-  }, [updatePaused]);
+  }, [finishDictation, updatePaused]);
 
   // Strict mount-only lifecycle cleanup — NEVER tie this to recState.durationMillis!
   useEffect(() => {
@@ -520,6 +556,9 @@ export function useVoiceCapture({
       mountedRef.current = false;
       clearTimeout(holdTimerRef.current);
       ++attemptRef.current;
+      const session = dictationRef.current;
+      dictationRef.current = undefined;
+      if (session) void session.cancel();
       void releaseRecorder().then(removeCached);
     };
   }, [releaseRecorder]);
@@ -558,7 +597,7 @@ export function useVoiceCapture({
               holdStartedGestureRef.current = gid;
               fireHaptic(14, true);
               Animated.spring(micScale, { toValue: 1.1, tension: 260, friction: 16, useNativeDriver: true }).start();
-              void startRecRef.current('voice', false);
+              void startRecRef.current(false);
             }
           }, HOLD_DELAY_MS);
         },
@@ -572,9 +611,8 @@ export function useVoiceCapture({
             clearTimeout(holdTimerRef.current);
             holdStartedGestureRef.current = gid;
             fireHaptic(14, true);
-            const initial: CaptureMode = g.dx <= -16 ? 'dictate' : 'voice';
             Animated.spring(micScale, { toValue: 1.1, tension: 260, friction: 16, useNativeDriver: true }).start();
-            void startRecRef.current(initial, false);
+            void startRecRef.current(false);
             return;
           }
           if (phaseRef.current !== 'holding') return;
@@ -583,15 +621,6 @@ export function useVoiceCapture({
           const clampedY = Math.max(-LOCK_DRAG_Y - 10, Math.min(8, g.dy * 0.85));
           dragX.setValue(clampedX);
           dragY.setValue(clampedY);
-
-          // Left switches to Dictation; sliding right past -4 returns cleanly to Voice Note
-          if (g.dx <= MODE_LEFT_X && modeRef.current !== 'dictate') {
-            updateMode('dictate');
-            fireHaptic(10);
-          } else if (g.dx >= MODE_RIGHT_X && modeRef.current !== 'voice') {
-            updateMode('voice');
-            fireHaptic(10);
-          }
 
           // Up slides onto padlock and locks hands-free recording
           const prox = Math.max(0, Math.min(1, -g.dy / LOCK_DRAG_Y));
@@ -622,9 +651,9 @@ export function useVoiceCapture({
           if (phaseRef.current === 'holding') {
             const heldMs = Date.now() - pressStartMsRef.current;
             if (heldMs < 240) {
-              void finishRecRef.current(true, modeRef.current);
+              void finishRecRef.current(true);
             } else {
-              void finishRecRef.current(false, modeRef.current);
+              void finishRecRef.current(false);
             }
           }
         },
@@ -633,11 +662,11 @@ export function useVoiceCapture({
           dismissedPickerOnGrantRef.current = false;
           Animated.spring(micScale, { toValue: 1, tension: 280, friction: 20, useNativeDriver: true }).start();
           if (phaseRef.current === 'holding') {
-            void finishRecRef.current(true, modeRef.current);
+            void finishRecRef.current(true);
           }
         },
       }),
-    [dragX, dragY, fireHaptic, lockSnapAnim, micScale, updateMode, updatePhase],
+    [dragX, dragY, fireHaptic, lockSnapAnim, micScale, updatePhase],
   );
 
   const dismissPicker = useCallback(() => {
@@ -655,12 +684,12 @@ export function useVoiceCapture({
           {
             text: t('Odrzuć', 'Discard'),
             style: 'destructive',
-            onPress: () => void finishRecording(true, modeRef.current),
+            onPress: () => void finishRecording(true),
           },
         ],
       );
     } else {
-      void finishRecording(true, modeRef.current);
+      void finishRecording(true);
     }
   }, [finishRecording, t]);
 
@@ -685,9 +714,7 @@ export function useVoiceCapture({
     setToolbarWidth(prev => (Math.abs(prev - w) < 1 ? prev : w));
   }, []);
 
-  const isVoice = mode === 'voice';
-  const activeColor = isVoice ? c.accent : dictateAccent;
-  const activeSurface = isVoice ? c.tint : dictateTint;
+  const activeColor = c.accent;
   const secs = Math.floor((recState.durationMillis || 0) / 1000);
   const dotOpacity = pulseAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 0.28] });
 
@@ -760,7 +787,7 @@ export function useVoiceCapture({
               accessibilityRole="button"
               onPress={() => {
                 fireHaptic(12, true);
-                void startRecording('voice', true);
+                void startRecording(true);
               }}
               style={({ pressed }) => ({
                 flex: 1,
@@ -784,7 +811,7 @@ export function useVoiceCapture({
               accessibilityRole="button"
               onPress={() => {
                 fireHaptic(12, true);
-                void startRecording('dictate', true);
+                void startDictation();
               }}
               style={({ pressed }) => ({
                 flex: 1,
@@ -800,7 +827,7 @@ export function useVoiceCapture({
               </View>
               <View>
                 <Txt style={{ fontSize: 14.5, fontWeight: '700', color: c.ink }}>{t('Dyktowanie', 'Dictate')}</Txt>
-                <Txt muted style={{ fontSize: 11.5 }}>{t('Tekst + daty', 'Text + dates')}</Txt>
+                <Txt muted style={{ fontSize: 11.5 }}>{t('Tekst na żywo', 'Live text')}</Txt>
               </View>
             </Pressable>
 
@@ -866,7 +893,7 @@ export function useVoiceCapture({
                 width: 34,
                 height: 34,
                 borderRadius: 17,
-                backgroundColor: lockProximity > 0.6 ? activeColor : activeSurface,
+                backgroundColor: lockProximity > 0.6 ? activeColor : c.tint,
               },
             ]}>
             <Icon
@@ -923,67 +950,7 @@ export function useVoiceCapture({
             {formatDuration(secs)}
           </Txt>
 
-          <View
-            style={[
-              styles.row,
-              styles.grow,
-              {
-                backgroundColor: c.wash,
-                borderRadius: 16,
-                padding: 3,
-                gap: 2,
-                justifyContent: 'center',
-              },
-            ]}>
-            <View
-              style={[
-                styles.row,
-                styles.center,
-                {
-                  flex: 1,
-                  paddingVertical: 5,
-                  paddingHorizontal: 6,
-                  borderRadius: 13,
-                  gap: 4,
-                  backgroundColor: !isVoice ? dictateAccent : 'transparent',
-                },
-              ]}>
-              <Icon name="chatbox-ellipses" size={13} color={!isVoice ? '#fff' : c.dim} />
-              <Txt
-                numberOfLines={1}
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: !isVoice ? '700' : '500',
-                  color: !isVoice ? '#fff' : c.dim,
-                }}>
-                {t('Dyktuj', 'Dictate')}
-              </Txt>
-            </View>
-            <View
-              style={[
-                styles.row,
-                styles.center,
-                {
-                  flex: 1,
-                  paddingVertical: 5,
-                  paddingHorizontal: 6,
-                  borderRadius: 13,
-                  gap: 4,
-                  backgroundColor: isVoice ? c.accent : 'transparent',
-                },
-              ]}>
-              <Icon name="mic" size={13} color={isVoice ? '#fff' : c.dim} />
-              <Txt
-                numberOfLines={1}
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: isVoice ? '700' : '500',
-                  color: isVoice ? '#fff' : c.dim,
-                }}>
-                {t('Głosówka', 'Voice')}
-              </Txt>
-            </View>
-          </View>
+          <View style={styles.grow} />
 
           <Animated.View
             style={[
@@ -1019,7 +986,7 @@ export function useVoiceCapture({
                   elevation: 8,
                 },
               ]}>
-              <Icon name={isVoice ? 'mic' : 'chatbox-ellipses'} size={21} color="#fff" />
+              <Icon name="mic" size={21} color="#fff" />
             </View>
           </Animated.View>
         </Animated.View>
@@ -1051,17 +1018,11 @@ export function useVoiceCapture({
             opacity: hudAnim,
             transform: [{ scale: lockSnapAnim }],
           }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t('Przełącz tryb nagrywania', 'Switch capture mode')}
-            onPress={() => {
-              fireHaptic(10, true);
-              updateMode(isVoice ? 'dictate' : 'voice');
-            }}
+          <View
             style={[
               styles.row,
               {
-                backgroundColor: activeSurface,
+                backgroundColor: c.tint,
                 paddingHorizontal: 9,
                 paddingVertical: 6,
                 borderRadius: 14,
@@ -1077,9 +1038,9 @@ export function useVoiceCapture({
                 opacity: paused ? 0.6 : dotOpacity,
               }}
             />
-            <Icon name={isVoice ? 'mic' : 'chatbox-ellipses'} size={14} color={activeColor} />
+            <Icon name="mic" size={14} color={activeColor} />
             <Icon name="lock-closed" size={11} color={activeColor} />
-          </Pressable>
+          </View>
 
           <View style={[styles.row, styles.grow, { gap: 2.5, height: 28, alignItems: 'center' }]}>
             {bars.map((lvl, idx) => (
@@ -1099,7 +1060,7 @@ export function useVoiceCapture({
             <Txt style={{ fontSize: 13.5, fontWeight: '700', fontVariant: ['tabular-nums'] }}>
               {formatDuration(secs)}
             </Txt>
-            {isVoice && secs >= 180 && (
+            {secs >= 180 && (
               <Txt muted style={{ fontSize: 10, fontVariant: ['tabular-nums'] }}>
                 {secs >= 5400 ? '12k' : '16k'} · ~{Math.max(0.5, (secs * 2) / 1024).toFixed(1)} MB
               </Txt>
@@ -1133,7 +1094,7 @@ export function useVoiceCapture({
             accessibilityLabel={t('Zatrzymaj i zapisz', 'Stop and finish')}
             onPress={() => {
               fireHaptic(12, true);
-              void finishRecording(false, modeRef.current);
+              void finishRecording(false);
             }}
             style={({ pressed }) => [
               styles.center,
@@ -1150,8 +1111,28 @@ export function useVoiceCapture({
         </Animated.View>
       )}
 
-      {/* Finishing / Transcribing Dictation Capsule */}
-      {(phase === 'finishing' || phase === 'transcribing') && (
+      {(phase === 'dictating' || phase === 'finishingDictation') && (
+        <View style={[styles.row, {
+          position: 'absolute', right: 12, bottom: 6, minHeight: 44, gap: 8,
+          paddingHorizontal: 10, borderRadius: 22, backgroundColor: dictateTint,
+          borderWidth: StyleSheet.hairlineWidth, borderColor: dictateAccent + '55',
+        }]}>
+          <Icon name="chatbox-ellipses" size={17} color={dictateAccent} />
+          <Txt numberOfLines={1} style={{ maxWidth: 180, color: c.ink, fontWeight: '600' }}>
+            {whisper.kind === 'downloading' ? `Whisper · ${whisper.progress}%`
+              : phase === 'dictating' ? t('Dyktowanie', 'Dictation') : t('Kończenie…', 'Finishing…')}
+          </Txt>
+          {phase === 'dictating' ? <Pressable accessibilityRole="button"
+            accessibilityLabel={t('Zatrzymaj dyktowanie', 'Stop dictation')}
+            onPress={() => void finishDictation()}
+            style={[styles.center, { width: 38, height: 38, borderRadius: 19, backgroundColor: c.paper }]}>
+            <Icon name="stop" size={15} color={dictateAccent} />
+          </Pressable> : <ActivityIndicator size="small" color={dictateAccent} />}
+        </View>
+      )}
+
+      {/* Voice note compression */}
+      {phase === 'finishing' && (
         <Animated.View
           style={{
             position: 'absolute',
@@ -1160,9 +1141,9 @@ export function useVoiceCapture({
             bottom: 6,
             minHeight: 46,
             borderRadius: 23,
-            backgroundColor: phase === 'transcribing' ? dictateTint : c.tint,
+            backgroundColor: c.tint,
             borderWidth: 1,
-            borderColor: (phase === 'transcribing' ? dictateAccent : c.accent) + '55',
+            borderColor: c.accent + '55',
             paddingHorizontal: 16,
             flexDirection: 'row',
             alignItems: 'center',
@@ -1170,13 +1151,9 @@ export function useVoiceCapture({
             elevation: 14,
             opacity: hudAnim,
           }}>
-          <ActivityIndicator size="small" color={phase === 'transcribing' ? dictateAccent : c.accent} />
+          <ActivityIndicator size="small" color={c.accent} />
           <Txt numberOfLines={1} style={{ fontSize: 13.5, fontWeight: '600', color: c.ink, flex: 1 }}>
-            {phase === 'finishing'
-              ? t('Kompresowanie nagrania…', 'Compressing recording…')
-              : whisper.kind === 'downloading'
-                ? whisper.detail
-                : t('Dyktowanie · rozpoznawanie mowy…', 'Dictation · transcribing speech…')}
+            {t('Kompresowanie nagrania…', 'Compressing recording…')}
           </Txt>
         </Animated.View>
       )}
@@ -1188,13 +1165,17 @@ export function useVoiceCapture({
     overlay,
     onToolbarLayout,
     startVoice: () => {
-      if (!disabledRef.current && phaseRef.current === 'idle') void startRecording('voice', true);
+      if (!disabledRef.current && phaseRef.current === 'idle') void startRecording(true);
     },
+    startDictation,
+    finishDictation,
+    dictating: phase === 'dictating' || phase === 'finishingDictation',
     active: phase !== 'idle',
     cancel: () => {
       if (phaseRef.current === 'picker') updatePhase('idle');
+      else if (phaseRef.current === 'dictating') void finishDictation();
       else if (phaseRef.current === 'holding' || phaseRef.current === 'locked') {
-        void finishRecording(true, modeRef.current);
+        void finishRecording(true);
       }
     },
   };

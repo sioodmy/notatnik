@@ -1045,7 +1045,7 @@ impl Notebook {
                         })
                         .offset(point(px(0.), px(6.)))
                         .snap_to_window_with_margin(px(12.))
-                        .child(card),
+                        .child(motion::appear(card, "emoji-entrance", -5.)),
                 ),
         )
         .with_priority(10)

@@ -16,6 +16,49 @@ pub struct PdfSummary {
     pub combined_text: String,
 }
 
+/// Annotations use normalized coordinates in the displayed page (top-left origin).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Annotation {
+    pub page: u32,
+    #[serde(flatten)]
+    pub mark: Mark,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Mark {
+    Ink { points: Vec<[f32; 2]> },
+    Highlight { rects: Vec<[f32; 4]> },
+}
+
+pub const MAX_ANNOTATIONS: usize = 2048;
+pub const MAX_ANNOTATION_GEOMETRY: usize = 100_000;
+
+impl Annotation {
+    pub fn geometry_len(&self) -> usize {
+        match &self.mark {
+            Mark::Ink { points } => points.len(),
+            Mark::Highlight { rects } => rects.len(),
+        }
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        fn normalized<const N: usize>(values: &[f32; N]) -> bool {
+            values.iter().all(|value| (0.0..=1.0).contains(value))
+        }
+        self.page > 0
+            && match &self.mark {
+                Mark::Ink { points } => !points.is_empty() && points.iter().all(normalized),
+                Mark::Highlight { rects } => {
+                    !rects.is_empty()
+                        && rects
+                            .iter()
+                            .all(|r| normalized(r) && r[0] < r[2] && r[1] < r[3])
+                }
+            }
+    }
+}
+
 /// ISO 32000-1 permits `%PDF-` anywhere within the first 1024 bytes.
 pub fn is_pdf_header(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(1024)];

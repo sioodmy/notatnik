@@ -527,7 +527,7 @@ fn fmt_tick(t: f64) -> String {
 
 fn build_plot_svg(plot: &PlotData) -> (f32, f32, String) {
     const PLOT_COLORS: &[&str] = &[
-        "#b44635", "#2c6693", "#3b7a54", "#7a4e96", "#c17a26", "#4c5664",
+        "#484f86", "#2c6693", "#3b7a54", "#7a4e96", "#366879", "#4c5664",
     ];
     let fallback_series;
     let series: &[PlotSeries] = if !plot.series.is_empty() {
@@ -688,7 +688,7 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
         for (i, line) in err_lines.iter().enumerate() {
             let y = err_top + 14.0 + i as f32 * 18.0;
             body.push_str(&format!(
-                "<text x=\"{pad_x}\" y=\"{y:.1}\" font-family=\"{SANS_FONT}\" font-size=\"13.5\" font-weight=\"500\" fill=\"#a83226\">{}</text>",
+                "<text x=\"{pad_x}\" y=\"{y:.1}\" font-family=\"{SANS_FONT}\" font-size=\"13.5\" font-weight=\"500\" fill=\"#853e67\">{}</text>",
                 escape_xml(line)
             ));
         }
@@ -703,7 +703,7 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
             .ceil();
         let height = (err_top + err_lines.len() as f32 * 18.0 + pad_y).ceil();
         return (
-            wrap_card_svg(width, height, &body, "#fdf4f2", "#eccbc3"),
+            wrap_card_svg(width, height, &body, "#f8f1f7", "#e6d3e2"),
             width,
             height,
         );
@@ -769,7 +769,7 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
     } else {
         "="
     };
-    let colored_op = format!(r"\textcolor{{#b44635}}{{{rel_op}}}");
+    let colored_op = format!(r"\textcolor{{#484f86}}{{{rel_op}}}");
     let approx_suffix = if approx_tex.is_empty() {
         String::new()
     } else {
@@ -896,9 +896,22 @@ pub fn formula_card_data_url(source: &str, value: &MathEvalResult) -> (String, f
     (data_url, w, h)
 }
 
+pub fn supports_ocr_tex(tex: &str) -> bool {
+    !tex.trim().is_empty() && tex.len() <= 4096 && ratex_parse(&preprocess_tex(tex)).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typesets_ocr_matrices_and_calculus() {
+        assert!(supports_ocr_tex(
+            r"\left[\begin{array}{cc|c}1 & -2 & 3{,}5 \\ 4 & 0 & 7\end{array}\right]"
+        ));
+        assert!(supports_ocr_tex(r"\frac{\partial f}{\partial x}(10,3)=8"));
+        assert!(!supports_ocr_tex(""));
+    }
 
     #[test]
     fn renders_ratex_math_cards_and_plot_to_render_image() {

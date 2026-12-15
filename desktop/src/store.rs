@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use directories::ProjectDirs;
-use gpui::{Image, ImageFormat};
+use gpui::{Image, ImageFormat, RenderImage};
+use image::ImageDecoder;
 use notatnik_core::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,9 +19,31 @@ use std::{
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub books: Vec<Book>,
+    #[serde(default)]
+    pub variables: HashMap<String, notatnik_core::variables::NotebookVariables>,
     pub notes: Vec<Note>,
     pub settings: Settings,
     pub created_id: Option<String>,
+    #[serde(default)]
+    pub invitation: Option<Invitation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Invitation {
+    pub id: String,
+    pub code: String,
+    pub qr: String,
+    pub expires_at: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    pub id: String,
+    pub name: Option<String>,
+    pub expires_at: Option<u64>,
+    pub read_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +58,8 @@ pub struct Book {
     pub address: Option<String>,
     #[serde(default)]
     pub listening: bool,
+    #[serde(default)]
+    pub devices: Vec<Device>,
     pub read_only: bool,
 }
 
@@ -76,6 +101,8 @@ pub struct Note {
     pub emoji: String,
     pub body: String,
     pub modified: i64,
+    #[serde(default)]
+    pub variable_times: Vec<u64>,
     #[serde(default)]
     pub last_media_use: i64,
     pub hidden: bool,
@@ -126,6 +153,8 @@ pub struct Media {
         skip_serializing_if = "Option::is_none"
     )]
     pub audio_policy: Option<String>,
+    #[serde(default, rename = "pdfAnnotations", skip_serializing_if = "Vec::is_empty")]
+    pub pdf_annotations: Vec<notatnik_core::pdf::Annotation>,
     pub files: Vec<Attachment>,
 }
 
@@ -213,7 +242,7 @@ impl Attachment {
     }
 }
 
-pub fn thumbnail(original: &Image, size: u32, blur: bool) -> Option<Arc<Image>> {
+pub fn thumbnail(original: &Image, size: u32, blur: bool) -> Option<Arc<RenderImage>> {
     use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
     let mut reader = ImageReader::new(Cursor::new(&original.bytes))
         .with_guessed_format()
@@ -225,19 +254,20 @@ pub fn thumbnail(original: &Image, size: u32, blur: bool) -> Option<Arc<Image>> 
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().ok()?;
-    let mut small = DynamicImage::from_decoder(decoder)
-        .ok()?
-        .thumbnail(size, size);
+    let mut small = DynamicImage::from_decoder(decoder).ok()?;
+    if small.width().max(small.height()) > size {
+        small = small.thumbnail(size, size);
+    }
     if blur {
         small = small.blur(0.9);
     }
     small.apply_orientation(orientation);
-    let mut bytes = Cursor::new(Vec::new());
-    small.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
-    Some(Arc::new(Image::from_bytes(
-        ImageFormat::Png,
-        bytes.into_inner(),
-    )))
+    let mut pixels = small.into_rgba8();
+    // GPUI's image atlas takes BGRA pixels.
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
 }
 
 #[derive(Clone, Deserialize)]
@@ -249,6 +279,12 @@ pub struct Hit {
     pub length: Option<usize>,
     #[serde(default)]
     pub date: String,
+    #[serde(default, rename = "startTime")]
+    pub start_time: Option<String>,
+    #[serde(default, rename = "endTime")]
+    pub end_time: Option<String>,
+    #[serde(default, rename = "timeLabel")]
+    pub time_label: Option<String>,
     #[serde(default, rename = "mediaId")]
     pub media_id: Option<String>,
     #[serde(default, rename = "markerId")]
@@ -272,6 +308,7 @@ pub enum Effect {
     Save,
     Settings,
     Sync,
+    ScanQr,
     Unlock,
     Lock,
     Invite,
@@ -314,13 +351,15 @@ pub enum Job {
     Import(PathBuf),
     Export(PathBuf),
     Attach(Vec<PathBuf>, AttachKind),
+    ReadQr(PathBuf),
+    DecodeQr(Vec<u8>),
 }
 
 pub enum Reply {
     Snapshot(Snapshot, Option<Box<Note>>, bool),
     Addresses(Vec<String>),
     Hits(Vec<Hit>),
-    Invite(String),
+    ScannedQr(String),
     Files(Vec<Attachment>),
     AudioClip {
         file: Attachment,
@@ -354,7 +393,10 @@ fn prepare_photo(mime: &str, bytes: Vec<u8>, cover: bool) -> Result<Attachment> 
         "Zdjęcie przekracza 40 megapikseli."
     );
     let orientation = decoder.orientation()?;
-    if w.max(h) <= 2048 && (mime == "image/png" || bytes.len() < 160 * 1024) {
+    let keep_original = w.max(h) <= 2048 && (mime == "image/png" || bytes.len() < 160 * 1024);
+    let make_preview = cover && w.max(h) > 320 && bytes.len() > 32768
+        && !decoder.color_type().has_alpha();
+    if keep_original && !make_preview {
         drop(decoder);
         return Ok(Attachment::from_bytes(mime, bytes));
     }
@@ -363,24 +405,31 @@ fn prepare_photo(mime: &str, bytes: Vec<u8>, cover: bool) -> Result<Attachment> 
     if w.max(h) > 2048 {
         image = image.thumbnail(2048, 2048);
     }
-    let mut encoded = Vec::new();
-    let format = if image.color().has_alpha() {
-        image.write_to(&mut Cursor::new(&mut encoded), image::ImageFormat::Png)?;
-        "image/png"
+    let mut file = if keep_original {
+        Attachment::from_bytes(mime, bytes)
     } else {
-        JpegEncoder::new_with_quality(&mut encoded, 82).encode_image(&image)?;
-        "image/jpeg"
+        let mut encoded = Vec::new();
+        let format = if image.color().has_alpha() {
+            image.write_to(&mut Cursor::new(&mut encoded), image::ImageFormat::Png)?;
+            "image/png"
+        } else {
+            JpegEncoder::new_with_quality(&mut encoded, 82).encode_image(&image)?;
+            "image/jpeg"
+        };
+        if w.max(h) <= 2048 && encoded.len() >= bytes.len() {
+            Attachment::from_bytes(mime, bytes)
+        } else {
+            Attachment::from_bytes(format, encoded)
+        }
     };
-    if w.max(h) <= 2048 && encoded.len() >= bytes.len() {
-        return Ok(Attachment::from_bytes(mime, bytes));
-    }
-    let mut file = Attachment::from_bytes(format, encoded);
-    if cover {
+    for edge in [320, 160].into_iter().filter(|_| make_preview) {
         let mut preview = Vec::new();
         JpegEncoder::new_with_quality(&mut preview, 68)
-            .encode_image(&image.thumbnail(160, 160).to_rgb8())?;
+            .encode_image(&image.thumbnail(edge, edge).to_rgb8())?;
         if preview.len() <= 24576 {
-            file.preview = Some(STANDARD.encode(preview).into());
+            file.preview = Some(STANDARD.encode(&preview).into());
+            file.preview_image = Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, preview)));
+            break;
         }
     }
     Ok(file)
@@ -441,6 +490,7 @@ fn prepare_pdf(path: PathBuf) -> Result<Media> {
         duration_secs: None,
         recorded_at: None,
         audio_policy: None,
+        pdf_annotations: vec![],
         files: vec![file],
     })
 }
@@ -544,6 +594,33 @@ struct Store {
     editor_saved: bool,
 }
 
+fn decode_invitation(bytes: &[u8]) -> Result<String> {
+    ensure!(bytes.len() <= 24 * 1024 * 1024, "QR image exceeds 24 MiB");
+    let mut image = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    image.limits(limits);
+    let mut decoder = image.into_decoder()?;
+    ensure!(
+        decoder.total_bytes() <= 128 * 1024 * 1024,
+        "QR image is too large"
+    );
+    let orientation = decoder.orientation()?;
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let mut image = rqrr::PreparedImage::prepare(image.into_luma8());
+    for grid in image.detect_grids() {
+        if let Ok((_, code)) = grid.decode()
+            && notatnik_core::is_pairing_invitation(&code)
+        {
+            return Ok(code);
+        }
+    }
+    bail!("No Sputnik invitation found in the image")
+}
+
 impl Store {
     fn open() -> Result<Self> {
         let dirs = ProjectDirs::from("", "", "Notatnik").context("Brak katalogu danych")?;
@@ -562,6 +639,15 @@ impl Store {
         let command = match job {
             Job::Command(value) => value,
             Job::Save(note) => note.save(),
+            Job::ReadQr(path) => {
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                std::fs::File::open(path)?
+                    .take(24 * 1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)?;
+                return Ok(Reply::ScannedQr(decode_invitation(&bytes)?));
+            }
+            Job::DecodeQr(bytes) => return Ok(Reply::ScannedQr(decode_invitation(&bytes)?)),
             Job::SaveDraft(note, base) => {
                 let mut cmd = note.save();
                 cmd["base"] = json!({"title":base.title,"emoji":base.emoji,"body":base.body,"media":base.media});
@@ -625,12 +711,6 @@ impl Store {
             Effect::Poll | Effect::BackgroundSync if result.is_null() => Ok(Reply::Touched),
             Effect::TouchMedia => Ok(Reply::Touched),
             Effect::Addresses => Ok(Reply::Addresses(serde_json::from_value(result)?)),
-            Effect::Invite => Ok(Reply::Invite(
-                result["invite"]
-                    .as_str()
-                    .context("Brak zaproszenia")?
-                    .to_owned(),
-            )),
             Effect::Calendar(_) | Effect::Search(_) => {
                 Ok(Reply::Hits(serde_json::from_value(result)?))
             }
@@ -748,6 +828,7 @@ mod tests {
                 duration_secs: None,
                 recorded_at: None,
                 audio_policy: None,
+                pdf_annotations: vec![],
                 title: "Memo".into(),
                 files: vec![Attachment::from_bytes("audio/wav", vec![1, 2, 3])],
             }],
@@ -780,6 +861,41 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn desktop_calendar_hits_deserialize_inline_times() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store {
+            engine: Engine::open(dir.path())?,
+            images: HashMap::new(),
+            recovery: vec![],
+            editor_saved: false,
+        };
+        let initial = snapshot(store.run(Effect::Refresh, Job::Command(json!({"op":"snapshot"})))?);
+        let note = Note {
+            book_id: initial.books[0].id.clone(),
+            title: "Plan".into(),
+            body: "szkoła od ósmej do 21:37 @{2028-03-03}\nwyniesc smieci o 19 @{2028-03-03}"
+                .into(),
+            ..Default::default()
+        };
+        let _ = snapshot(store.run(Effect::Save, Job::Save(note))?);
+        let reply = store.run(
+            Effect::Calendar(1),
+            Job::Command(json!({"op":"calendar","month":"2028-03"})),
+        )?;
+        let Reply::Hits(hits) = reply else {
+            panic!("expected occurrences")
+        };
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].start_time.as_deref(), Some("08:00"));
+        assert_eq!(hits[0].end_time.as_deref(), Some("21:37"));
+        assert_eq!(hits[0].time_label.as_deref(), Some("08:00–21:37"));
+        assert_eq!(hits[1].start_time.as_deref(), Some("19:00"));
+        assert_eq!(hits[1].end_time, None);
+        assert_eq!(hits[1].time_label.as_deref(), Some("19:00"));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -801,6 +917,27 @@ mod photo_tests {
                 .into_dimensions()?,
             (2048, 683)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cover_gets_a_small_preview_even_when_the_original_is_kept() -> Result<()> {
+        let mut source = Cursor::new(Vec::new());
+        image::RgbImage::from_fn(900, 600, |x, y| {
+            let pattern = (x.wrapping_mul(47) ^ y.wrapping_mul(113)) as u8;
+            image::Rgb([pattern, pattern.wrapping_mul(7), pattern.wrapping_mul(11)])
+        }).write_to(&mut source, image::ImageFormat::Png)?;
+        let original = source.into_inner();
+        let file = prepare_photo("image/png", original.clone(), true)?;
+        assert_eq!(STANDARD.decode(file.data.as_bytes())?, original);
+        let preview = file.preview.as_ref().expect("cover thumbnail");
+        assert!(preview.len() <= 32768);
+        let decoded = STANDARD.decode(preview.as_bytes())?;
+        let image = file.preview_image.as_ref().expect("ready to use before saving");
+        assert_eq!(image.bytes.as_slice(), decoded.as_slice());
+        let (width, height) = image::ImageReader::new(Cursor::new(decoded))
+            .with_guessed_format()?.into_dimensions()?;
+        assert!(width <= 320 && height <= 320);
         Ok(())
     }
 }

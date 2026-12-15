@@ -1,27 +1,30 @@
 use super::*;
-use crate::proofreading::{self, Hint, Kind, Model, Outcome, Slice};
-use std::collections::{BTreeMap, VecDeque};
+use crate::proofreading::{self, Hint, Kind, Slice};
+use notatnik_core::dates_nlp::remap_date_dismissals;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 const DEBOUNCE: Duration = Duration::from_millis(650);
-const RETRY: Duration = Duration::from_secs(8);
 const SLICE_BYTES: usize = 1_200;
 
 pub(super) struct Assistance {
-    model: Model,
     revision: Arc<()>,
     changed: Instant,
     visible: BTreeMap<usize, (Arc<ProjectedBlock>, Range<usize>)>,
     scanned: Vec<Slice>,
-    repeats: Vec<Hint>,
-    checked: VecDeque<(Slice, Option<Hint>)>,
-    grammar: Vec<Hint>,
-    request: Option<(Slice, async_channel::Receiver<Outcome>)>,
-    next_check: Instant,
+    local_hints: Vec<Hint>,
+    dismissed: Vec<DismissedHints>,
     pub(super) punctuation_edits: Option<(Range<usize>, u8)>,
     pub(super) before_backspace: Option<(DocPos, DocPos, String)>,
     pub(super) rejected: Option<(DocPos, String)>,
     pub(super) popup: Option<Suggestion>,
+}
+
+struct DismissedHints {
+    block: usize,
+    kind: Kind,
+    text: String,
+    ranges: Vec<Range<usize>>,
 }
 
 #[derive(Clone)]
@@ -31,18 +34,14 @@ pub struct Suggestion {
 }
 
 impl Assistance {
-    pub(super) fn new(model: Model) -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            model,
             revision: Arc::new(()),
             changed: Instant::now(),
             visible: BTreeMap::new(),
             scanned: Vec::new(),
-            repeats: Vec::new(),
-            checked: VecDeque::new(),
-            grammar: Vec::new(),
-            request: None,
-            next_check: Instant::now(),
+            local_hints: Vec::new(),
+            dismissed: Vec::new(),
             punctuation_edits: None,
             before_backspace: None,
             rejected: None,
@@ -59,11 +58,9 @@ impl Assistance {
         self.before_backspace = None;
         self.punctuation_edits = None;
         if let Some(block) = changed_block {
-            self.repeats.retain(|hint| hint.block != block);
-            self.grammar.retain(|hint| hint.block != block);
+            self.local_hints.retain(|hint| hint.block != block);
         } else {
-            self.repeats.clear();
-            self.grammar.clear();
+            self.local_hints.clear();
         }
     }
 
@@ -92,12 +89,9 @@ impl Assistance {
         let text = &projected.text;
         let (mut start, mut end) = (0, text.len());
         if text.len() > SLICE_BYTES {
-            let at_y = |y: Pixels| match layout.layout.closest_index_for_position(
+            let at_y = |y: Pixels| layout.source_for_position(
                 point(px(0.), (y - layout.bounds.top()).max(px(0.))),
-                layout.line_height,
-            ) {
-                Ok(i) | Err(i) => i.min(text.len()),
-            };
+            );
             start = at_y(viewport.top()).saturating_sub(96);
             end = (at_y(viewport.bottom()) + 160)
                 .min(start + SLICE_BYTES)
@@ -144,16 +138,20 @@ impl Assistance {
                 }
                 let start = span.range.start.max(visible.start);
                 let end = span.range.end.min(visible.end);
-                let text = &projected.text[start..end];
-                if text.trim().len() < 3 {
-                    continue;
+                let variables = variables::literal_ranges(&projected.text)
+                    .filter(|range| range.end > start && range.start < end)
+                    .chain(std::iter::once(end..end));
+                let mut cursor = start;
+                for excluded in variables {
+                    let limit = excluded.start.max(cursor).min(end);
+                    let text = &projected.text[cursor..limit];
+                    if text.trim().len() >= 3 {
+                        slices.push(Slice { block, start: cursor, text: text.to_owned() });
+                        bytes += text.len();
+                    }
+                    cursor = excluded.end.min(end);
+                    if bytes >= 8_000 || slices.len() >= 48 { break; }
                 }
-                slices.push(Slice {
-                    block,
-                    start,
-                    text: text.to_owned(),
-                });
-                bytes += text.len();
                 if bytes >= 8_000 || slices.len() >= 48 {
                     break;
                 }
@@ -166,96 +164,63 @@ impl Assistance {
         slices
     }
 
-    fn can_fix_punctuation(&self, hint: &Hint) -> bool {
-        self.punctuation_edits
-            .as_ref()
-            .is_some_and(|(blocks, _)| blocks.contains(&hint.block))
-            && !self.rejected.as_ref().is_some_and(|(pos, from)| {
-                pos.block == hint.block && pos.offset == hint.range.start && *from == hint.original
-            })
+    pub(super) fn remap_dismissals(&mut self, doc: &RichDoc, lang: &str, structure_changed: bool) {
+        self.dismissed.retain_mut(|dismissed| {
+            let Some(Block::Text { runs, .. }) = doc.blocks.get(dismissed.block) else {
+                return false;
+            };
+            let text = project_runs(runs, lang).text;
+            if dismissed.text != text {
+                if structure_changed {
+                    return false;
+                }
+                remap_date_dismissals(&dismissed.text, &text, &mut dismissed.ranges);
+                dismissed.text = text;
+            }
+            !dismissed.ranges.is_empty()
+        });
     }
 
-    fn grammar(&mut self, caret: DocPos) -> (bool, Option<Hint>) {
-        if let Some((source, receiver)) = &self.request {
-            let finished = match receiver.try_recv() {
-                Ok(Outcome::Checked(result)) => {
-                    self.checked.push_back((source.clone(), result));
-                    if self.checked.len() > 100 {
-                        self.checked.pop_front();
-                    }
-                    true
-                }
-                Ok(Outcome::Unavailable) | Err(async_channel::TryRecvError::Closed) => {
-                    self.next_check = Instant::now() + RETRY;
-                    true
-                }
-                Err(async_channel::TryRecvError::Empty) => false,
-            };
-            if finished {
-                self.request = None;
-            }
-        }
-        if let Some((blocks, _)) = &self.punctuation_edits
-            && let Some(hint) = self
-                .scanned
-                .iter()
-                .filter(|s| blocks.contains(&s.block))
-                .filter_map(proofreading::punctuation)
-                .find(|hint| self.can_fix_punctuation(hint))
+    fn is_dismissed(&self, block: usize, kind: Kind, range: &Range<usize>, original: &str) -> bool {
+        self.dismissed.iter().any(|entry| {
+            entry.block == block
+                && entry.kind == kind
+                && entry.ranges.contains(range)
+                && entry.text.get(range.clone()) == Some(original)
+        })
+    }
+
+    fn dismiss(&mut self, hint: Hint, text: String) {
+        if let Some(entry) = self
+            .dismissed
+            .iter_mut()
+            .find(|entry| entry.block == hint.block && entry.kind == hint.kind)
         {
-            return (false, Some(hint));
+            entry.ranges.push(hint.range);
+        } else {
+            self.dismissed.push(DismissedHints {
+                block: hint.block,
+                kind: hint.kind,
+                text,
+                ranges: vec![hint.range],
+            });
         }
-        let mut candidates: Vec<_> = self
-            .scanned
+    }
+
+    fn pending_punctuation(&self) -> Option<Hint> {
+        let (blocks, _) = self.punctuation_edits.as_ref()?;
+        self.scanned
             .iter()
-            .flat_map(proofreading::sentences)
-            .collect();
-        candidates.sort_unstable_by_key(|s| {
-            let distance = caret
-                .offset
-                .abs_diff(s.start)
-                .min(caret.offset.abs_diff(s.start + s.text.len()));
-            (caret.block.abs_diff(s.block), distance)
-        });
-        let mut hints = Vec::new();
-        let mut next = None;
-        for candidate in candidates.into_iter().take(10) {
-            if let Some((source, hint)) = self
-                .checked
-                .iter()
-                .find(|(sentence, _)| sentence.text == candidate.text)
-            {
-                if let Some(hint) = hint {
-                    let mut hint = hint.clone();
-                    hint.block = candidate.block;
-                    hint.range = candidate.start + (hint.range.start - source.start)
-                        ..candidate.start + (hint.range.end - source.start);
-                    if hint.kind == Kind::Punctuation {
-                        if self.can_fix_punctuation(&hint) {
-                            return (false, Some(hint));
-                        }
-                    } else if hints.len() < 5 {
-                        hints.push(hint);
-                    }
-                }
-            } else if next.is_none() {
-                next = Some(candidate);
-            }
-        }
-        if self.request.is_none()
-            && self.next_check <= Instant::now()
-            && let Some(input) = next
-            && let Some(recv) = self
-                .model
-                .check(input.clone(), Arc::downgrade(&self.revision))
-        {
-            self.request = Some((input, recv));
-        }
-        if self.grammar == hints {
-            return (false, None);
-        }
-        self.grammar = hints;
-        (true, None)
+            .filter(|slice| blocks.contains(&slice.block))
+            .flat_map(proofreading::punctuation)
+            .find(|hint| {
+                !self.is_dismissed(hint.block, hint.kind, &hint.range, &hint.original)
+                    && !self.rejected.as_ref().is_some_and(|(pos, from)| {
+                        pos.block == hint.block
+                            && pos.offset == hint.range.start
+                            && *from == hint.original
+                    })
+            })
     }
 
     pub(super) fn hints<'a>(
@@ -263,18 +228,22 @@ impl Assistance {
         block: usize,
         text: &'a str,
     ) -> impl Iterator<Item = &'a Hint> {
-        self.grammar
+        let matches_text = move |hint: &Hint| {
+            hint.block == block
+                && text.get(hint.range.clone()) == Some(hint.original.as_str())
+        };
+        self.local_hints
             .iter()
-            .chain(&self.repeats)
-            .filter(move |hint| {
-                hint.block == block
-                    && text.get(hint.range.clone()) == Some(hint.original.as_str())
-                    && (hint.kind != Kind::Repetition
-                        || !self.grammar.iter().any(|grammar| {
-                            grammar.block == block
-                                && grammar.range.start < hint.range.end
-                                && hint.range.start < grammar.range.end
-                        }))
+            .enumerate()
+            .filter_map(move |(i, hint)| {
+                (matches_text(hint)
+                    && !self.is_dismissed(block, hint.kind, &hint.range, &hint.original)
+                    && !self.local_hints[..i].iter().any(|earlier| {
+                        earlier.range.start < hint.range.end
+                            && hint.range.start < earlier.range.end
+                            && matches_text(earlier)
+                    }))
+                .then_some(hint)
             })
     }
 }
@@ -293,6 +262,7 @@ impl RichEditor {
                 let Ok(work) = this.update_in(cx, |ed, w, cx| {
                     let state = ed.assistance.as_mut()?;
                     if !w.is_window_active()
+                        || ed.dictating
                         || !ed.focus_handle.is_focused(w)
                         || ed.marked_range.is_some()
                         || ed.dragging
@@ -308,15 +278,10 @@ impl RichEditor {
                     } else {
                         None
                     };
-                    let (changed, punctuation) = state.grammar(caret);
-                    if let Some(hint) = punctuation
+                    if let Some(hint) = state.pending_punctuation()
                         && ed.fix_punctuation(hint, w, cx)
                     {
                         return None;
-                    }
-                    if changed {
-                        cx.emit(RichEditorEvent::Suggestions);
-                        cx.notify();
                     }
                     work
                 }) else {
@@ -325,14 +290,21 @@ impl RichEditor {
                 if let Some((slices, revision)) = work {
                     let hints = cx
                         .background_executor()
-                        .spawn(async move { proofreading::repetitions(&slices) })
+                        .spawn(async move {
+                            // Keep one underline at overlapping punctuation, spelling and synonym hints.
+                            let mut hints: Vec<_> =
+                                slices.iter().flat_map(proofreading::punctuation).collect();
+                            hints.extend(proofreading::spelling(&slices));
+                            hints.extend(proofreading::repetitions(&slices));
+                            hints
+                        })
                         .await;
                     let _ = this.update_in(cx, |ed, _, cx| {
                         if let Some(state) = &mut ed.assistance
                             && revision.ptr_eq(&Arc::downgrade(&state.revision))
-                            && state.repeats != hints
+                            && state.local_hints != hints
                         {
-                            state.repeats = hints;
+                            state.local_hints = hints;
                             cx.emit(RichEditorEvent::Suggestions);
                             cx.notify();
                         }
@@ -391,8 +363,13 @@ impl RichEditor {
     }
 
     pub(super) fn autocorrect(&mut self, delimiter: &str) -> Option<(DocPos, DocPos, String)> {
-        let assist = self.assistance.as_mut()?;
         let caret = self.doc.selection.head;
+        let projected = self.active_block_text();
+        let word_end = caret.offset.saturating_sub(delimiter.len());
+        if variables::literal_ranges(&projected).any(|range| range.start < word_end && word_end <= range.end) {
+            return None;
+        }
+        let assist = self.assistance.as_mut()?;
         let (origin, text, offset) = self.doc.prose_run_at(caret, &self.lang)?;
         let word_end = offset.checked_sub(delimiter.len())?;
         let before = text.get(..word_end)?;
@@ -430,14 +407,16 @@ impl RichEditor {
             block: caret.block,
             offset: origin + start,
         };
-        if assist
-            .rejected
-            .as_ref()
-            .is_some_and(|(at, rejected)| *at == pos && rejected == word)
+        if assist.is_dismissed(pos.block, Kind::Spelling, &(pos.offset..origin + word_end), word)
+            || assist
+                .rejected
+                .as_ref()
+                .is_some_and(|(at, rejected)| *at == pos && rejected == word)
         {
             return None;
         }
-        let replacement = proofreading::correction(word)?;
+        let replacement = proofreading::correction(word)
+            .or_else(|| proofreading::contextual_correction(text, start..word_end))?;
         let original = word.to_owned();
         if self.doc.replace_prose(
             caret.block,
@@ -467,6 +446,24 @@ impl RichEditor {
             return true;
         }
         false
+    }
+
+    pub fn reject_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.assistance else {
+            return;
+        };
+        let Some(Suggestion { hint, .. }) = state.popup.take() else {
+            return;
+        };
+        if let Some(Block::Text { runs, .. }) = self.doc.blocks.get(hint.block) {
+            let text = project_runs(runs, &self.lang).text;
+            if text.get(hint.range.clone()) == Some(hint.original.as_str()) {
+                state.dismiss(hint, text);
+            }
+        }
+        self.focus_handle.focus(window, cx);
+        cx.emit(RichEditorEvent::Suggestions);
+        cx.notify();
     }
 
     pub fn apply_suggestion(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -516,7 +513,7 @@ impl RichEditor {
         let Some((hint, bounds)) = state.hints(block, &projected.text).find_map(|hint| {
             range_rects(
                 &layout.layout,
-                hint.range.clone(),
+                layout.display_range(hint.range.clone()),
                 layout.bounds,
                 layout.line_height,
                 px(0.),
@@ -533,5 +530,43 @@ impl RichEditor {
         });
         cx.emit(RichEditorEvent::Suggestions);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Assistance, Hint, Kind, RichDoc, Slice, proofreading};
+
+    #[test]
+    fn dismissed_punctuation_stays_hidden_after_rescan_and_edit_before_it() {
+        let scan = |text: &str| Slice {
+            block: 0,
+            start: 0,
+            text: text.to_owned(),
+        };
+        let text = "Wiem że wracasz. Wiem że to trudne.";
+        let mut state = Assistance::new();
+        let hints = proofreading::punctuation(&scan(text));
+        state.dismiss(hints[0].clone(), text.to_owned());
+        state.invalidate(Some(0));
+        state.local_hints = proofreading::punctuation(&scan(text));
+        state.local_hints.push(Hint {
+            kind: Kind::Repetition,
+            choices: vec!["Rozumiem".to_owned()],
+            ..hints[0].clone()
+        });
+        assert_eq!(state.hints(0, text).collect::<Vec<_>>(), [&hints[1]]);
+
+        let edited = "Już wiem, ale Wiem że wracasz. Wiem że to trudne.";
+        let doc = RichDoc::from_markdown(edited);
+        state.remap_dismissals(&doc, "pl", false);
+        state.scanned = vec![scan(edited)];
+        state.local_hints = proofreading::punctuation(&state.scanned[0]);
+        state.punctuation_edits = Some((0..1, 3));
+        assert_eq!(state.hints(0, edited).count(), 1);
+        assert_eq!(
+            state.pending_punctuation().unwrap().range.start,
+            edited.rfind("Wiem").unwrap()
+        );
     }
 }

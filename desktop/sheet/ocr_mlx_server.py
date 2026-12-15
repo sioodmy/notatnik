@@ -600,9 +600,43 @@ def load_glm_ocr(model_dir: Path) -> tuple[GlmOcrModel, Tokenizer]:
     return model, tokenizer
 
 
+class LoraLinear(nn.Module):
+    def __init__(self, base, a, b):
+        super().__init__()
+        self.base = base
+        self.a = a
+        self.b = b
+
+    def __call__(self, x):
+        original = self.base(x)
+        delta = ((x.astype(mx.float32) @ self.a.T) @ self.b.T) * 2.0  # alpha 16 / rank 8
+        return original + delta.astype(original.dtype)
+
+
+def apply_polish_lora(model, path):
+    tensors = mx.load(str(path))
+    hidden_size = int(model.cfg["text_config"]["hidden_size"])
+    for index, layer in enumerate(model.language_model.model.layers):
+        attention = layer.self_attn
+        for projection in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            key = f"base_model.model.model.language_model.layers.{index}.self_attn.{projection}"
+            a = tensors.pop(f"{key}.lora_A.weight")
+            b = tensors.pop(f"{key}.lora_B.weight")
+            base = getattr(attention, projection)
+            input_size = attention.num_heads * attention.head_dim if projection == "o_proj" else hidden_size
+            if a.shape != (8, input_size) or b.shape != (base.weight.shape[0], 8):
+                raise ValueError(f"Niezgodny adapter GLM-OCR: {projection}, warstwa {index}")
+            setattr(attention, projection, LoraLinear(base, a, b))
+    if tensors:
+        raise ValueError("Adapter GLM-OCR zawiera nieużyte wagi.")
+    mx.eval(model.parameters())
+
+
 class GlmOcrEngine:
-    def __init__(self, model_dir: Path):
+    def __init__(self, model_dir: Path, adapter: Path | None = None):
         self.model, self.tokenizer = load_glm_ocr(model_dir)
+        if adapter is not None:
+            apply_polish_lora(self.model, adapter)
         self._lock = threading.Lock()
         self._cached_img_key: str | None = None
         self._cached_img_feats: mx.array | None = None
@@ -724,11 +758,12 @@ def _extract_prompt_and_image(messages: list[dict]) -> tuple[str, bytes]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
+    parser.add_argument("--lora", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
 
-    engine = GlmOcrEngine(Path(args.model))
+    engine = GlmOcrEngine(Path(args.model), args.lora)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):

@@ -29,9 +29,11 @@ from ocr_runtime import (
     ensure_llama_server,
     find_existing_mlx_ocr_model,
     find_mlx_omarchy,
+    gguf_lora_path,
     friendly_server_error,
     mlx_log_path,
     mlx_ocr_cache_dir,
+    mlx_ocr_download_url,
     mlx_ocr_repo,
     mlx_ocr_server_script,
     model_cache_dir,
@@ -377,7 +379,7 @@ class OcrManager:
         if free < int(MLX_OCR_DOWNLOAD_MB * 1024 * 1024 * 1.08):
             raise RuntimeError(f"Za mało miejsca na dysku (wolne {free // (1024 * 1024)} MB).")
 
-        base_url = f"https://huggingface.co/{repo}/resolve/main"
+        base_url = mlx_ocr_download_url(repo)
         self._note_progress(gen, "downloading", "Pobieranie konfiguracji GLM-OCR MLX…", 1)
         if self._stop_if_cancelled(gen):
             return None
@@ -468,7 +470,9 @@ class OcrManager:
     def _launch_server(self, binary, model_path, mmproj_path, use_gpu):
         port = _pick_free_port()
         threads = _detect_optimal_threads()
-        command = build_server_command(binary, model_path, mmproj_path, port, threads, use_gpu)
+        command = build_server_command(
+            binary, model_path, mmproj_path, port, threads, use_gpu, lora=gguf_lora_path(model_path)
+        )
         log_path = runtime_log_path()
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_handle = open(log_path, "wb")
@@ -679,17 +683,17 @@ class OcrManager:
             {
                 "model": "glm-ocr",
                 "temperature": 0.0,
-                "max_tokens": 256,
+                "max_tokens": 384 if prompt == "Formula Recognition:" else 256,
                 "cache_prompt": True,
                 "messages": [
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": prompt},
                             {
                                 "type": "image_url",
                                 "image_url": {"url": f"data:image/png;base64,{image_b64}"},
                             },
+                            {"type": "text", "text": prompt},
                         ],
                     }
                 ],

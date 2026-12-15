@@ -6,8 +6,8 @@ import { cleanWhisperTranscript } from './text';
 import { formatTimestampTag, localYmd } from './transcript';
 
 const WHISPER_FILENAME = 'ggml-small-q5_1.bin';
-const WHISPER_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin';
-const MIN_WHISPER_BYTES = 80 * 1024 * 1024;
+const WHISPER_URL = `https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/${WHISPER_FILENAME}`;
+const WHISPER_BYTES = 190_085_487;
 const IDLE_RELEASE_MS = 120_000;
 const CHUNK_MS = 60_000;
 const SHORT_LIMIT_SECS = 45;
@@ -26,6 +26,7 @@ let ctx: WhisperContext | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let status: WhisperStatus = { kind: 'idle' };
 let busy = false;
+let releaseRequested = false;
 let modelPromise: Promise<string> | null = null;
 
 const statusListeners = new Set<StatusListener>();
@@ -34,8 +35,8 @@ const progressListeners = new Set<ProgressListener>();
 
 type DictateJob = {
   kind: 'dictate';
-  data: string;
-  mime: string;
+  pcm: ArrayBuffer;
+  signal: AbortSignal;
   language: 'pl' | 'en';
   resolve: (text: string) => void;
   reject: (err: Error) => void;
@@ -83,16 +84,17 @@ function toFileUri(path: string) {
 
 async function whisperModelPath(): Promise<string> {
   const base = await modelDirectory();
-  const dirUri = toFileUri(`${base}/whisper`);
-  await LegacyFS.makeDirectoryAsync(dirUri, { intermediates: true }).catch(() => {});
   return `${base}/whisper/${WHISPER_FILENAME}`;
+}
+
+async function hasCompleteModel(uri: string) {
+  const info = await LegacyFS.getInfoAsync(uri);
+  return info.exists && !info.isDirectory && info.size === WHISPER_BYTES;
 }
 
 export async function isWhisperInstalled(): Promise<boolean> {
   try {
-    const path = await whisperModelPath();
-    const info = await LegacyFS.getInfoAsync(toFileUri(path));
-    return info.exists && !info.isDirectory && (info.size ?? 0) >= MIN_WHISPER_BYTES;
+    return await hasCompleteModel(toFileUri(await whisperModelPath()));
   } catch {
     return false;
   }
@@ -103,42 +105,42 @@ async function ensureWhisperModel(en: boolean): Promise<string> {
   modelPromise = (async () => {
     const path = await whisperModelPath();
     const uri = toFileUri(path);
-    const info = await LegacyFS.getInfoAsync(uri);
-    if (info.exists && !info.isDirectory && (info.size ?? 0) >= MIN_WHISPER_BYTES) {
-      return path;
-    }
+    if (await hasCompleteModel(uri)) return path;
+    await LegacyFS.makeDirectoryAsync(uri.slice(0, uri.lastIndexOf('/')), { intermediates: true });
     const partUri = `${uri}.part`;
-    let lastPct = -1;
+    let lastPct = 0;
+    const reportDownload = (pct: number, done: number) => {
+      const mbDone = Math.round(done / (1024 * 1024));
+      const mbTotal = Math.round(WHISPER_BYTES / (1024 * 1024));
+      emitStatus({
+        kind: 'downloading',
+        progress: pct,
+        detail: en ? `Downloading Whisper Small · ${mbDone}/${mbTotal} MB` : `Pobieranie Whisper Small · ${mbDone}/${mbTotal} MB`,
+      });
+    };
+    reportDownload(0, 0);
     const download = LegacyFS.createDownloadResumable(
       WHISPER_URL,
       partUri,
       {},
       prog => {
-        const total = prog.totalBytesExpectedToWrite || 190 * 1024 * 1024;
-        const pct = Math.min(99, Math.round((prog.totalBytesWritten / total) * 100));
+        const pct = Math.min(99, Math.round((prog.totalBytesWritten / WHISPER_BYTES) * 100));
         if (pct !== lastPct) {
           lastPct = pct;
-          const mbDone = Math.round(prog.totalBytesWritten / (1024 * 1024));
-          const mbTot = Math.round(total / (1024 * 1024));
-          emitStatus({
-            kind: 'downloading',
-            progress: pct,
-            detail: en ? `Downloading Whisper Small · ${mbDone}/${mbTot} MB` : `Pobieranie Whisper Small · ${mbDone}/${mbTot} MB`,
-          });
+          reportDownload(pct, prog.totalBytesWritten);
         }
       },
     );
-    const result = await download.downloadAsync();
-    if (!result || (result.status !== 200 && result.status !== 206)) {
-      throw new Error(en ? 'Could not download Whisper Small model.' : 'Nie udało się pobrać modelu Whisper Small.');
+    try {
+      const result = await download.downloadAsync();
+      if (result?.status !== 200 || !(await hasCompleteModel(partUri))) {
+        throw new Error(en ? 'Could not download the full Whisper model.' : 'Nie udało się pobrać pełnego modelu Whisper.');
+      }
+      await LegacyFS.moveAsync({ from: partUri, to: uri });
+      return path;
+    } finally {
+      await LegacyFS.deleteAsync(partUri, { idempotent: true }).catch(() => {});
     }
-    await LegacyFS.deleteAsync(uri, { idempotent: true }).catch(() => {});
-    await LegacyFS.moveAsync({ from: partUri, to: uri });
-    const verified = await LegacyFS.getInfoAsync(uri);
-    if (!verified.exists || (verified.size ?? 0) < MIN_WHISPER_BYTES) {
-      throw new Error(en ? 'Downloaded Whisper model is incomplete.' : 'Pobrany model Whisper jest niekompletny.');
-    }
-    return path;
   })().finally(() => {
     modelPromise = null;
   });
@@ -157,6 +159,10 @@ export async function releaseWhisper() {
     clearTimeout(idleTimer);
     idleTimer = null;
   }
+  if (busy) {
+    releaseRequested = true;
+    return;
+  }
   const current = ctx;
   ctx = null;
   if (current) {
@@ -165,13 +171,7 @@ export async function releaseWhisper() {
 }
 
 async function ensureContext(en: boolean): Promise<WhisperContext> {
-  if (ctx) {
-    scheduleIdleRelease();
-    return ctx;
-  }
-  const path = await ensureWhisperModel(en);
-  ctx = await initWhisper({ filePath: path });
-  scheduleIdleRelease();
+  if (!ctx) ctx = await initWhisper({ filePath: await ensureWhisperModel(en) });
   return ctx;
 }
 
@@ -191,11 +191,11 @@ async function transcribeWavChunked(
   context: WhisperContext,
   wavPath: string,
   language: 'pl' | 'en',
-  timestamped: boolean,
   onProgress?: (pct: number, partial: string) => void,
 ): Promise<{ text: string; durationSecs: number }> {
   const durationSecs = await wavDurationSecs(wavPath);
   if (durationSecs <= SHORT_LIMIT_SECS) {
+    await drainDictationChunks(context);
     const { promise } = context.transcribe(wavPath, {
       language,
       maxThreads: 4,
@@ -210,6 +210,7 @@ async function transcribeWavChunked(
   const lines: string[] = [];
 
   for (let i = 0; i < totalChunks; i++) {
+    await drainDictationChunks(context);
     const offset = i * CHUNK_MS;
     const duration = Math.min(CHUNK_MS, totalMs - offset);
     const { promise } = context.transcribe(wavPath, {
@@ -219,63 +220,65 @@ async function transcribeWavChunked(
       duration,
       onProgress: chunkPct => {
         const overall = Math.min(99, Math.round(((i + chunkPct / 100) / totalChunks) * 100));
-        onProgress?.(overall, lines.join(timestamped ? '\n' : ' '));
+        onProgress?.(overall, lines.join('\n'));
       },
     });
     const res = await promise;
     const cleaned = cleanWhisperTranscript(res.result ?? '');
     if (cleaned) {
-      if (timestamped) {
-        const tag = formatTimestampTag(Math.floor(offset / 1000), useHours);
-        lines.push(`${tag} ${cleaned}`);
-      } else {
-        lines.push(cleaned);
-      }
+      const tag = formatTimestampTag(Math.floor(offset / 1000), useHours);
+      lines.push(`${tag} ${cleaned}`);
     }
     const donePct = Math.min(99, Math.round(((i + 1) / totalChunks) * 100));
-    onProgress?.(donePct, lines.join(timestamped ? '\n' : ' '));
+    onProgress?.(donePct, lines.join('\n'));
   }
   return {
-    text: lines.join(timestamped ? '\n' : ' ').trim(),
+    text: lines.join('\n').trim(),
     durationSecs,
   };
+}
+
+async function decodeDictationChunk(context: WhisperContext, job: DictateJob) {
+  if (job.signal.aborted) return job.resolve('');
+  const { promise, stop } = context.transcribeData(job.pcm, { language: job.language, maxThreads: 4 });
+  const abort = () => { void stop().catch(() => {}); };
+  job.signal.addEventListener('abort', abort, { once: true });
+  try {
+    const result = await promise;
+    job.resolve(job.signal.aborted || result.isAborted ? '' : cleanWhisperTranscript(result.result ?? ''));
+  } finally {
+    job.signal.removeEventListener('abort', abort);
+  }
+}
+
+async function drainDictationChunks(context: WhisperContext) {
+  let chunk: DictateJob | undefined;
+  while ((chunk = dictateQueue.shift())) {
+    try {
+      await decodeDictationChunk(context, chunk);
+    } catch (error) {
+      chunk.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
 }
 
 async function drainQueue() {
   if (busy) return;
   const job: DictateJob | NoteJob | undefined = dictateQueue.shift() ?? urgentQueue.shift() ?? lazyQueue.shift();
   if (!job) return;
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
   busy = true;
   const en = job.language === 'en';
   let wavPath: string | null = null;
   try {
+    if (job.kind === 'dictate' && job.signal.aborted) return job.resolve('');
     const context = await ensureContext(en);
     if (job.kind === 'dictate') {
-      emitStatus({
-        kind: 'transcribing',
-        detail: en ? 'Transcribing dictation…' : 'Transkrypcja dyktowania…',
-      });
-      wavPath = await decodeAudioToWav16k(job.data, job.mime);
-      const { text } = await transcribeWavChunked(context, wavPath, job.language, false);
-      let tagged = text;
-      if (text.trim()) {
-        try {
-          const parsed = await execute({
-            op: 'parseDates',
-            text,
-            anchorDate: localYmd(),
-            isLong: false,
-          });
-          if (typeof parsed?.text === 'string' && parsed.text.trim()) {
-            tagged = parsed.text.trim();
-          }
-        } catch {
-          // Keep raw text if parseDates fails
-        }
-      }
+      await decodeDictationChunk(context, job);
       emitStatus({ kind: 'idle' });
-      scheduleIdleRelease();
-      job.resolve(tagged);
     } else {
       const key = `${job.noteId}:${job.mediaId}`;
       try {
@@ -291,7 +294,6 @@ async function drainQueue() {
           context,
           wavPath,
           job.language,
-          true,
           (pct, partial) => {
             if (job.urgent) {
               emitStatus({
@@ -303,6 +305,9 @@ async function drainQueue() {
             progressListeners.forEach(fn => fn(job.noteId, job.mediaId, pct, partial));
           },
         );
+        if (!rawTranscript) {
+          throw new Error(en ? 'No speech detected in this recording.' : 'Nie rozpoznano mowy w tym nagraniu.');
+        }
         const snap = await execute({
           op: 'setTranscript',
           noteId: job.noteId,
@@ -316,7 +321,6 @@ async function drainQueue() {
         const finalTranscript = typeof savedMedia?.transcript === 'string' ? savedMedia.transcript : rawTranscript;
         transcriptListeners.forEach(fn => fn(job.noteId, job.mediaId, finalTranscript));
         emitStatus({ kind: 'idle' });
-        scheduleIdleRelease();
       } finally {
         queuedKeys.delete(key);
       }
@@ -338,14 +342,22 @@ async function drainQueue() {
     if (wavPath) {
       void LegacyFS.deleteAsync(toFileUri(wavPath), { idempotent: true }).catch(() => {});
     }
+    if (releaseRequested) {
+      releaseRequested = false;
+      const current = ctx;
+      ctx = null;
+      if (current) await current.release().catch(() => {});
+    } else if (ctx) {
+      scheduleIdleRelease();
+    }
     busy = false;
     void drainQueue();
   }
 }
 
-export function transcribeDictation(base64Audio: string, mime: string, language: 'pl' | 'en'): Promise<string> {
+export function transcribeDictationChunk(pcm: ArrayBuffer, language: 'pl' | 'en', signal: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    dictateQueue.push({ kind: 'dictate', data: base64Audio, mime, language, resolve, reject });
+    dictateQueue.push({ kind: 'dictate', pcm, language, signal, resolve, reject });
     void drainQueue();
   });
 }
@@ -356,8 +368,10 @@ export function requestNoteTranscription(noteId: string, block: Media, language:
   const key = `${noteId}:${block.id}`;
   if (urgent) {
     const idx = lazyQueue.findIndex(j => j.noteId === noteId && j.mediaId === block.id);
-    if (idx !== -1) lazyQueue.splice(idx, 1);
-    if (!urgentQueue.some(j => j.noteId === noteId && j.mediaId === block.id)) {
+    if (idx !== -1) {
+      const [job] = lazyQueue.splice(idx, 1);
+      urgentQueue.push({ ...job, urgent: true });
+    } else if (!queuedKeys.has(key)) {
       queuedKeys.add(key);
       urgentQueue.push({
         kind: 'note',

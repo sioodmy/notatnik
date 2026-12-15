@@ -1,12 +1,17 @@
+import type { VariableBook } from './variables';
+
 export type Settings = {
   language: 'pl' | 'en';
-  theme: 'light' | 'dark' | 'rose';
+  theme: string;
   sleepDays: 0 | 7 | 14 | 30 | 90;
   audioCleanupDays?: 0 | 7 | 14 | 30 | 90;
   audioCleanupMinMb?: 0 | 1 | 2 | 5 | 10;
 };
 
 export type AudioPolicy = 'keep' | 'auto7' | 'auto14' | 'auto30' | 'auto90';
+
+export type PairedDevice = { id: string; name: string | null; readOnly: boolean; expiresAt: number | null };
+export type Invitation = { id: string; code: string; qr: string; expiresAt: number };
 
 export type Book = {
   id: string;
@@ -15,6 +20,7 @@ export type Book = {
   connected: boolean;
   address?: string | null;
   listening?: boolean;
+  devices?: PairedDevice[];
   unlocked: boolean;
   protected: boolean;
   readOnly: boolean;
@@ -23,12 +29,16 @@ export type Book = {
 export type Attachment = { mime: string; data: string; preview?: string; page?: number };
 export type Media = {
   id: string;
-  kind: 'album' | 'audio' | 'sheet' | 'pdf' | 'transcript';
+  kind: 'album' | 'audio' | 'sheet' | 'pdf' | 'transcript' | 'kanban';
   title: string;
   files: Attachment[];
   peaks?: number[];
   pages?: number;
   text?: string;
+  pdfAnnotations?: ({ page: number } & (
+    | { kind: 'ink'; points: [number, number][] }
+    | { kind: 'highlight'; rects: [number, number, number, number][] }
+  ))[];
   transcript?: string;
   durationSecs?: number;
   recordedAt?: number;
@@ -45,8 +55,8 @@ export type Draft = {
 };
 export type Note = Draft & { id: string; revision: string; modified: number; lastMediaUse?: number; conflictOf?: string | null; hidden: boolean };
 export type Hit = { id: string; line: number; text: string };
-export type Occurrence = Hit & { date: string; column: number; length: number };
-export type Snapshot = { snapshotToken?: string; books: Book[]; notes: Note[]; settings: Settings; createdId?: string };
+export type Occurrence = Hit & { date: string; column: number; length: number; startTime?: string; endTime?: string; timeLabel?: string };
+export type Snapshot = { variables?: Record<string, VariableBook>; snapshotToken?: string; books: Book[]; notes: Note[]; settings: Settings; createdId?: string };
 export type SnapshotUpdate = Omit<Snapshot,'notes'> & {notes:((Omit<Note,"media"> & {media:Media[] | number}) | number)[]};
 
 export function expandSnapshot(update: SnapshotUpdate, base?: Snapshot): Snapshot {
@@ -76,12 +86,14 @@ export type Command =
   | { op: 'unlock'; bookId: string; password: string }
   | ({ op: 'settings' } & Settings)
   | { op: 'connect'; bookId: string; address: string }
+  | { op: 'invite'; bookId: string; readOnly: boolean; address?: string }
+  | { op: 'revokeDevice'; bookId: string; deviceId: string }
   | { op: 'sync' | 'disconnect'; bookId: string; changesOnly?: boolean }
-  | { op: 'join'; invite: string }
+  | { op: 'join'; invite: string; name?: string }
   | { op: 'convertAudioToText'; noteId: string; mediaId: string }
   | { op: 'setAudioPolicy'; noteId: string; mediaId: string; policy: AudioPolicy | null }
   | { op: 'sweepAudioCleanup'; nowMs?: number };
-export type Mutate = (command: Command) => Promise<Snapshot | undefined>;
+export type Mutate = (command: Command, quiet?: boolean) => Promise<(Snapshot & { invitation?: Invitation }) | undefined>;
 
 // Input feedback only: the native engine validates the socket and binds it.
 export function isLocalAddress(value: string) {
@@ -108,6 +120,7 @@ export function redact(snapshot: Snapshot): Snapshot {
   return {
     ...snapshot,
     snapshotToken: undefined,
+    variables: undefined,
     books: snapshot.books.map(book => ({ ...book, unlocked: false })),
     notes: snapshot.notes.filter(n => !n.hidden),
   };

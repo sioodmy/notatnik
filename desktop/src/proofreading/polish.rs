@@ -69,15 +69,6 @@ pub fn load() {
     });
 }
 
-pub(super) fn plausible_recognition(before: &str, after: &str) -> bool {
-    let Some(spelling) = SPELLING.get() else {
-        return false;
-    };
-    let before = spelling.frequency(before).unwrap_or(0);
-    let after = spelling.frequency(after).unwrap_or(0);
-    after >= 25 && after >= before.saturating_mul(5)
-}
-
 pub fn correction(raw: &str) -> Option<String> {
     let spelling = SPELLING.get()?;
     let chars: Vec<_> = raw.chars().collect();
@@ -86,6 +77,7 @@ pub fn correction(raw: &str) -> Option<String> {
             .chars()
             .all(|c| "aąbcćdeęfghijklłmnńoópqrsśtuvwxyzźż".contains(c))
         || spelling.frequency(raw).is_some()
+        || super::context_gru::protects(raw)
     {
         return None;
     }

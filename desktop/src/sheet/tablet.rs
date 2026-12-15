@@ -1,18 +1,12 @@
 //! Cross-platform graphics tablet (Wacom, Huion, XP-Pen, etc.) stylus bridge.
 //!
-//! Provides lock-free, low-latency hardware stylus telemetry (pressure, tilt,
-//! proximity, flipped eraser end, barrel buttons) to the canvas ink engine.
-//!
-//! On Linux, runs an unprivileged background listener that uses:
-//! 1. Standard read-only Linux `evdev` (`/dev/input/event*`) when the user has
-//!    read permission on a stylus device (works identically on Wayland & X11).
-//! 2. X11 XInput2 raw motion events (`XI_RawMotion` via `x11rb`) when `DISPLAY`
-//!    is available and no `evdev` tablet is open (works 100% unprivileged on X11).
-//!
-//! If neither backend can observe a hardware tablet (e.g., mouse-only setup or
-//! Wayland without `input` group), `sample()` cleanly reports `stylus_active: false`
-//! and `pressure: None` so the ink engine seamlessly uses high-precision velocity
-//! dynamics with zero errors or overhead.
+//! Native Wayland tablet events carry position, contact, pressure, and tilt.
+//! For tablets presented as a pointer, Linux reads pressure and tilt from evdev
+//! when accessible or from XInput2. The ink engine uses velocity when pressure
+//! is unavailable.
+
+#[cfg(target_os = "linux")]
+pub mod wayland;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -100,6 +94,10 @@ impl TabletMonitor {
 
     /// Lock-free snapshot of the current hardware stylus state.
     pub fn sample(&self) -> TabletSample {
+        #[cfg(target_os = "linux")]
+        if let Some(sample) = wayland::dispatch_sample() {
+            return sample;
+        }
         let last_ms = self.shared.last_event_ms.load(Ordering::Acquire);
         if last_ms == 0 {
             return TabletSample::default();

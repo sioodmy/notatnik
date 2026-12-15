@@ -5,7 +5,7 @@ use super::model::{NibKind, PointF, StabilizerLevel};
 
 pub const PEN_COLORS: &[(&str, &str)] = &[
     ("#262423", "Grafit"),
-    ("#b44635", "Terakota"),
+    ("#484f86", "Indygo"),
     ("#285d8f", "Kobalt"),
     ("#356e4d", "Las"),
     ("#754c91", "Śliwka"),
@@ -13,19 +13,19 @@ pub const PEN_COLORS: &[(&str, &str)] = &[
 ];
 
 pub const HIGHLIGHT_COLORS: &[(&str, &str)] = &[
-    ("#ebc242", "Żółty"),
-    ("#f09c8a", "Koralowy"),
+    ("#b4bff5", "Barwinkowy"),
+    ("#d5aee4", "Liliowy"),
     ("#8cc5e8", "Błękitny"),
     ("#96d1a4", "Miętowy"),
 ];
 
 pub const FILL_COLORS: &[(&str, &str)] = &[
     ("transparent", "Brak wypełnienia"),
-    ("#f9eae5", "Terakota delikatna"),
+    ("#edf0fb", "Indygo delikatne"),
     ("#eaf1f8", "Błękitny delikatny"),
     ("#eaf4ee", "Miętowy delikatny"),
     ("#f3edf7", "Lawendowy delikatny"),
-    ("#fbf5e4", "Kremowy"),
+    ("#f0f3f6", "Popielaty delikatny"),
 ];
 
 pub const PEN_WIDTHS: &[(f32, &str)] = &[

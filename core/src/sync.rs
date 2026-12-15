@@ -1,5 +1,5 @@
 use crate::{
-    Repository,
+    Repository, archive,
     crypto::{Secret, Vault, random},
     model::{Book, Document, Entry, Id},
     reconcile::{self, Ancestors},
@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use qrcode::{Color, QrCode};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -30,6 +31,8 @@ pub enum Connection {
         reader: [u8; 32],
         editor: [u8; 32],
         version: Id,
+        #[serde(default)]
+        devices: Vec<Device>,
     },
     Paired {
         invite: Invite,
@@ -48,14 +51,76 @@ pub struct Invite {
     public: [u8; 32],
     secret: [u8; 32],
     read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<Id>,
 }
 
-const PREFIX: &str = "notatnik1.";
+const LEGACY_PREFIX: &str = "notatnik1.";
+const PREFIX: &str = "notatnik2.";
+const INVITE_TTL_MS: u64 = 10 * 60 * 1000;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Device {
+    id: Id,
+    secret: [u8; 32],
+    read_only: bool,
+    name: Option<String>,
+    expires_at: u64,
+}
+
+impl Device {
+    fn active(&self, now: u64) -> bool {
+        self.name.is_some() || now < self.expires_at
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSummary<'a> {
+    id: Id,
+    read_only: bool,
+    name: Option<&'a str>,
+    expires_at: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Invitation {
+    id: Id,
+    code: String,
+    qr: String,
+    expires_at: u64,
+}
+
+fn qr_png(code: &str) -> Result<String> {
+    let qr = QrCode::new(code)?;
+    let width = qr.width();
+    let colors = qr.into_colors();
+    let scale = 6;
+    let side = (width + 8) * scale;
+    let mut pixels = vec![255; side * side];
+    for (i, color) in colors.into_iter().enumerate() {
+        if color == Color::Dark {
+            let x = (i % width + 4) * scale;
+            let y = (i / width + 4) * scale;
+            for row in y..y + scale {
+                pixels[row * side + x..row * side + x + scale].fill(0);
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut png = png::Encoder::new(&mut bytes, side as u32, side as u32);
+        png.set_color(png::ColorType::Grayscale);
+        png.write_header()?.write_image_data(&pixels)?;
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
 
 impl Invite {
     fn send(&self, req: Request) -> Result<Reply> {
         let mut header = [0; 17];
-        header[..16].copy_from_slice(self.space.as_bytes());
+        header[..16].copy_from_slice(self.device.unwrap_or(self.space).as_bytes());
         header[16] = u8::from(self.read_only);
         let mut link = Channel::dial(self.address, &header, &self.public, &self.secret)?;
         link.send(&req)?;
@@ -63,19 +128,53 @@ impl Invite {
     }
     pub fn parse(text: &str) -> Result<Self> {
         ensure!(text.len() < 2048, "Invalid invitation");
-        let raw = text
-            .trim()
-            .strip_prefix(PREFIX)
-            .context("Not a Sputnik invitation")?;
-        let invite: Self = serde_json::from_slice(&B64.decode(raw)?)?;
+        let text = text.trim();
+        let invite: Self = if let Some(raw) = text.strip_prefix(PREFIX) {
+            let (address, payload) = raw.rsplit_once('.').context("Invalid invitation")?;
+            let bytes: [u8; 97] = B64
+                .decode(payload)?
+                .try_into()
+                .map_err(|_| anyhow!("Invalid invitation"))?;
+            ensure!(bytes[96] <= 1, "Invalid access level");
+            Self {
+                address: address.parse()?,
+                space: Id::from_slice(&bytes[..16])?,
+                device: Some(Id::from_slice(&bytes[16..32])?),
+                public: bytes[32..64].try_into()?,
+                secret: bytes[64..96].try_into()?,
+                read_only: bytes[96] == 1,
+            }
+        } else {
+            let raw = text
+                .strip_prefix(LEGACY_PREFIX)
+                .context("Not a Sputnik invitation")?;
+            let invite: Self = serde_json::from_slice(&B64.decode(raw)?)?;
+            ensure!(invite.device.is_none(), "Invalid invitation");
+            invite
+        };
         transport::validate(invite.address)?;
         Ok(invite)
     }
     pub fn space(&self) -> Id {
         self.space
     }
-    pub fn join(self) -> Result<Book> {
-        let Reply::Data { version, document } = self.send(Request::Pull(None))? else {
+    pub fn device(&self) -> Option<Id> {
+        self.device
+    }
+    pub fn join(mut self, claim: Option<([u8; 32], bool)>, name: String) -> Result<Book> {
+        let reply = if let Some((secret, retry)) = claim {
+            let mut paired = self.clone();
+            paired.secret = secret;
+            let reply = match retry.then(|| paired.send(Request::Pull(None))) {
+                Some(Ok(reply)) => reply,
+                _ => self.send(Request::Pair { name, secret })?,
+            };
+            self = paired;
+            reply
+        } else {
+            self.send(Request::Pull(None))?
+        };
+        let Reply::Data { version, document } = reply else {
             bail!("Peer did not provide a notebook")
         };
         document.validate()?;
@@ -103,6 +202,7 @@ impl Connection {
             reader: random()?,
             editor: random()?,
             version: Id::new_v4(),
+            devices: Vec::new(),
         })
     }
     pub fn shared_vault(&self) -> Result<Option<Vault>> {
@@ -136,29 +236,64 @@ impl Connection {
             *version = Id::new_v4()
         }
     }
-    pub fn invite(&self, read_only: bool) -> Result<String> {
+    pub fn devices(&self) -> Vec<DeviceSummary<'_>> {
+        let Self::Listen { devices, .. } = self else {
+            return Vec::new();
+        };
+        let now = archive::now();
+        devices
+            .iter()
+            .filter(|device| device.active(now))
+            .map(|device| DeviceSummary {
+                id: device.id,
+                name: device.name.as_deref(),
+                read_only: device.read_only,
+                expires_at: device.name.is_none().then_some(device.expires_at),
+            })
+            .collect()
+    }
+    pub fn revoke(&mut self, id: Id) -> Result<()> {
+        let Self::Listen { devices, .. } = self else {
+            bail!("Only the inviting device can remove devices")
+        };
+        devices.retain(|device| device.id != id);
+        Ok(())
+    }
+    pub fn invite(&mut self, read_only: bool) -> Result<Invitation> {
         let Self::Listen {
             address,
             space,
             public,
-            reader,
-            editor,
+            devices,
             ..
         } = self
         else {
             bail!("Only the inviting device can share this notebook")
         };
-        let invite = Invite {
-            address: *address,
-            space: *space,
-            public: *public,
-            secret: if read_only { *reader } else { *editor },
+        let now = archive::now();
+        devices.retain(|device| device.active(now));
+        let device = Device {
+            id: Id::new_v4(),
+            secret: random()?,
             read_only,
+            name: None,
+            expires_at: now + INVITE_TTL_MS,
         };
-        Ok(format!(
-            "{PREFIX}{}",
-            B64.encode(serde_json::to_vec(&invite)?)
-        ))
+        let mut payload = [0; 97];
+        payload[..16].copy_from_slice(space.as_bytes());
+        payload[16..32].copy_from_slice(device.id.as_bytes());
+        payload[32..64].copy_from_slice(public);
+        payload[64..96].copy_from_slice(&device.secret);
+        payload[96] = u8::from(read_only);
+        let code = format!("{PREFIX}{address}.{}", B64.encode(payload));
+        let invitation = Invitation {
+            id: device.id,
+            qr: qr_png(&code)?,
+            code,
+            expires_at: device.expires_at,
+        };
+        devices.push(device);
+        Ok(invitation)
     }
 }
 
@@ -245,6 +380,7 @@ fn merge(
                             .zip(other.edit.as_ref())
                             .filter(|((x, _), (y, _))| x == y && Some(x) == old)
                             .map(|((_, x), (_, y))| (x, y)),
+                        (note.modified, other.modified),
                     )
                 {
                     if content != *b || private != other.hidden() {
@@ -312,6 +448,7 @@ fn merge(
 enum Request {
     Pull(Option<Id>),
     Push { expected: Id, document: Document },
+    Pair { name: String, secret: [u8; 32] },
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
@@ -374,9 +511,58 @@ pub fn exchange(book: &mut Book, key: Option<&Secret>) -> Result<bool> {
 }
 
 type Shared = Arc<Mutex<Repository>>;
+
+struct Access<'a> {
+    private: &'a [u8; 32],
+    secret: &'a [u8; 32],
+    version: Id,
+    pending: bool,
+}
+
+fn access(
+    connection: &Connection,
+    address: SocketAddr,
+    route: Id,
+    read_only: bool,
+) -> Option<Access<'_>> {
+    let Connection::Listen {
+        address: listen_address,
+        space,
+        private,
+        reader,
+        editor,
+        version,
+        devices,
+        ..
+    } = connection
+    else {
+        return None;
+    };
+    if *listen_address != address {
+        return None;
+    }
+    let (secret, pending) = if *space == route {
+        (if read_only { reader } else { editor }, false)
+    } else {
+        let device = devices
+            .iter()
+            .find(|d| d.id == route && d.read_only == read_only)?;
+        if !device.active(archive::now()) {
+            return None;
+        }
+        (&device.secret, device.name.is_none())
+    };
+    Some(Access {
+        private,
+        secret,
+        version: *version,
+        pending,
+    })
+}
+
 fn serve(mut stream: TcpStream, address: SocketAddr, repo: Weak<Mutex<Repository>>) -> Result<()> {
     let header = Channel::header(&mut stream)?;
-    let space = Id::from_slice(&header[..16])?;
+    let route = Id::from_slice(&header[..16])?;
     let reader_only = header[16] == 1;
     let (private, secret) = {
         let shared = repo.upgrade().context("Peer closed")?;
@@ -384,19 +570,8 @@ fn serve(mut stream: TcpStream, address: SocketAddr, repo: Weak<Mutex<Repository
         db.library
             .books
             .iter()
-            .find_map(|b| match b.connection.as_ref()? {
-                Connection::Listen {
-                    address: addr,
-                    space: id,
-                    private,
-                    reader,
-                    editor,
-                    ..
-                } if *addr == address && *id == space => {
-                    Some((*private, if reader_only { *reader } else { *editor }))
-                }
-                _ => None,
-            })
+            .find_map(|b| access(b.connection.as_ref()?, address, route, reader_only))
+            .map(|access| (*access.private, *access.secret))
             .context("Unknown invitation")?
     };
     let mut link = Channel::accept(stream, &header, &private, &secret)?;
@@ -405,24 +580,59 @@ fn serve(mut stream: TcpStream, address: SocketAddr, repo: Weak<Mutex<Repository
         let shared = repo.upgrade().context("Peer closed")?;
         let mut db = shared.lock().map_err(|_| anyhow!("Storage unavailable"))?;
         // Recheck after I/O: disconnect may have revoked the invitation.
-        let (i, version) = db
+        let (i, access) = db
             .library
             .books
             .iter()
             .enumerate()
-            .find_map(|(i, b)| match b.connection.as_ref()? {
-                Connection::Listen {
-                    space: id, version, ..
-                } if *id == space => Some((i, *version)),
-                _ => None,
+            .find_map(|(i, b)| {
+                Some((
+                    i,
+                    access(b.connection.as_ref()?, address, route, reader_only)?,
+                ))
             })
             .context("Pairing revoked")?;
+        ensure!(access.secret == &secret, "Pairing revoked or already used");
+        let version = access.version;
+        ensure!(
+            access.pending == matches!(&req, Request::Pair { .. }),
+            "Pairing required"
+        );
         match req {
             Request::Pull(Some(v)) if version == v => Reply::Current,
             Request::Pull(_) => Reply::Data {
                 version,
                 document: db.library.books[i].data.clone(),
             },
+            Request::Pair {
+                name,
+                secret: new_secret,
+            } => {
+                let name = name.trim();
+                ensure!(
+                    !name.is_empty()
+                        && name.chars().count() <= 60
+                        && !name.chars().any(char::is_control),
+                    "Invalid device name"
+                );
+                ensure!(
+                    secret != new_secret,
+                    "Pairing must rotate the invitation secret"
+                );
+                let mut next = (*db.library).clone();
+                let Some(Connection::Listen { devices, .. }) = &mut next.books[i].connection else {
+                    bail!("Pairing revoked")
+                };
+                let device = devices
+                    .iter_mut()
+                    .find(|device| device.id == route)
+                    .context("Pairing revoked")?;
+                device.name = Some(name.to_owned());
+                device.secret = new_secret;
+                let document = next.books[i].data.clone();
+                db.commit(next)?;
+                Reply::Data { version, document }
+            }
             Request::Push { expected, document } => {
                 ensure!(!reader_only, "Read-only peer");
                 if expected != version {

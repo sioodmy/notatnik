@@ -28,7 +28,8 @@
     "plugins": [
       ["expo-splash-screen", { "image": "./assets/mark.png", "imageWidth": 156, "backgroundColor": "#4263a6" }],
       ["expo-secure-store", { "faceIDPermission": "Odblokuj prywatne notatki za pomocą Face ID." }],
-      ["expo-image-picker", { "photosPermission": "Wybierz zdjęcia do albumu w notatce.", "cameraPermission": false, "microphonePermission": "Nagraj wiadomość głosową w notatce." }],
+      ["expo-image-picker", { "photosPermission": "Wybierz zdjęcia do albumu w notatce.", "microphonePermission": "Nagraj wiadomość głosową w notatce." }],
+      ["expo-camera", { "cameraPermission": "Zeskanuj kod QR zaproszenia do notatnika.", "recordAudioAndroid": false }],
       ["expo-audio", { "microphonePermission": "Nagraj wiadomość głosową w notatce.", "enableBackgroundRecording": false, "enableBackgroundPlayback": false }],
       "./plugins/withWhisper"
     ]

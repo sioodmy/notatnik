@@ -1,3 +1,5 @@
+use notatnik_core::note_links::NoteLink;
+use notatnik_core::social_preview::PreviewSource;
 use chrono::NaiveDate;
 use std::ops::Range;
 
@@ -126,10 +128,25 @@ impl DateTag {
         }
     }
 
+    pub fn short_repeat_text(&self, lang: &str) -> Option<String> {
+        let (every, unit) = self.repeat?;
+        let unit = match (lang == "en", unit) {
+            (true, 'd') => "d",
+            (true, 'w') => "wk",
+            (true, 'm') => "mo",
+            (false, 'd') if every == 1 => "dz",
+            (false, 'd') => "dni",
+            (false, 'w') => "tyg",
+            (false, 'm') => "mies",
+            _ => return None,
+        };
+        Some(format!("{every} {unit}"))
+    }
+
     pub fn display_label(&self, lang: &str) -> String {
         let formatted = self.short_text(lang);
-        if self.repeat.is_some() {
-            format!("\u{00A0}\u{2002}\u{2002}{formatted}\u{2009}↻\u{00A0}")
+        if let Some(repeat) = self.short_repeat_text(lang) {
+            format!("\u{00A0}\u{2002}\u{2002}{formatted}\u{2002}\u{202F}↻\u{00A0}{repeat}\u{00A0}")
         } else {
             format!("\u{00A0}\u{2002}\u{2002}{formatted}\u{00A0}")
         }
@@ -140,6 +157,7 @@ impl DateTag {
 pub enum Run {
     Text { text: String, marks: Marks },
     Date(DateTag),
+    Link(NoteLink),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +224,7 @@ impl DocSelection {
 pub enum DisplaySpanKind {
     Text(Marks),
     Date(DateTag),
+    Link(NoteLink),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,11 +240,25 @@ pub struct ProjectedBlock {
     pub spans: Vec<DisplaySpan>,
 }
 
+impl ProjectedBlock {
+    pub fn without_link_labels(&self) -> std::borrow::Cow<'_, str> {
+        let mut spans = self.spans.iter().filter(|span| matches!(span.kind, DisplaySpanKind::Link(_))).peekable();
+        if spans.peek().is_none() {
+            return std::borrow::Cow::Borrowed(&self.text);
+        }
+        let mut text = self.text.clone();
+        for span in spans {
+            text.replace_range(span.range.clone(), &" ".repeat(span.range.len()));
+        }
+        std::borrow::Cow::Owned(text)
+    }
+}
+
 pub fn normalize_runs(runs: Vec<Run>) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::with_capacity(runs.len());
     for run in runs {
         match run {
-            Run::Date(tag) => out.push(Run::Date(tag)),
+            run @ (Run::Date(_) | Run::Link(_)) => out.push(run),
             Run::Text { text, marks } => {
                 if text.is_empty() {
                     continue;
@@ -342,9 +375,28 @@ fn parse_inline_inner(input: &str, active: Marks) -> Vec<Run> {
         }
     };
 
-    let bytes = input.as_bytes();
+    let syntax = if notatnik_core::variables::may_contain_syntax(input) {
+        let mut syntax = input.as_bytes().to_vec();
+        for range in notatnik_core::variables::literal_ranges(input) {
+            for byte in &mut syntax[range] {
+                if matches!(*byte, b'*' | b'~' | b'@') {
+                    *byte = b' ';
+                }
+            }
+        }
+        std::borrow::Cow::Owned(String::from_utf8(syntax).expect("only ASCII syntax was replaced"))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
+    let bytes = syntax.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'@' && let Some((link, len)) = NoteLink::from_prefix(&input[i..]) {
+            flush(&mut out, &mut buf, active);
+            out.push(Run::Link(link));
+            i += len;
+            continue;
+        }
         if bytes[i] == b'@'
             && bytes.get(i + 1) == Some(&b'{')
             && let Some(rel) = input[i + 2..].find('}')
@@ -361,7 +413,7 @@ fn parse_inline_inner(input: &str, active: Marks) -> Vec<Run> {
         if !active.strike
             && bytes[i] == b'~'
             && bytes.get(i + 1) == Some(&b'~')
-            && let Some(rel) = input[i + 2..].find("~~")
+            && let Some(rel) = syntax[i + 2..].find("~~")
             && rel > 0
         {
             let end = i + 2 + rel;
@@ -377,7 +429,7 @@ fn parse_inline_inner(input: &str, active: Marks) -> Vec<Run> {
             if stars >= 3
                 && !active.bold
                 && !active.italic
-                && let Some(end) = find_closing_triple_star(input, i + 3)
+                && let Some(end) = find_closing_triple_star(&syntax, i + 3)
             {
                 flush(&mut out, &mut buf, active);
                 let mut next = active;
@@ -389,7 +441,7 @@ fn parse_inline_inner(input: &str, active: Marks) -> Vec<Run> {
             }
             if stars >= 2
                 && !active.bold
-                && let Some(end) = find_closing_double_star(input, i + 2)
+                && let Some(end) = find_closing_double_star(&syntax, i + 2)
             {
                 flush(&mut out, &mut buf, active);
                 let mut next = active;
@@ -402,7 +454,7 @@ fn parse_inline_inner(input: &str, active: Marks) -> Vec<Run> {
                 let prev_space = i > 0 && bytes[i - 1] == b' ';
                 let next_space = i + 1 < bytes.len() && bytes[i + 1] == b' ';
                 if !(prev_space && next_space)
-                    && let Some(end) = find_closing_single_star(input, i + 1)
+                    && let Some(end) = find_closing_single_star(&syntax, i + 1)
                 {
                     flush(&mut out, &mut buf, active);
                     let mut next = active;
@@ -423,6 +475,30 @@ fn parse_inline_inner(input: &str, active: Marks) -> Vec<Run> {
 
 pub fn parse_inline_runs(line: &str) -> Vec<Run> {
     parse_inline_inner(line, Marks::default())
+}
+
+fn standalone_social_link(line: &str) -> Option<Vec<Run>> {
+    let trimmed = line.trim();
+    let link = NoteLink::web(trimmed)?;
+    let NoteLink::Web { url, .. } = &link else {
+        return None;
+    };
+    PreviewSource::for_url(url)?;
+    let start = line.len() - line.trim_start().len();
+    let mut runs = Vec::new();
+    if start > 0 {
+        runs.push(Run::Text { text: line[..start].to_owned(), marks: Marks::default() });
+    }
+    runs.push(Run::Link(link));
+    let tail = &line[start + trimmed.len()..];
+    if !tail.is_empty() {
+        runs.push(Run::Text { text: tail.to_owned(), marks: Marks::default() });
+    }
+    Some(runs)
+}
+
+fn parse_note_line_runs(line: &str) -> Vec<Run> {
+    standalone_social_link(line).unwrap_or_else(|| parse_inline_runs(line))
 }
 
 const MARK_ORDER: [Mark; 3] = [Mark::Strike, Mark::Bold, Mark::Italic];
@@ -460,6 +536,10 @@ pub fn serialize_inline_runs(runs: &[Run]) -> String {
             Run::Date(tag) => {
                 close_until(&mut out, &mut open, Marks::default());
                 out.push_str(&tag.to_markdown());
+            }
+            Run::Link(link) => {
+                close_until(&mut out, &mut open, Marks::default());
+                out.push_str(&link.markup());
             }
             Run::Text { text, marks } => {
                 close_until(&mut out, &mut open, marks);
@@ -501,7 +581,7 @@ pub fn parse_block_line(line: &str) -> Block {
     {
         return Block::Text {
             kind: BlockKind::Task { checked: true },
-            runs: parse_inline_runs(rest),
+            runs: parse_note_line_runs(rest),
         };
     }
     if let Some(rest) = line
@@ -510,7 +590,7 @@ pub fn parse_block_line(line: &str) -> Block {
     {
         return Block::Text {
             kind: BlockKind::Task { checked: false },
-            runs: parse_inline_runs(rest),
+            runs: parse_note_line_runs(rest),
         };
     }
     if let Some(rest) = line
@@ -520,18 +600,18 @@ pub fn parse_block_line(line: &str) -> Block {
     {
         return Block::Text {
             kind: BlockKind::Heading,
-            runs: parse_inline_runs(rest),
+            runs: parse_note_line_runs(rest),
         };
     }
     if let Some(rest) = line.strip_prefix("- ") {
         return Block::Text {
             kind: BlockKind::Bullet,
-            runs: parse_inline_runs(rest),
+            runs: parse_note_line_runs(rest),
         };
     }
     Block::Text {
         kind: BlockKind::Paragraph,
-        runs: parse_inline_runs(line),
+        runs: parse_note_line_runs(line),
     }
 }
 
@@ -568,6 +648,10 @@ pub fn project_runs(runs: &[Run], lang: &str) -> ProjectedBlock {
                     kind: DisplaySpanKind::Text(*marks),
                 });
             }
+            Run::Link(link) => {
+                text.push_str(&link.pill());
+                spans.push(DisplaySpan { range: start..text.len(), run_index, kind: DisplaySpanKind::Link(link.clone()) });
+            }
             Run::Date(tag) => {
                 let label = tag.display_label(lang);
                 text.push_str(&label);
@@ -597,6 +681,7 @@ pub fn plain_snippet(line: &str, lang: &str, agenda: bool) -> String {
             for run in runs {
                 match run {
                     Run::Text { text, .. } => out.push_str(&text),
+                    Run::Link(link) => out.push_str(&link.label()),
                     Run::Date(tag) => {
                         if agenda {
                             if let Some((every, unit)) = tag.repeat {
@@ -620,6 +705,11 @@ pub fn plain_snippet(line: &str, lang: &str, agenda: bool) -> String {
 pub enum DateEditTarget {
     Existing { block: usize, run_index: usize },
     InsertAtCursor,
+    ReplaceSuggestion {
+        block: usize,
+        range: Range<usize>,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -789,7 +879,7 @@ impl RichDoc {
                     off -= 1;
                 }
                 for span in &proj.spans {
-                    if matches!(span.kind, DisplaySpanKind::Date(_))
+                    if !matches!(span.kind, DisplaySpanKind::Text(_))
                         && off > span.range.start
                         && off < span.range.end
                     {
@@ -861,14 +951,14 @@ impl RichDoc {
                         if span.range.start < pos.offset && pos.offset <= span.range.end {
                             return match span.kind {
                                 DisplaySpanKind::Text(m) => m,
-                                DisplaySpanKind::Date(_) => Marks::default(),
+                                DisplaySpanKind::Date(_) | DisplaySpanKind::Link(_) => Marks::default(),
                             };
                         }
                     }
                 } else if let Some(first) = proj.spans.first() {
                     return match first.kind {
                         DisplaySpanKind::Text(m) => m,
-                        DisplaySpanKind::Date(_) => Marks::default(),
+                        DisplaySpanKind::Date(_) | DisplaySpanKind::Link(_) => Marks::default(),
                     };
                 }
             }
@@ -939,7 +1029,7 @@ impl RichDoc {
         let off = pos.offset.min(proj.text.len());
         // If clicked on a date pill, select the whole pill.
         for span in &proj.spans {
-            if matches!(span.kind, DisplaySpanKind::Date(_))
+            if !matches!(span.kind, DisplaySpanKind::Text(_))
                 && off >= span.range.start
                 && off <= span.range.end
                 && !span.range.is_empty()
@@ -1026,7 +1116,7 @@ impl RichDoc {
                             };
                         }
                     } else if let Some(date_span) = proj.spans.iter().find(|s| {
-                        matches!(s.kind, DisplaySpanKind::Date(_)) && s.range.start == pos.offset
+                        !matches!(s.kind, DisplaySpanKind::Text(_)) && s.range.start == pos.offset
                     }) {
                         pos.offset = date_span.range.end;
                     } else if word {
@@ -1060,7 +1150,7 @@ impl RichDoc {
                             };
                         }
                     } else if let Some(date_span) = proj.spans.iter().find(|s| {
-                        matches!(s.kind, DisplaySpanKind::Date(_)) && s.range.end == pos.offset
+                        !matches!(s.kind, DisplaySpanKind::Text(_)) && s.range.end == pos.offset
                     }) {
                         pos.offset = date_span.range.start;
                     } else if word {
@@ -1226,6 +1316,7 @@ impl RichDoc {
                 }
                 Run::Text { text, .. } => start += text.len(),
                 Run::Date(tag) => start += tag.display_label(lang).len(),
+                Run::Link(link) => start += link.pill().len(),
             }
         }
         None
@@ -1261,6 +1352,7 @@ impl RichDoc {
                 }
                 Run::Text { text, .. } => start += text.len(),
                 Run::Date(tag) => start += tag.display_label(lang).len(),
+                Run::Link(link) => start += link.pill().len(),
             }
         }
         let Some((index, local)) = target else {
@@ -1479,7 +1571,12 @@ impl RichDoc {
             BlockKind::Task { .. } => BlockKind::Task { checked: false },
             BlockKind::Heading | BlockKind::Paragraph => BlockKind::Paragraph,
         };
-        *runs = left;
+        *runs = match left.as_slice() {
+            [Run::Text { text, marks }] if *marks == Marks::default() && right.is_empty() => {
+                standalone_social_link(text).unwrap_or(left)
+            }
+            _ => left,
+        };
         let next_block = Block::Text {
             kind: next_kind,
             runs: right,
@@ -1578,7 +1675,7 @@ impl RichDoc {
         let del_start = if let Some(date_span) = proj
             .spans
             .iter()
-            .find(|s| matches!(s.kind, DisplaySpanKind::Date(_)) && s.range.end == pos.offset)
+            .find(|s| !matches!(s.kind, DisplaySpanKind::Text(_)) && s.range.end == pos.offset)
         {
             date_span.range.start
         } else if word {
@@ -1646,7 +1743,7 @@ impl RichDoc {
         let del_end = if let Some(date_span) = proj
             .spans
             .iter()
-            .find(|s| matches!(s.kind, DisplaySpanKind::Date(_)) && s.range.start == pos.offset)
+            .find(|s| !matches!(s.kind, DisplaySpanKind::Text(_)) && s.range.start == pos.offset)
         {
             date_span.range.end
         } else if word {
@@ -1747,6 +1844,25 @@ impl RichDoc {
         false
     }
 
+    pub fn toggle_link_preview(&mut self, block: usize, run: usize, expected: &NoteLink) -> bool {
+        let Some(Block::Text { runs, .. }) = self.blocks.get(block) else {
+            return false;
+        };
+        let Some(Run::Link(link @ NoteLink::Web { .. })) = runs.get(run) else {
+            return false;
+        };
+        if link != expected {
+            return false;
+        }
+        self.push_local_undo(block);
+        if let Block::Text { runs, .. } = &mut self.blocks[block]
+            && let Run::Link(NoteLink::Web { compact, .. }) = &mut runs[run]
+        {
+            *compact = !*compact;
+        }
+        true
+    }
+
     pub fn copy_selection(&mut self, lang: &str) -> Option<String> {
         if self.selection.is_collapsed() {
             return None;
@@ -1765,7 +1881,15 @@ impl RichDoc {
                     } else {
                         proj.text.len()
                     };
-                    plain_lines.push(proj.text[lo..hi].to_owned());
+                    let mut plain = proj.text[lo..hi].to_owned();
+                    for span in proj.spans.iter().rev() {
+                        if span.range.start >= lo && span.range.end <= hi
+                            && let DisplaySpanKind::Link(NoteLink::Web { url, .. }) = &span.kind
+                        {
+                            plain.replace_range(span.range.start - lo..span.range.end - lo, url.as_str());
+                        }
+                    }
+                    plain_lines.push(plain);
                     let (_, rest) = split_runs_at(runs, lo, lang);
                     let (mid, _) = split_runs_at(&rest, hi - lo, lang);
                     if start.block == end.block {
@@ -1796,9 +1920,9 @@ impl RichDoc {
     }
 
     pub fn apply_date(&mut self, target: DateEditTarget, tag: Option<DateTag>, lang: &str) {
-        self.push_undo();
         match target {
             DateEditTarget::Existing { block, run_index } => {
+                self.push_undo();
                 if let Some(Block::Text { runs, .. }) = self.blocks.get_mut(block)
                     && run_index < runs.len()
                     && matches!(runs[run_index], Run::Date(_))
@@ -1821,6 +1945,7 @@ impl RichDoc {
             }
             DateEditTarget::InsertAtCursor => {
                 let Some(new_tag) = tag else { return };
+                self.push_undo();
                 self.delete_selection_inner(lang);
                 self.ensure_text_block_at_cursor();
                 let pos = self.selection.head;
@@ -1859,8 +1984,46 @@ impl RichDoc {
                     offset: new_off,
                 });
             }
+            DateEditTarget::ReplaceSuggestion { block, range, text } => {
+                let Some(tag) = tag else { return };
+                let Some(Block::Text { runs, .. }) = self.blocks.get(block) else {
+                    return;
+                };
+                let projected = project_runs(runs, lang);
+                if projected.text != text
+                    || projected.text.get(range.clone()).is_none_or(str::is_empty)
+                    || projected.spans.iter().any(|span| {
+                        !matches!(span.kind, DisplaySpanKind::Text(_))
+                            && range.start < span.range.end
+                            && range.end > span.range.start
+                    })
+                {
+                    return;
+                }
+                let (mut left, _) = split_runs_at(runs, range.start, lang);
+                let (_, right) = split_runs_at(runs, range.end, lang);
+                let offset = range.start + tag.display_label(lang).len();
+                left.push(Run::Date(tag));
+                left.extend(right);
+                self.push_local_undo(block);
+                if let Block::Text { runs, .. } = &mut self.blocks[block] {
+                    *runs = normalize_runs(left);
+                }
+                self.selection = DocSelection::collapsed(DocPos { block, offset });
+            }
         }
         self.pending_marks = None;
+    }
+
+    pub fn insert_link(&mut self, link: NoteLink, lang: &str) -> Vec<String> {
+        self.insert_text(&format!("{} ", link.markup()), lang)
+    }
+
+    pub fn paste(&mut self, text: &str, lang: &str) -> Vec<String> {
+        if let Some(link) = NoteLink::web(text) {
+            return self.insert_link(link, lang);
+        }
+        self.insert_text(text, lang)
     }
 
     pub fn insert_media(&mut self, id: String) {
@@ -1967,11 +2130,11 @@ pub fn split_runs_at(runs: &[Run], offset: usize, lang: &str) -> (Vec<Run>, Vec<
             right.push(runs[span.run_index].clone());
         } else {
             match &runs[span.run_index] {
-                Run::Date(tag) => {
+                run @ (Run::Date(_) | Run::Link(_)) => {
                     if offset - span.range.start >= span.range.end - offset {
-                        left.push(Run::Date(tag.clone()));
+                        left.push(run.clone());
                     } else {
-                        right.push(Run::Date(tag.clone()));
+                        right.push(run.clone());
                     }
                 }
                 Run::Text { text, marks } => {
@@ -2081,6 +2244,12 @@ fn try_inline_shortcut(runs: &mut Vec<Run>, caret_offset: usize, lang: &str) -> 
     };
 
     let (match_start, inner, mark) = matched?;
+    let opening = span.range.start + match_start;
+    if notatnik_core::variables::literal_ranges(&proj.without_link_labels())
+        .any(|range| range.contains(&opening) || range.contains(&(caret_offset - 1)))
+    {
+        return None;
+    }
     let left_text = before[..match_start].to_owned();
     let inner_text = inner.to_owned();
     let right_text = after.to_owned();
@@ -2153,6 +2322,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pasted_web_link_copies_as_url_and_undoes_in_one_step() {
+        let url = "https://example.org/article?key=%40#part";
+        let mut doc = RichDoc::from_markdown("");
+        doc.paste(url, "pl");
+        assert!(doc.to_markdown().starts_with("@^<web|"));
+        assert_eq!(doc.to_markdown(), RichDoc::from_markdown(&doc.to_markdown()).to_markdown());
+        doc.select_all("pl");
+        assert_eq!(doc.copy_selection("pl").unwrap().trim(), url);
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), "");
+    }
+
+    #[test]
+    fn web_link_compact_preview_preserves_url_and_selection_through_save_and_undo() {
+        let url = "https://x.com/NASA/status/1546877352243859458?s=20";
+        let link = NoteLink::web(url).unwrap();
+        let legacy = RichDoc::from_markdown(&format!("  {url} "));
+        assert_eq!(legacy.to_markdown(), format!("  {} ", link.markup()));
+        let mut doc = RichDoc::from_markdown("");
+        doc.paste(url, "pl");
+        let selection = doc.selection;
+        let expanded = doc.to_markdown();
+
+        assert!(doc.toggle_link_preview(0, 0, &link));
+        assert_eq!(doc.selection, selection);
+        let compact = doc.to_markdown();
+        assert!(compact.starts_with("@^<web-chip|"));
+        let mut reopened = RichDoc::from_markdown(&compact);
+        reopened.select_all("pl");
+        assert_eq!(reopened.copy_selection("pl").unwrap().trim(), url);
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), expanded);
+    }
+
+    #[test]
     fn undo_mixes_single_block_corrections_with_structural_edits() {
         let mut doc = RichDoc::from_markdown("**błędna** linia\nNastępny blok.");
         let end = "błędna".len();
@@ -2170,6 +2374,30 @@ mod tests {
         doc.replace_from_markdown("Odświeżona notatka.", "pl");
         assert!(doc.undo());
         assert_eq!(doc.to_markdown(), "**błędna** linia\nNastępny blok.");
+    }
+
+    #[test]
+    fn applying_a_date_suggestion_preserves_surrounding_text_and_is_undoable() {
+        let source = "**Łódź** (w przyszłą *środę*), rano.";
+        let mut doc = RichDoc::from_markdown(source);
+        let text = "Łódź (w przyszłą środę), rano.";
+        let start = text.find("w przyszłą").unwrap();
+        let end = text.find(')').unwrap();
+        let target = DateEditTarget::ReplaceSuggestion {
+            block: 0,
+            range: start..end,
+            text: text.into(),
+        };
+        let tag = DateTag::parse("@{2026-12-23}");
+        doc.apply_date(target.clone(), None, "pl");
+        assert_eq!(doc.to_markdown(), source);
+        doc.apply_date(target.clone(), tag.clone(), "pl");
+        assert_eq!(doc.to_markdown(), "**Łódź** (@{2026-12-23}), rano.");
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), source);
+        doc.replace_from_markdown("Zmieniona treść", "pl");
+        doc.apply_date(target, tag, "pl");
+        assert_eq!(doc.to_markdown(), "Zmieniona treść");
     }
 
     #[test]
@@ -2253,6 +2481,19 @@ mod tests {
     }
 
     #[test]
+    fn typing_multiplication_keeps_the_expression_and_caret_in_source_coordinates() {
+        let source = "@wynik = $x*$y";
+        let mut doc = RichDoc::from_markdown(source);
+        doc.selection = DocSelection::collapsed(DocPos { block: 0, offset: source.len() });
+        doc.insert_text("*", "pl");
+        assert_eq!(doc.selection.head.offset, source.len() + 1);
+        assert_eq!(doc.blocks[0], Block::Text {
+            kind: BlockKind::Paragraph,
+            runs: vec![Run::Text { text: format!("{source}*"), marks: Marks::default() }],
+        });
+    }
+
+    #[test]
     fn shortcuts_enter_backspace_and_atomic_dates_behave_like_apple_notes() {
         let mut doc = RichDoc::from_markdown("");
         doc.insert_text("## ", "pl");
@@ -2289,6 +2530,11 @@ mod tests {
             "pl",
         );
         assert!(doc.to_markdown().contains("@{2027-04-14|2w}"));
+        let Block::Text { runs, .. } = &doc.blocks[2] else {
+            panic!("expected a date in the third block");
+        };
+        assert!(project_runs(runs, "pl").text.contains("↻\u{00A0}2 tyg"));
+        assert!(project_runs(runs, "en").text.contains("↻\u{00A0}2 wk"));
         // Trailing space + date pill -> 2 backspaces remove space then whole date atomically
         doc.backspace(false, "pl");
         doc.backspace(false, "pl");

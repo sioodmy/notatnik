@@ -10,6 +10,7 @@ import Reanimated, { useAnimatedStyle, useSharedValue } from 'react-native-reani
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { Settings } from './model';
 import { phosphor } from './phosphor';
+import { appearance } from './themes';
 
 const inter = {
   InterRegular: require('../assets/fonts/Inter-Regular.ttf'),
@@ -18,6 +19,10 @@ const inter = {
   InterBold: require('../assets/fonts/Inter-Bold.ttf'),
 };
 const fonts = {
+  LexendRegular: require('../assets/fonts/Lexend-Regular.ttf'),
+  LexendMedium: require('../assets/fonts/Lexend-Medium.ttf'),
+  LexendSemiBold: require('../assets/fonts/Lexend-SemiBold.ttf'),
+  LexendBold: require('../assets/fonts/Lexend-Bold.ttf'),
   PhosphorNotatnik: require('../assets/fonts/Phosphor-Notatnik.ttf'),
   ...(Platform.OS === 'android' ? inter : {}),
 };
@@ -35,11 +40,11 @@ export function typeface(weight: TextStyle['fontWeight'] = '400', italic = false
   return { fontFamily: isLoaded(fontFamily) ? fontFamily : 'InterRegular', fontWeight: 'normal', fontStyle: 'normal' };
 }
 
-export const palettes = {
-  light: { paper: '#ffffff', sheet: '#ffffff', ink: '#202022', copy: '#363639', dim: '#79797e', line: '#e9e9eb', wash: '#f6f6f7', tint: '#edf2fb', accent: '#4263a6', coral: '#5879bc', button: '#202022', onButton: '#ffffff' },
-  dark: { paper: '#19191b', sheet: '#252528', ink: '#faf9fa', copy: '#e3e2e4', dim: '#aaa9af', line: '#343436', wash: '#252527', tint: '#4b2b26', accent: '#ff907c', coral: '#ff705b', button: '#faf9fa', onButton: '#19191b' },
-  rose: { paper: '#fff9fc', sheet: '#fff5fa', ink: '#543144', copy: '#694557', dim: '#a17c8f', line: '#efdae4', wash: '#f6e8f0', tint: '#f8e4ef', accent: '#ad527b', coral: '#c26791', button: '#a85179', onButton: '#fff7fb' },
-};
+export function noteTypeface(weight: TextStyle['fontWeight'] = '400', italic = false): TextStyle {
+  const value = weight === 'bold' ? 700 : Number(weight) || 400;
+  const fontFamily = value >= 700 ? 'LexendBold' : value >= 600 ? 'LexendSemiBold' : value >= 500 ? 'LexendMedium' : 'LexendRegular';
+  return { fontFamily, fontWeight: 'normal', fontStyle: italic ? 'italic' : 'normal' };
+}
 
 export const defaults: Settings = {
   language: 'pl',
@@ -54,7 +59,8 @@ export function useUI() {
   const settings = useContext(Preferences);
   const reduced = useContext(ReducedMotion);
   const t = (pl: string, en: string) => settings.language === 'pl' ? pl : en;
-  return { ...settings, c: palettes[settings.theme], t, reduced };
+  const { family, palette: c, dark } = appearance(settings.theme);
+  return { ...settings, c, family, dark, t, reduced };
 }
 
 export function useMotionPreference() {
@@ -185,7 +191,7 @@ export function Group({ title, children }: { title: string; children: ReactNode 
 }
 
 export function Segments<T extends string | number>({ items, value, onChange }: {
-  items: [T, string][]; value: T; onChange: (value: T) => void;
+  items: [T, string][]; value: T | null; onChange: (value: T) => void;
 }) {
   const { c } = useUI();
   return <View style={[styles.row, { padding: 4, backgroundColor: c.wash, borderRadius: 14, gap: 2 }]}>
@@ -243,17 +249,24 @@ export function Layer({
   </View>;
 }
 
-export function Sheet({ title, close, children, footer }: { title: string; close: () => void; children: ReactNode; footer?: ReactNode }) {
+export function Sheet({ title, back, close, children, footer, actions }: {
+  title: string; back?: () => void; close: () => void; children: ReactNode; footer?: ReactNode; actions?: ReactNode;
+}) {
   const { c, t } = useUI();
   const { top } = useSafeAreaInsets();
-  useBack(close);
+  useBack(back ?? close);
   return <View accessibilityViewIsModal
     style={[StyleSheet.absoluteFill, { justifyContent: 'flex-end', paddingTop: top + 10 }]}>
     <Pressable accessibilityLabel={t('Zamknij', 'Close')} onPress={close} style={[StyleSheet.absoluteFill, { backgroundColor: '#14121226' }]} />
     <Reveal style={{ maxHeight: '100%', width: '100%', maxWidth: 580, alignSelf: 'center', backgroundColor: c.sheet, borderTopLeftRadius: 28, borderTopRightRadius: 28 }}>
       <View style={{ alignSelf: 'center', marginTop: 9, width: 40, height: 5, borderRadius: 3, backgroundColor: c.line }} />
       <View style={[styles.row, { paddingHorizontal: 20, marginTop: 8, minHeight: 42 }]}>
-        <Txt numberOfLines={2} style={[styles.heading, styles.grow, { fontSize: 18 }]}>{title}</Txt>
+        {back ? <Pressable accessibilityRole="button" accessibilityHint={t('Wróć', 'Go back')} onPress={back}
+          style={({ pressed }) => [styles.row, styles.grow, { minHeight: 44, gap: 6, opacity: pressed ? 0.6 : 1 }]}>
+          <Icon name="chevron-back" size={15} color={c.dim} />
+          <Txt muted numberOfLines={2} style={styles.grow}>{title}</Txt>
+        </Pressable> : <Txt numberOfLines={2} style={[styles.heading, styles.grow, { fontSize: 18 }]}>{title}</Txt>}
+        {actions}
         <Action icon="close" label={t('Zamknij', 'Close')} onPress={close} color={c.dim} size={20} />
       </View>
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingHorizontal: 20, paddingVertical: 12, gap: 12 }}>{children}</ScrollView>

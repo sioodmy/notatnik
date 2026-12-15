@@ -38,6 +38,8 @@ pub struct OcrItem {
     #[serde(default)]
     pub formula: String,
     #[serde(default)]
+    pub source_latex: String,
+    #[serde(default)]
     pub computed: Option<MathEvalResult>,
 }
 

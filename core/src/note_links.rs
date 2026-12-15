@@ -1,0 +1,240 @@
+use crate::note_widgets::{HeadingLink, decode_label, encode_label};
+use url::Url;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoteLink {
+    Heading(HeadingLink),
+    Position(PositionLink),
+    Web { url: Url, compact: bool },
+}
+
+/// Body lines are one-based, with zero reserved for the note title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PositionLink {
+    pub note_id: String,
+    pub line: usize,
+    pub anchor: String,
+    pub label: String,
+}
+
+impl PositionLink {
+    pub fn new(note_id: String, line: usize, raw: &str, label: &str) -> Self {
+        Self {
+            note_id,
+            line,
+            anchor: anchor(raw),
+            label: short_label(label),
+        }
+    }
+
+    pub fn resolve(&self, body: &str) -> usize {
+        if self.line == 0 {
+            return 0;
+        }
+        let mut closest = None;
+        let mut count = 0;
+        for (index, raw) in body.split('\n').enumerate() {
+            count = index + 1;
+            if !self.anchor.is_empty()
+                && anchor(raw) == self.anchor
+                && closest.is_none_or(|other: usize| {
+                    count.abs_diff(self.line) < other.abs_diff(self.line)
+                })
+            {
+                if count == self.line {
+                    return count;
+                }
+                closest = Some(count);
+            }
+        }
+        closest.unwrap_or(self.line.min(count))
+    }
+}
+
+// The same fingerprint is used by the mobile editor. Ignore inline links so
+// adding one to the destination line does not change its anchor.
+fn anchor(raw: &str) -> String {
+    let mut text = String::new();
+    let mut rest = raw;
+    while let Some(index) = rest.find('@') {
+        text.push_str(&rest[..index]);
+        rest = &rest[index..];
+        if (rest.starts_with("@^<") || rest.starts_with("@<"))
+            && let Some(end) = rest.find('>')
+        {
+            rest = &rest[end + 1..];
+        } else {
+            text.push('@');
+            rest = &rest[1..];
+        }
+    }
+    text.push_str(rest);
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hash = normalized
+        .encode_utf16()
+        .fold(0x811c_9dc5u32, |hash, unit| {
+            (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193)
+        });
+    format!("{hash:08x}")
+}
+
+fn short_label(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let mut label: String = chars.by_ref().take(32).collect();
+    if chars.next().is_some() {
+        label.push('…');
+    }
+    label
+}
+
+impl NoteLink {
+    pub fn web(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.len() > 8192
+            || text.contains(|ch: char| ch.is_whitespace() || ch.is_control())
+            || !text.split_once("://").is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+            })
+        {
+            return None;
+        }
+        let url = Url::parse(text).ok()?;
+        url.host_str()?;
+        Some(Self::Web { url, compact: false })
+    }
+
+    pub fn from_prefix(source: &str) -> Option<(Self, usize)> {
+        if let Some((link, len)) = HeadingLink::from_prefix(source) {
+            return Some((Self::Heading(link), len));
+        }
+        let (payload, _) = source.strip_prefix("@^<")?.split_once('>')?;
+        let (kind, fields) = payload.split_once('|')?;
+        let link = match kind {
+            "web" | "web-chip" => {
+                let Self::Web { url, .. } = Self::web(&decode_label(fields)?)? else {
+                    return None;
+                };
+                Self::Web { url, compact: kind == "web-chip" }
+            }
+            "note" => {
+                let mut fields = fields.splitn(4, '|');
+                let note_id = fields.next()?;
+                if !note_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return None;
+                }
+                let line = fields.next()?.parse().ok()?;
+                let anchor = decode_label(fields.next()?)?;
+                let label = decode_label(fields.next()?)?;
+                if label.trim().is_empty() || label.contains(['\n', '\r']) {
+                    return None;
+                }
+                Self::Position(PositionLink {
+                    note_id: note_id.into(),
+                    line,
+                    anchor,
+                    label,
+                })
+            }
+            _ => return None,
+        };
+        Some((link, payload.len() + 4))
+    }
+
+    pub fn markup(&self) -> String {
+        match self {
+            Self::Heading(link) => link.markup(),
+            Self::Web { url, compact } => {
+                let kind = if *compact { "web-chip" } else { "web" };
+                format!("@^<{kind}|{}>", encode_label(url.as_str()))
+            }
+            Self::Position(link) => format!(
+                "@^<note|{}|{}|{}|{}>",
+                link.note_id,
+                link.line,
+                encode_label(&link.anchor),
+                encode_label(&link.label),
+            ),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Heading(link) => link.heading.clone(),
+            Self::Position(link) => link.label.clone(),
+            Self::Web { url, .. } => {
+                let host = url.host_str().unwrap_or_default();
+                let host = host.strip_prefix("www.").unwrap_or(host);
+                let text = match url.path().split('/').find(|part| !part.is_empty()) {
+                    Some(part) => format!(
+                        "{host}/{}",
+                        decode_label(part).unwrap_or_else(|| part.into())
+                    ),
+                    None => host.into(),
+                };
+                short_label(&text.replace(char::is_control, ""))
+            }
+        }
+    }
+
+    pub fn pill(&self) -> String {
+        match self {
+            Self::Web { .. } => format!("\u{a0}\u{2002}\u{a0}{}\u{a0}", self.label()),
+            _ => format!("\u{a0}↗ {}\u{a0}", self.label()),
+        }
+    }
+
+    pub fn favicon_url(&self) -> Option<String> {
+        let Self::Web { url, .. } = self else { return None };
+        let domain = url.domain()?;
+        let domain = domain.trim_end_matches('.');
+        if url.scheme() != "https" || !domain.contains('.') || domain.ends_with(".local") {
+            return None;
+        }
+        Some(format!(
+            "{}/favicon.ico",
+            url.origin().ascii_serialization()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_markup_round_trips_and_tracks_a_moved_line() {
+        let link = PositionLink::new("other".into(), 2, "Łódź 🦊", "Łódź | 50% *@ <r>");
+        assert_eq!(link.anchor, "b91cb1fd");
+        let body = format!(
+            "Wstęp\nWstawiony tekst\nŁódź 🦊 {}\nKoniec",
+            NoteLink::Position(link.clone()).markup()
+        );
+        assert_eq!(link.resolve(&body), 3);
+        assert_eq!(link.resolve("Wstęp\nZmieniony tekst"), 2);
+        let link = NoteLink::Position(link);
+        let markup = link.markup();
+        assert_eq!(
+            NoteLink::from_prefix(&format!("{markup}.")),
+            Some((link, markup.len()))
+        );
+    }
+
+    #[test]
+    fn web_markup_preserves_the_destination_and_shortens_the_label() {
+        let link = NoteLink::web(" https://www.example.org/w%C4%99ze%C5%82/detail?a=1&b=%40#item ")
+            .unwrap();
+        assert_eq!(link.label(), "example.org/węzeł");
+        assert_eq!(
+            link.favicon_url().as_deref(),
+            Some("https://www.example.org/favicon.ico")
+        );
+        let markup = link.markup();
+        assert_eq!(NoteLink::from_prefix(&markup), Some((link, markup.len())));
+        assert!(NoteLink::web("javascript:alert(1)").is_none());
+        assert!(NoteLink::web(" https://example.org and text").is_none());
+    }
+}

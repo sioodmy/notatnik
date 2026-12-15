@@ -1,26 +1,40 @@
+import { BoardPreview } from './Kanban';
+import { readBoard } from './kanbanData';
 import { randomUUID } from 'expo-crypto';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { File } from 'expo-file-system';
 import { launchImageLibraryAsync } from 'expo-image-picker';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, AppState, VirtualizedList, Image, PanResponder, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Animated, AppState, VirtualizedList, Image, PanResponder, Pressable, ScrollView, StyleSheet, useWindowDimensions, View, type ImageProps } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { TranscriptBlock, Voice } from './Audio';
 import { removeCached } from './files';
 import { mediaBytes, type Attachment, type AudioPolicy, type Media, type Note } from './model';
 import { execute } from './native';
+import { polishCountForm } from './text';
 import { Action, Button, Field, Icon, Reveal, Sheet, Txt, styles, useBack, useUI } from './ui';
 
 const previewSource = (file: Attachment) => file.preview ? {uri: `data:image/jpeg;base64,${file.preview}`} : source(file);
 const source = (file: Attachment) => ({ uri: `data:${file.mime};base64,${file.data}` });
 export type ShowStory = (album: Media, index: number) => void;
 
-export function MediaBlock({ block, compact, showStory, note, writable, onConvertAudioToText, onSetAudioPolicy }: {
+const AlbumThumbnail = memo(function AlbumThumbnail({ file, sleeping, usePreview = true, style }: {
+  file: Attachment; sleeping?: boolean; usePreview?: boolean; style: ImageProps['style'];
+}) {
+  const [failedPreview, setFailedPreview] = useState<string>();
+  const hasPreview = usePreview && !!file.preview && failedPreview !== file.preview;
+  const image = useMemo(() => hasPreview ? previewSource(file) : source(file), [file, hasPreview]);
+  return <Image resizeMethod="resize" fadeDuration={0} source={image} blurRadius={sleeping ? 3 : 0}
+    onError={hasPreview ? () => setFailedPreview(file.preview) : undefined} style={style} />;
+});
+
+export function MediaBlock({ block, compact, showStory, note, writable, onConvertAudioToText, onSetAudioPolicy, onBoard }: {
   block: Media;
   compact?: boolean;
   showStory: ShowStory;
   note?: Note;
   writable?: boolean;
+  onBoard?: () => void;
   onConvertAudioToText?: () => void;
   onSetAudioPolicy?: (policy: AudioPolicy | null) => void;
 }) {
@@ -36,6 +50,7 @@ export function MediaBlock({ block, compact, showStory, note, writable, onConver
   if (block.kind === 'transcript') {
     return <TranscriptBlock block={block} compact={compact} />;
   }
+  if (block.kind === 'kanban') return <BoardPreview board={readBoard(block)} compact={compact} open={onBoard ?? (() => {})} />;
   if (!block.files.length) return null;
   const cover = block.files[0];
   const title = block.title || t('Album', 'Album');
@@ -75,7 +90,7 @@ export function MediaBlock({ block, compact, showStory, note, writable, onConver
       file={cover}
       peaks={block.peaks}
       transcript={block.transcript}
-      noteId={note?.id}
+      noteId={note?.media.some(item => item.id === block.id) ? note.id : undefined}
       media={block}
       noteModified={note?.modified}
       writable={writable}
@@ -85,7 +100,7 @@ export function MediaBlock({ block, compact, showStory, note, writable, onConver
     />
   </View>;
   const open = (index: number) => { wake(); showStory(block, index); };
-  const photoCount = t(`${photos} ${photos === 1 ? 'zdjęcie' : new Intl.PluralRules('pl').select(photos) === 'few' ? 'zdjęcia' : 'zdjęć'}`,
+  const photoCount = t(`${photos} ${polishCountForm(photos, 'zdjęcie', 'zdjęcia', 'zdjęć')}`,
     `${photos} ${photos === 1 ? 'photo' : 'photos'}`);
   const caption = <View style={{ paddingHorizontal: 15, paddingVertical: 10, gap: 4, flexShrink: 1 }}>
     <Txt numberOfLines={2} style={{ fontSize: 15, fontWeight: '600', letterSpacing: -0.37 }}>{title}</Txt>
@@ -97,14 +112,14 @@ export function MediaBlock({ block, compact, showStory, note, writable, onConver
   </View>;
   if (compact) return <Pressable onPress={() => open(0)} accessibilityRole="button"
     style={[styles.row, { gap: 0, backgroundColor: c.wash, borderRadius: 17, minHeight: 76, overflow: 'hidden' }]}>
-    <Image resizeMethod="resize" source={previewSource(cover)} blurRadius={sleeping ? 3 : 0} style={{ width: 106, height: 76, alignSelf: 'stretch' }} />
+    <AlbumThumbnail file={cover} sleeping={sleeping} style={{ width: 106, height: 76, alignSelf: 'stretch' }} />
     {caption}
   </Pressable>;
   return <View style={{ backgroundColor: c.wash, borderRadius: 17, overflow: 'hidden' }}>
     <View style={[styles.row, { gap: 3 }]}>
       {block.files.slice(0, 3).map((file, i) => <Pressable key={i} style={{ flex: 1 }} onPress={() => open(i)}
         accessibilityRole="button" accessibilityLabel={`${title} ${i + 1}`}>
-        <Image resizeMethod="resize" source={sleeping ? previewSource(file) : source(file)} blurRadius={sleeping ? 3 : 0}
+        <AlbumThumbnail file={file} sleeping={sleeping} usePreview={sleeping || file.mime !== 'image/png'}
           style={{ width: '100%', height: 156 }} />
         {i === 2 && photos > 3 && <View style={[StyleSheet.absoluteFill, styles.center, { backgroundColor: '#0005' }]}>
           <Txt style={[styles.heading, { color: '#fff' }]}>+{photos - 3}</Txt>
@@ -240,10 +255,10 @@ export function Story({ album, start, close }: { album: Media; start: number; cl
   </Reveal>;
 }
 
-async function previewPhoto(uri: string, width: number, height: number) {
+async function previewPhoto(uri: string, width: number, height: number, edge: number) {
   const context = ImageManipulator.manipulate(uri);
   try {
-    context.resize(width >= height ? {width:160} : {height:160});
+    context.resize(width >= height ? {width:edge} : {height:edge});
     const image = await context.renderAsync();
     try {
       const result = await image.saveAsync({format:SaveFormat.JPEG, compress:0.68, base64:true});
@@ -306,7 +321,8 @@ export function AlbumSheet({ album, apply, close, limit }: { album?: Media; appl
         if (!mime || !/^image\/(jpeg|jpg|png|webp|heic|heif|gif)$/.test(mime)) throw new Error('format');
         let preview: string | undefined;
         if (files.length + additions.length < 3 && file.size > 32768 && asset.width*asset.height <= 40_000_000) {
-          preview = await previewPhoto(file.uri,asset.width,asset.height).catch(() => undefined);
+          preview = await previewPhoto(file.uri, asset.width, asset.height, 320).catch(() => undefined)
+            ?? await previewPhoto(file.uri, asset.width, asset.height, 160).catch(() => undefined);
           if (preview && bytes + preview.length*0.75 <= limit) bytes += preview.length*0.75;
           else preview = undefined;
         }
@@ -324,7 +340,7 @@ export function AlbumSheet({ album, apply, close, limit }: { album?: Media; appl
     <Field value={title} onChangeText={setTitle} placeholder={t('Nazwa albumu', 'Album title')} />
     <ScrollView horizontal contentContainerStyle={{ gap: 8 }}>
       {files.map((file, i) => <View key={i}>
-        <Image resizeMethod="resize" source={previewSource(file)} style={{ width: 108, height: 145, borderRadius: 12 }} />
+        <AlbumThumbnail file={file} style={{ width: 108, height: 145, borderRadius: 12 }} />
         <Action icon="close-circle" color="white" label={t('Usuń zdjęcie', 'Remove photo')} disabled={busy}
           style={{ position: 'absolute', right: 1, top: 1, backgroundColor: '#1116' }}
           onPress={() => setFiles(files.filter((_, n) => n !== i))} />

@@ -12,11 +12,13 @@ import { BookSheet, Library, NoteMenu, SettingsSheet, type Panel } from './src/L
 import { SheetPreview, Story } from './src/Media';
 import { mediaBytes, notesIn, saveCommand, type Media, type Note, type Snapshot } from './src/model';
 import { Preview } from './src/NoteView';
+import { VariableHistory } from './src/VariableView';
 import { PdfViewer } from './src/PdfViewer';
 import { Search } from './src/Search';
 import { toggleTask } from './src/text';
+import { appearance } from './src/themes';
 import {
-  Action, Button, Icon, Preferences, ReducedMotion, Reveal, Row, Sheet, Txt, defaults, dockClearance, pageInset, palettes, styles, useInterfaceFonts, useMotionPreference, useUI, type IconName,
+  Action, Button, Icon, Preferences, ReducedMotion, Reveal, Row, Sheet, Txt, defaults, dockClearance, pageInset, styles, useInterfaceFonts, useMotionPreference, useUI, type IconName,
 } from './src/ui';
 import { useCore } from './src/useCore';
 import { enqueueLazyVoiceNotes, onWhisperTranscript, releaseWhisper } from './src/whisperRuntime';
@@ -44,11 +46,11 @@ export default function App() {
       setSession(undefined);
     }
   }, session?.draft.bookId);
-  const { data, failed, covered, touch, lock } = core;
-  const settings = data?.settings ?? defaults;
+  const { data, previewTheme, failed, covered, touch, lock } = core;
+  const savedSettings = data?.settings ?? defaults;
+  const settings = previewTheme ? { ...savedSettings, theme: previewTheme } : savedSettings;
   const en = settings.language === 'en';
-  const dark = settings.theme === 'dark';
-  const { paper } = palettes[settings.theme];
+  const { palette: { paper }, dark } = appearance(settings.theme);
   const open = (target?: Session) => {
     select(undefined);
     navigate(undefined);
@@ -124,9 +126,12 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
   const [selected, setSelected] = useState<string | null>(null);
   const [mode, setMode] = useState<'notes' | 'calendar'>('notes');
   const [refreshing, setRefreshing] = useState(false);
+  const [variable, setVariable] = useState<{ bookId: string; names: string[] }>();
   const list = useRef<FlatList<Note>>(null);
   const { mutate, lock, syncErrors } = core;
   const { books, notes } = data;
+  const variableBook = variable && data.variables?.[variable.bookId];
+  useEffect(() => { if (!variableBook) setVariable(undefined); }, [variableBook]);
   const calendar = mode === 'calendar';
   const book = selected === null ? books[0] : books.find(b => b.id === selected);
   const shown = useMemo(() => notesIn(notes, book?.id), [notes, book?.id]);
@@ -160,8 +165,9 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
     setSelected(id ?? '');
     setMode('notes');
   }
-  function open(note: Note, line?: number, column?: number) {
-    edit(resume(note) ?? { draft: note, original: note, line, column });
+  function open(note: Note, line?: number, column?: number, variableColumn?: number) {
+    const resumed = resume(note);
+    edit({ ...(resumed ?? { draft: note, original: note }), line, column, variableColumn });
   }
   function create(bookId: string) {
     edit({ draft: { bookId, title: '', body: '', emoji: '', media: [] } });
@@ -194,8 +200,8 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
             icon={locked ? 'lock-closed-outline' : 'lock-open-outline'} color={locked ? c.ink : c.accent}
             label={locked ? t('Odblokuj prywatne', 'Unlock private notes') : t('Zablokuj prywatne', 'Lock private notes')}
             onPress={() => { if (!locked) lock(); else if (book) navigate({ kind: 'unlock', bookId: book.id }); }} />}
-          {book && !calendar && <Action icon={book.connected ? 'sync-outline' : 'share-outline'}
-            color={book.connected ? c.accent : c.ink} label={t('Urządzenia', 'Devices')} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />}
+          {book && !calendar && <Action icon="people-outline"
+            color={book.connected ? c.accent : c.ink} label={t('Synchronizacja', 'Sync')} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />}
           {calendar && <Action icon="create-outline" label={t('Nowa notatka', 'New note')} onPress={add} />}
         </View>
         {book?.readOnly && !calendar && <Txt muted style={[styles.small, { paddingHorizontal: pageInset }]}>{t('Tylko odczyt', 'Read only')}</Txt>}
@@ -211,7 +217,9 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
               </View>}
               renderItem={({ item, index }) => {
                 const owner = book ?? books.find(b => b.id === item.bookId);
-                return owner ? <Preview note={item} book={owner} first={index === 0} showBook={!book} open={() => open(item)}
+                return owner ? <Preview note={item} book={owner}
+                  variables={data.variables?.[owner.id]?.notes[item.id]}
+                  onVariable={names => setVariable({ bookId: owner.id, names })} first={index === 0} showBook={!book} open={() => open(item)}
                   menu={() => navigate({ kind: 'note', id: item.id })} showStory={showStory}
                   toggle={index => void mutate(saveCommand({ ...item, body: toggleTask(item.body, index) }))}
                   onConvertAudioToText={media => void mutate({ op: 'convertAudioToText', noteId: item.id, mediaId: media.id })}
@@ -232,15 +240,24 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
       </View>
     </SafeAreaView>
     {searching && <Search data={data} book={calendar ? undefined : book} open={open} close={() => search(false)} />}
-    {session && editingBook && (!session.original?.hidden || editingBook.unlocked) && <Editor remote={notes.find(n=>n.conflictOf===session.draft.id && n.revision===session.original?.revision) ?? notes.find(n=>n.id===session.draft.id)} acknowledge={acknowledge} session={session} book={editingBook} otherBytes={before} change={draft => change({ ...session, draft })}
-      mutate={mutate} showStory={showStory} close={createdId => {
+    {session && editingBook && (!session.original?.hidden || editingBook.unlocked) && <Editor key={session.draft.id ?? "new"} savedVariables={data.variables?.[editingBook.id]} remote={notes.find(n=>n.conflictOf===session.draft.id && n.revision===session.original?.revision) ?? notes.find(n=>n.id===session.draft.id)} acknowledge={acknowledge} session={session} book={editingBook} notes={notes} otherBytes={before} change={draft => change({ ...session, draft })}
+      mutate={mutate} showStory={showStory} close={(createdId, target) => {
+        const note = target && notes.find(n => n.id === target.noteId);
+        if (note && target) { open(note, target.line + 1, undefined, ('chip' in target ? target.chip.start : undefined)); return; }
         edit(undefined);
         if (createdId && !calendar && book?.id === editingBook.id) requestAnimationFrame(() => list.current?.scrollToEnd({ animated: true }));
+      }} />}
+    {variable && variableBook && <VariableHistory view={variableBook} names={variable.names}
+      close={() => setVariable(undefined)}
+      jump={entry => {
+        setVariable(undefined);
+        const note = notes.find(n => n.id === entry.noteId);
+        if (note) open(note, entry.line + 1, undefined, entry.chip.start);
       }} />}
     {panel?.kind === 'library' && <Library data={data} bookId={book?.id} select={select} close={close} navigate={navigate} />}
     {panel?.kind === 'settings' && <SettingsSheet mutate={mutate} close={close} />}
     {panel?.kind === 'join' && <JoinSheet mutate={mutate} close={close} select={select} />}
-    {panel?.kind === 'sync' && panelBook && <DevicesSheet book={panelBook} mutate={mutate} close={close} />}
+    {panel?.kind === 'sync' && panelBook && <DevicesSheet key={panelBook.id} book={panelBook} mutate={mutate} close={close} />}
     {panel?.kind === 'unlock' && panelBook && <UnlockSheet book={panelBook} protect={panel.protect} mutate={mutate} close={close} />}
     {(panel?.kind === 'create' || panel?.kind === 'rename') && <BookSheet book={panelBook} mutate={mutate} close={close} select={select} />}
     {panel?.kind === 'destination' && <Sheet title={t('Wybierz notatnik', 'Choose notebook')} close={close}>

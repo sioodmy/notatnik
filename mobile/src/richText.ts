@@ -1,3 +1,6 @@
+import { linkMarkup, linkPill, parseNoteLink, webLink, type NoteLink } from './noteLinks';
+import { socialPreviewSource } from './socialPreviews';
+import { maskVariableSyntax } from './variables';
 import { formatDate, parseTag, tagText, type Tag } from './dates';
 
 export type Range = { start: number; end: number };
@@ -12,7 +15,8 @@ export type Marks = {
 
 export type InlineRun =
   | { type: 'text'; text: string; marks: Marks }
-  | { type: 'date'; tag: Tag };
+  | { type: 'date'; tag: Tag }
+  | { type: 'link'; link: NoteLink };
 
 export type TextBlockKind = 'paragraph' | 'heading' | 'bullet' | 'task';
 
@@ -35,10 +39,11 @@ export type RichBlock = TextBlock | MediaDocBlock;
 export type VisibleSpan = {
   start: number;
   end: number;
-  type: 'text' | 'date';
+  type: 'text' | 'date' | 'link';
   text: string;
   marks?: Marks;
   tag?: Tag;
+  link?: NoteLink;
   runIndex: number;
 };
 
@@ -62,7 +67,7 @@ export function marksEqual(a?: Marks, b?: Marks): boolean {
 export function normalizeRuns(runs: InlineRun[]): InlineRun[] {
   const out: InlineRun[] = [];
   for (const run of runs) {
-    if (run.type === 'date') {
+    if (run.type !== 'text') {
       out.push(run);
       continue;
     }
@@ -169,9 +174,19 @@ function parseInlineInner(input: string, active: Marks): InlineRun[] {
       buf = '';
     }
   };
+  const syntax = maskVariableSyntax(input);
   let i = 0;
   while (i < input.length) {
-    if (input[i] === '@' && input[i + 1] === '{') {
+    if (syntax[i] === '@' && (syntax[i + 1] === '<' || syntax[i + 1] === '^')) {
+      const parsed = parseNoteLink(input.slice(i));
+      if (parsed) {
+        flush();
+        out.push({ type: 'link', link: parsed.link });
+        i += parsed.length;
+        continue;
+      }
+    }
+    if (syntax[i] === '@' && syntax[i + 1] === '{') {
       const close = input.indexOf('}', i + 2);
       if (close !== -1 && close - i <= 20) {
         const tag = parseTag(input.slice(i, close + 1));
@@ -183,8 +198,8 @@ function parseInlineInner(input: string, active: Marks): InlineRun[] {
         }
       }
     }
-    if (!active.strike && input[i] === '~' && input[i + 1] === '~') {
-      const end = input.indexOf('~~', i + 2);
+    if (!active.strike && syntax[i] === '~' && syntax[i + 1] === '~') {
+      const end = syntax.indexOf('~~', i + 2);
       if (end > i + 2) {
         flush();
         out.push(...parseInlineInner(input.slice(i + 2, end), { ...active, strike: true }));
@@ -192,10 +207,10 @@ function parseInlineInner(input: string, active: Marks): InlineRun[] {
         continue;
       }
     }
-    if (input[i] === '*') {
-      const stars = countStars(input, i);
+    if (syntax[i] === '*') {
+      const stars = countStars(syntax, i);
       if (stars >= 3 && !active.bold && !active.italic) {
-        const end = findClosingTripleStar(input, i + 3);
+        const end = findClosingTripleStar(syntax, i + 3);
         if (end > i + 3) {
           flush();
           out.push(...parseInlineInner(input.slice(i + 3, end), { ...active, bold: true, italic: true }));
@@ -204,7 +219,7 @@ function parseInlineInner(input: string, active: Marks): InlineRun[] {
         }
       }
       if (stars >= 2 && !active.bold) {
-        const end = findClosingDoubleStar(input, i + 2);
+        const end = findClosingDoubleStar(syntax, i + 2);
         if (end > i + 2) {
           flush();
           out.push(...parseInlineInner(input.slice(i + 2, end), { ...active, bold: true }));
@@ -213,10 +228,10 @@ function parseInlineInner(input: string, active: Marks): InlineRun[] {
         }
       }
       if (!active.italic && (stars === 1 || (stars >= 3 && active.bold))) {
-        const precededBySpace = i > 0 && input[i - 1] === ' ';
-        const followedBySpace = i + 1 < input.length && input[i + 1] === ' ';
+        const precededBySpace = i > 0 && syntax[i - 1] === ' ';
+        const followedBySpace = i + 1 < input.length && syntax[i + 1] === ' ';
         if (!(precededBySpace && followedBySpace)) {
-          const end = findClosingSingleStar(input, i + 1);
+          const end = findClosingSingleStar(syntax, i + 1);
           if (end > i + 1) {
             flush();
             out.push(...parseInlineInner(input.slice(i + 1, end), { ...active, italic: true }));
@@ -261,9 +276,9 @@ export function serializeInlineRuns(runs: InlineRun[]): string {
   };
 
   for (const run of normalized) {
-    if (run.type === 'date') {
+    if (run.type !== 'text') {
       closeUntil(new Set());
-      out += tagText(run.tag);
+      out += run.type === 'date' ? tagText(run.tag) : linkMarkup(run.link);
       continue;
     }
     const desired = new Set<Mark>();
@@ -286,6 +301,22 @@ export function serializeInlineRuns(runs: InlineRun[]): string {
 const headingAnyPattern = /^#{1,3} /;
 const taskLinePattern = /^- \[([ xX])\](?: |$)/;
 
+function standaloneSocialLink(line: string): InlineRun[] | undefined {
+  const link = webLink(line);
+  if (!link || !socialPreviewSource(link)) return;
+  const left = line.slice(0, line.length - line.trimStart().length);
+  const right = line.slice(left.length + link.url.length);
+  const runs: InlineRun[] = [];
+  if (left) runs.push({ type: 'text', text: left, marks: {} });
+  runs.push({ type: 'link', link });
+  if (right) runs.push({ type: 'text', text: right, marks: {} });
+  return runs;
+}
+
+function parseNoteLineRuns(line: string): InlineRun[] {
+  return standaloneSocialLink(line) ?? parseInlineRuns(line);
+}
+
 export function parseBlockLine(line: string, id = newBlockId()): RichBlock {
   const mediaMatch = mediaLinePattern.exec(line);
   if (mediaMatch) {
@@ -298,7 +329,7 @@ export function parseBlockLine(line: string, id = newBlockId()): RichBlock {
       type: 'text',
       kind: 'task',
       checked: taskMatch[1] !== ' ',
-      runs: parseInlineRuns(line.slice(taskMatch[0].length)),
+      runs: parseNoteLineRuns(line.slice(taskMatch[0].length)),
     };
   }
   const headingMatch = headingAnyPattern.exec(line);
@@ -307,7 +338,7 @@ export function parseBlockLine(line: string, id = newBlockId()): RichBlock {
       id,
       type: 'text',
       kind: 'heading',
-      runs: parseInlineRuns(line.slice(headingMatch[0].length)),
+      runs: parseNoteLineRuns(line.slice(headingMatch[0].length)),
     };
   }
   if (line.startsWith('- ')) {
@@ -315,14 +346,14 @@ export function parseBlockLine(line: string, id = newBlockId()): RichBlock {
       id,
       type: 'text',
       kind: 'bullet',
-      runs: parseInlineRuns(line.slice(2)),
+      runs: parseNoteLineRuns(line.slice(2)),
     };
   }
   return {
     id,
     type: 'text',
     kind: 'paragraph',
-    runs: parseInlineRuns(line),
+    runs: parseNoteLineRuns(line),
   };
 }
 
@@ -378,12 +409,20 @@ export function projectBlock(runs: InlineRun[], language: 'pl' | 'en'): {
       const pill = formatDatePill(run.tag, language);
       text += pill;
       spans.push({ start, end: text.length, type: 'date', text: pill, tag: run.tag, runIndex: i });
+    } else if (run.type === 'link') {
+      const pill = linkPill(run.link);
+      text += pill;
+      spans.push({ start, end: text.length, type: 'link', text: pill, link: run.link, runIndex: i });
     } else if (run.text) {
       text += run.text;
       spans.push({ start, end: text.length, type: 'text', text: run.text, marks: run.marks, runIndex: i });
     }
   }
   return { text, spans };
+}
+
+export function withoutLinkLabels(projection: ReturnType<typeof projectBlock>) {
+  return projection.spans.map(span => span.type === 'link' ? ' '.repeat(span.text.length) : span.text).join('');
 }
 
 export function marksAtSelection(
@@ -499,7 +538,8 @@ function tryInlineShortcut(
   caretOffset: number,
   language: 'pl' | 'en',
 ): { runs: InlineRun[]; caretOffset: number; matched: boolean } {
-  const { spans } = projectBlock(runs, language);
+  const projection = projectBlock(runs, language);
+  const { spans } = projection;
   const activeSpan = spans.find(s => s.type === 'text' && s.start < caretOffset && caretOffset <= s.end);
   if (!activeSpan || activeSpan.type !== 'text') {
     return { runs, caretOffset, matched: false };
@@ -522,6 +562,9 @@ function tryInlineShortcut(
     const fullLen = inner.length + delim.length * 2;
     const matchStart = before.length - fullLen;
     if (matchStart < 0) continue;
+    const syntax = maskVariableSyntax(withoutLinkLabels(projection));
+    const opening = activeSpan.start + matchStart;
+    if (syntax[opening] !== delim[0] || syntax[caretOffset - 1] !== delim[0]) continue;
     const leftText = before.slice(0, matchStart);
     const nextRuns: InlineRun[] = [];
     for (let i = 0; i < runs.length; i++) {
@@ -610,7 +653,8 @@ export function applyVisibleEdit(
     if (!insertedDone) {
       if (inserted) {
         if (inserted.length > 2) {
-          const parsed = parseInlineRuns(inserted);
+          const web = webLink(inserted);
+          const parsed: InlineRun[] = web ? [{ type: 'link', link: web }] : parseInlineRuns(inserted);
           const isPlainSame =
             parsed.length === 1 &&
             parsed[0].type === 'text' &&
@@ -661,7 +705,7 @@ export function applyVisibleEdit(
       continue;
     }
     // Overlaps edit
-    if (span.type === 'date') {
+    if (span.type !== 'text') {
       if (start === oldEnd && start > span.start && start < span.end) {
         // Pure insertion attempted inside date pill -> preserve pill, insert after it.
         nextRuns.push(block.runs[span.runIndex]);
@@ -739,7 +783,7 @@ export function toggleInlineMark(
   const nextVal = !allActive;
   const nextRuns: InlineRun[] = [];
   for (const s of spans) {
-    if (s.type === 'date' || s.end <= start || s.start >= end) {
+    if (s.type !== 'text' || s.end <= start || s.start >= end) {
       nextRuns.push(block.runs[s.runIndex]);
       continue;
     }
@@ -776,7 +820,7 @@ export function splitRunsAt(
       left.push(runs[s.runIndex]);
     } else if (s.start >= offset) {
       right.push(runs[s.runIndex]);
-    } else if (s.type === 'date') {
+    } else if (s.type !== 'text') {
       // Keep date intact on the side with more characters
       if (offset - s.start >= s.end - offset) left.push(runs[s.runIndex]);
       else right.push(runs[s.runIndex]);
@@ -808,7 +852,11 @@ export function splitBlockOnEnter(
   const [leftRuns, rightRuns] = splitRunsAt(block.runs, clamped, language);
   const nextKind: TextBlockKind =
     block.kind === 'bullet' ? 'bullet' : block.kind === 'task' ? 'task' : 'paragraph';
-  const leftBlock: TextBlock = { ...block, runs: leftRuns };
+  const first = leftRuns[0];
+  const standalone = !rightRuns.length && leftRuns.length === 1 && first?.type === 'text' &&
+    !first.marks.bold && !first.marks.italic && !first.marks.strike
+    ? standaloneSocialLink(first.text) : undefined;
+  const leftBlock: TextBlock = { ...block, runs: standalone ?? leftRuns };
   const rightBlock: TextBlock = {
     id: newBlockId(),
     type: 'text',
@@ -892,9 +940,9 @@ export function applyDateToBlock(
   selection: Range,
   tag: Tag | undefined,
   language: 'pl' | 'en',
+  replaceSuggestion = false,
 ): { block: TextBlock; caretOffset: number } {
   const existing = dateAtSelection(block.runs, selection, language);
-  const { spans } = projectBlock(block.runs, language);
   if (existing) {
     const nextRuns: InlineRun[] = [];
     let caret = existing.start;
@@ -917,8 +965,8 @@ export function applyDateToBlock(
   const [, right] = splitRunsAt(block.runs, end, language);
   const leftText = projectBlock(left, language).text;
   const rightText = projectBlock(right, language).text;
-  const needSpaceBefore = !!leftText && !/\s$/.test(leftText);
-  const needSpaceAfter = !rightText || !/^\s/.test(rightText);
+  const needSpaceBefore = !replaceSuggestion && !!leftText && !/\s$/.test(leftText);
+  const needSpaceAfter = !replaceSuggestion && (!rightText || !/^\s/.test(rightText));
   const inserted: InlineRun[] = [
     ...(needSpaceBefore ? [{ type: 'text' as const, text: ' ', marks: {} }] : []),
     { type: 'date' as const, tag },
@@ -927,7 +975,6 @@ export function applyDateToBlock(
   const nextRuns = normalizeRuns([...left, ...inserted, ...right]);
   const pillLen = formatDatePill(tag, language).length;
   const caret = leftText.length + (needSpaceBefore ? 1 : 0) + pillLen + (needSpaceAfter ? 1 : 0);
-  void spans;
   return { block: { ...block, runs: nextRuns }, caretOffset: caret };
 }
 
@@ -936,6 +983,7 @@ export function insertRichTextAt(
   selection: Range,
   markdown: string,
   language: 'pl' | 'en',
+  plain = false,
 ): { block: TextBlock; caretOffset: number } {
   const cleaned = markdown.trim();
   if (!cleaned) return { block, caretOffset: selection.start };
@@ -945,9 +993,9 @@ export function insertRichTextAt(
   const [, right] = splitRunsAt(block.runs, end, language);
   const leftText = projectBlock(left, language).text;
   const rightText = projectBlock(right, language).text;
-  const needSpaceBefore = !!leftText && !/[\s(\["']$/.test(leftText);
+  const needSpaceBefore = !!leftText && !/[\s(\["']$/.test(leftText) && (!plain || !/^[.,!?;:)\]]/.test(cleaned));
   const needSpaceAfter = !!rightText && !/^[\s.,!?;:)\]"']/.test(rightText);
-  const parsed = parseInlineRuns(cleaned);
+  const parsed: InlineRun[] = plain ? [{ type: 'text', text: cleaned, marks: {} }] : parseInlineRuns(cleaned);
   const inserted: InlineRun[] = [
     ...(needSpaceBefore ? [{ type: 'text' as const, text: ' ', marks: {} }] : []),
     ...parsed,
@@ -957,7 +1005,7 @@ export function insertRichTextAt(
   const insertedVisible = projectBlock(inserted, language).text.length;
   return {
     block: { ...block, runs: nextRuns },
-    caretOffset: leftText.length + insertedVisible,
+    caretOffset: leftText.length + insertedVisible - (plain && needSpaceAfter ? 1 : 0),
   };
 }
 
@@ -983,4 +1031,17 @@ export function mapRawColumnToVisible(
     if (dateSpans[hitIndex]) return dateSpans[hitIndex].start;
   }
   return projectBlock(block.runs, language).text.length;
+}
+
+export function applyNoteLink(block: TextBlock, range: Range, link: NoteLink, language: 'pl' | 'en') {
+  const [left] = splitRunsAt(block.runs, range.start, language);
+  const [, right] = splitRunsAt(block.runs, range.end, language);
+  const following = projectBlock(right, language).text;
+  const space = !following || /^[\p{L}\p{N}#@]/u.test(following);
+  const inserted: InlineRun[] = [{ type: 'link', link }];
+  if (space) inserted.push({ type: 'text', text: ' ', marks: {} });
+  return {
+    block: { ...block, runs: normalizeRuns([...left, ...inserted, ...right]) },
+    caretOffset: range.start + linkPill(link).length + Number(space),
+  };
 }

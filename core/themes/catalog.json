@@ -1,0 +1,82 @@
+[
+  {
+    "pl": "Sputnik", "en": "Sputnik",
+    "light": {"id": "light", "paper": "#ffffff", "sheet": "#ffffff", "ink": "#202022", "copy": "#363639", "dim": "#68686f", "line": "#e9e9eb", "wash": "#f6f6f7", "tint": "#edf2fb", "accent": "#4263a6"},
+    "dark": {"id": "dark", "paper": "#19191b", "sheet": "#222225", "ink": "#faf9fa", "copy": "#e3e2e4", "dim": "#aaa9af", "line": "#38383c", "wash": "#252527", "tint": "#29354b", "accent": "#8eafea"}
+  },
+  {
+    "pl": "Róża", "en": "Rose",
+    "light": {"id": "rose", "paper": "#fff9fc", "sheet": "#fff5fa", "ink": "#543144", "copy": "#694557", "dim": "#85546b", "line": "#eed6e0", "wash": "#f6e8f0", "tint": "#f8e4ef", "accent": "#a34a73"},
+    "dark": {"id": "rose-dark", "paper": "#20151b", "sheet": "#291b23", "ink": "#ffeef5", "copy": "#eed6e2", "dim": "#caa3b8", "line": "#503243", "wash": "#311e29", "tint": "#49273b", "accent": "#f3a4cb"}
+  },
+  {
+    "pl": "Malina", "en": "Raspberry",
+    "light": {"id": "raspberry-light", "paper": "#fff6f8", "sheet": "#fff0f4", "ink": "#4b1628", "copy": "#68283d", "dim": "#8a4c61", "line": "#efccd9", "wash": "#fbe5ec", "tint": "#f8d8e6", "accent": "#a81d50"},
+    "dark": {"id": "raspberry-dark", "paper": "#240f18", "sheet": "#2e1320", "ink": "#ffeef3", "copy": "#f6cedd", "dim": "#dca1b5", "line": "#562438", "wash": "#371729", "tint": "#522036", "accent": "#ff80ae"}
+  },
+  {
+    "pl": "Pudrowy róż", "en": "Dusty Pink",
+    "light": {"id": "dusty-pink-light", "paper": "#fcf4f2", "sheet": "#f9efec", "ink": "#432b30", "copy": "#604148", "dim": "#7d5861", "line": "#ebd4d2", "wash": "#f4e4e1", "tint": "#f1dada", "accent": "#96485f"},
+    "dark": {"id": "dusty-pink-dark", "paper": "#22181a", "sheet": "#2a1e21", "ink": "#faeeee", "copy": "#e7cfd2", "dim": "#c9a6ac", "line": "#4d353d", "wash": "#302327", "tint": "#442b35", "accent": "#e8a1b3"}
+  },
+  {
+    "pl": "Fuksja", "en": "Fuchsia",
+    "light": {"id": "fuchsia-light", "paper": "#fff5fd", "sheet": "#fceefa", "ink": "#461745", "copy": "#60285e", "dim": "#835481", "line": "#efcfee", "wash": "#f9e4f6", "tint": "#f8d8f3", "accent": "#a11b8b"},
+    "dark": {"id": "fuchsia-dark", "paper": "#210f22", "sheet": "#2c142d", "ink": "#fff0fc", "copy": "#f2d4ed", "dim": "#d4a0ce", "line": "#52264d", "wash": "#331935", "tint": "#4c224a", "accent": "#f88de4"}
+  },
+  {
+    "pl": "Piwonia", "en": "Peony",
+    "light": {"id": "peony-light", "paper": "#fff7f5", "sheet": "#fff1ed", "ink": "#4c242a", "copy": "#653b41", "dim": "#89555c", "line": "#f3d2cf", "wash": "#fbe6e3", "tint": "#f9dbd8", "accent": "#ab3e51"},
+    "dark": {"id": "peony-dark", "paper": "#251417", "sheet": "#2d1b1e", "ink": "#fff0ee", "copy": "#f4d3d0", "dim": "#d7a6a7", "line": "#512e33", "wash": "#361f23", "tint": "#49282e", "accent": "#ffa29e"}
+  },
+  {
+    "pl": "Liliowy", "en": "Lilac",
+    "light": {"id": "lilac-light", "paper": "#fdf7ff", "sheet": "#f9f0fd", "ink": "#37203f", "copy": "#513459", "dim": "#785581", "line": "#e9d2ed", "wash": "#f3e6f7", "tint": "#efdbf5", "accent": "#88459f"},
+    "dark": {"id": "lilac-dark", "paper": "#1d1422", "sheet": "#261a2c", "ink": "#fcedff", "copy": "#ecdaef", "dim": "#c7a7cd", "line": "#47324e", "wash": "#2e2034", "tint": "#3f294a", "accent": "#e7abf5"}
+  },
+  {
+    "pl": "Fiolet", "en": "Violet",
+    "light": {"id": "violet-light", "paper": "#faf6ff", "sheet": "#f6effd", "ink": "#332349", "copy": "#4a3664", "dim": "#6f5985", "line": "#e4d7f0", "wash": "#f0e8fa", "tint": "#ebdefa", "accent": "#6b41a0"},
+    "dark": {"id": "violet", "paper": "#171222", "sheet": "#20182c", "ink": "#f6efff", "copy": "#e5daef", "dim": "#b9a9cc", "line": "#3a2c4c", "wash": "#231a31", "tint": "#33244b", "accent": "#cbb1ff"}
+  },
+  {
+    "pl": "Lawenda", "en": "Lavender",
+    "light": {"id": "lavender-light", "paper": "#f8f7ff", "sheet": "#f2f0fd", "ink": "#2c2750", "copy": "#443d67", "dim": "#655d86", "line": "#dfdbf3", "wash": "#ebe8fa", "tint": "#e3def9", "accent": "#5c4ba4"},
+    "dark": {"id": "lavender-dark", "paper": "#171628", "sheet": "#201e34", "ink": "#f3f0ff", "copy": "#dedaf6", "dim": "#b0acd7", "line": "#373452", "wash": "#26243d", "tint": "#352e55", "accent": "#b9a9ff"}
+  },
+  {
+    "pl": "Ametyst", "en": "Amethyst",
+    "light": {"id": "amethyst-light", "paper": "#f9f5ff", "sheet": "#f4ecff", "ink": "#351c4e", "copy": "#52346d", "dim": "#74558c", "line": "#e8d5fa", "wash": "#f1e5fb", "tint": "#ebd8fa", "accent": "#762eb1"},
+    "dark": {"id": "amethyst-dark", "paper": "#1c1027", "sheet": "#261634", "ink": "#faedff", "copy": "#ead6f5", "dim": "#c6a4da", "line": "#45275a", "wash": "#2d1a3e", "tint": "#40225c", "accent": "#d7a3ff"}
+  },
+  {
+    "pl": "Śliwka", "en": "Plum",
+    "light": {"id": "plum-light", "paper": "#fbf6fa", "sheet": "#f8eff6", "ink": "#3a2438", "copy": "#523a50", "dim": "#765771", "line": "#e8d7e4", "wash": "#f1e5ef", "tint": "#efdeeb", "accent": "#854a7e"},
+    "dark": {"id": "plum-dark", "paper": "#221621", "sheet": "#2b1c2a", "ink": "#f9ecf7", "copy": "#e9d5e6", "dim": "#c8a6c1", "line": "#483245", "wash": "#322131", "tint": "#42283f", "accent": "#e0a7d7"}
+  },
+  {
+    "pl": "Irys", "en": "Iris",
+    "light": {"id": "iris-light", "paper": "#f5f7ff", "sheet": "#eff1fc", "ink": "#242c52", "copy": "#3a4369", "dim": "#5a6486", "line": "#d8def1", "wash": "#e7ebf9", "tint": "#dfe4fa", "accent": "#4f55a7"},
+    "dark": {"id": "iris-dark", "paper": "#131929", "sheet": "#1b2135", "ink": "#f0f2ff", "copy": "#d8dff8", "dim": "#a4afcf", "line": "#303952", "wash": "#222942", "tint": "#303959", "accent": "#aab8ff"}
+  },
+  {
+    "pl": "Ocean", "en": "Ocean",
+    "light": {"id": "ocean-light", "paper": "#f3faff", "sheet": "#ebf6fc", "ink": "#173247", "copy": "#2d4b62", "dim": "#4c687b", "line": "#cfe3ef", "wash": "#e0eff7", "tint": "#d4eaf6", "accent": "#17658c"},
+    "dark": {"id": "ocean-dark", "paper": "#101e2a", "sheet": "#162736", "ink": "#e9f7ff", "copy": "#cde6f6", "dim": "#9eb8ca", "line": "#2b4457", "wash": "#1c2e3c", "tint": "#223d55", "accent": "#8dcef5"}
+  },
+  {
+    "pl": "Szałwia", "en": "Sage",
+    "light": {"id": "sage-light", "paper": "#f5faf5", "sheet": "#ecf5ed", "ink": "#22392d", "copy": "#3e5447", "dim": "#516d5b", "line": "#d5e6d7", "wash": "#e7f1e7", "tint": "#dceee1", "accent": "#2b704e"},
+    "dark": {"id": "sage-dark", "paper": "#14211b", "sheet": "#1c2b23", "ink": "#edfaf0", "copy": "#d1e5d7", "dim": "#a6bfad", "line": "#324a3b", "wash": "#24362b", "tint": "#2b4635", "accent": "#9bd7ac"}
+  },
+  {
+    "pl": "Bursztyn", "en": "Amber",
+    "light": {"id": "amber-light", "paper": "#fff9ee", "sheet": "#fcf3e5", "ink": "#47331b", "copy": "#634b2e", "dim": "#7b6244", "line": "#ecdfc9", "wash": "#f7ebd8", "tint": "#f6e7c8", "accent": "#895615"},
+    "dark": {"id": "amber-dark", "paper": "#241b11", "sheet": "#2e2316", "ink": "#fff4de", "copy": "#ead8bc", "dim": "#c9b398", "line": "#4b3b28", "wash": "#352819", "tint": "#473321", "accent": "#f1c179"}
+  },
+  {
+    "pl": "Terakota", "en": "Terracotta",
+    "light": {"id": "terracotta-light", "paper": "#fdf7f0", "sheet": "#fbf0e8", "ink": "#492c20", "copy": "#634334", "dim": "#835d4b", "line": "#ecdbd0", "wash": "#f5e8dc", "tint": "#f5e1d3", "accent": "#a4462c"},
+    "dark": {"id": "terracotta-dark", "paper": "#241813", "sheet": "#2f201a", "ink": "#fff2e7", "copy": "#eed7c7", "dim": "#caad9d", "line": "#4f372e", "wash": "#36251e", "tint": "#493024", "accent": "#f5a88b"}
+  }
+]

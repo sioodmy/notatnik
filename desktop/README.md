@@ -39,12 +39,32 @@ zaszyfrowany. Import dodaje oddzielne notatniki i przywraca preferencje.
 - `Ctrl+K` na liście otwiera wyszukiwanie. Wybierz zakres, użyj `↑` / `↓`
   i `Enter`, aby przejść do odpowiedniego wiersza. Kliknij datę w pasku
   bocznym, aby zobaczyć wystąpienia z różnych notatników.
+- W wyszukiwarce `Ctrl+K` wpisz fragment tekstu lub opis zdjęcia, np. „filiżanka kawy”.
+  Trafienia tekstowe i zdjęcia pojawiają się w jednej liście, a prawa kolumna
+  pokazuje podgląd zaznaczonego wyniku. Wybierz zdjęcie, aby otworzyć je w galerii.
+  Na liście możesz przeszukać wybrany notatnik lub wszystkie dostępne notatki.
+  W edytorze wyszukiwanie obejmuje tekst i albumy otwartej notatki.
+  [SigLIP2 SO400M Patch14 384](https://huggingface.co/google/siglip2-so400m-patch14-384)
+  pobiera około 1,2 GB wag ONNX w tle od pierwszego startu aplikacji.
+  Postęp widać na pasku obok wyszukiwarki. Przerwane
+  pobieranie wznawia się przy następnym uruchomieniu.
+  Indeksowanie zapisanych zdjęć działa w tle. Aplikacja zapisuje wektory
+  zwykłych zdjęć lokalnie i liczy je ponownie po zmianie pliku. Wektory
+  prywatnych zdjęć pozostają w pamięci, którą aplikacja zwalnia przy
+  zamykaniu sejfu. Wyszukiwanie korzysta z gotowych wektorów zdjęć.
+  Silnik wymaga Pythona.
+  Możesz wskazać interpreter przez `NOTATNIK_IMAGE_SEARCH_PYTHON`.
+  Aplikacja przetwarza zdjęcia i opisy lokalnie.
 - W edytorze używaj paska formatowania lub składni tekstowej, np. `- [ ] Plan`.
   `Ctrl+B` i `Ctrl+I` obejmują zaznaczenie znacznikami. „Podgląd” pokazuje
   sformatowaną treść. Pole obok tytułu służy do wklejania emoji.
-- „Data” otwiera wbudowany kalendarz. Wybierz dzień i rytm albo ustaw `−` / `+`
-  i jednostkę. „Gotowe” wstawia datę w miejscu kursora. Istniejące daty można
-  edytować przyciskami pod tekstem. „Raz” wyłącza powtórzenia, `Esc` anuluje.
+- Przycisk **Wstaw link** i `Ctrl+Shift+K` otwierają wyszukiwanie w bieżącym
+  notatniku. Kliknij wiersz w podglądzie lub zatwierdź wybrany wynik klawiszem
+  `Enter`. Wklejony adres HTTP lub HTTPS pojawia się jako chip z krótką etykietą.
+- „Data” otwiera wbudowany kalendarz. W sekcji „Powtarzaj” wybierz gotowy
+  rytm lub ustaw odstęp przyciskami `−` / `+` i wybierz jednostkę.
+  „Gotowe” wstawia datę w miejscu kursora. Istniejące daty można edytować
+  przyciskami pod tekstem. „Nie powtarzaj” wyłącza powtórzenia, `Esc` anuluje.
 - Albumy przyjmują JPEG, PNG, GIF i WebP. Kliknij zdjęcie, aby otworzyć
   galerię z miniaturami, strzałkami i powiększaniem. Głosówkę można nagrać
   z mikrofonu, zatrzymać, odsłuchać i wstawić lub wybrać plik audio. Ikona
@@ -56,23 +76,18 @@ zaszyfrowany. Import dodaje oddzielne notatniki i przywraca preferencje.
   zapisywane przy nagraniu i przeszukiwane z `Ctrl+K`.
 - Przycisk **PDF** w edytorze dołącza dokumenty PDF (do limitu 24 MiB na
   notatnik) z automatyczną ekstrakcją tekstu ze stron i wbudowaną przeglądarką
-  PDF (pasek miniatur, powiększanie `Ctrl++`/`Ctrl+-`, wyszukiwanie `Ctrl+F`,
-  podgląd wyodrębnionego tekstu i zapis kopii).
+  PDF z kolorami motywu i przełącznikiem oryginalnych kolorów. `Ctrl+F` pokazuje
+  trafienia i podpowiedzi, `Tab` przyjmuje pierwszą podpowiedź, a `Enter`
+  przechodzi do następnego trafienia. Narzędzia **Rysuj** i **Zakreśl**
+  zapisują adnotacje razem z notatką. Zapis kopii PDF dołącza je do dokumentu.
 - **Magiczny ołówek (GLM-OCR)** na Kartce również automatycznie korzysta z
   `mlx-omarchy` na GPU (`mlx-community/GLM-OCR-4bit`, ~1,2 GB) z pełnym
   fallbackiem na wbudowany `llama-server` (`NOTATNIK_OCR_BACKEND=mlx|llama`).
 - Edytor automatycznie poprawia wybrane polskie literówki po wpisaniu spacji
   lub interpunkcji. Oczywiste znaki przestankowe koryguje też po krótkiej pauzie.
   Następny Backspace przywraca poprzedni zapis. Kliknięcie
-  podkreślenia pokazuje korektę lub synonimy odmienione do zdania.
-- Bielik 1.5B pobiera się przy edycji polskiego tekstu. Na komputerze
-  z `mlx-omarchy` domyślnie działa wariant MLX 4-bit (~1,13 GB). Wariant
-  Q4_K_M (~973 MB) działa przez llama.cpp, gdy runtime MLX nie jest dostępny.
-  Przyciskiem × w prawym dolnym rogu można wstrzymać pobieranie. Po załadowaniu
-  modelu pojawia się okrągły przycisk. Kliknięcie wyłącza Bielika do końca
-  sesji. Model zwalnia pamięć po bezczynności.
-  W dłuższym polskim dyktowaniu gotowe korekty mogą trafić do wyniku Whispera
-  przy wstawianiu tekstu. Dane słownikowe działają również offline.
+  podkreślenia pokazuje korektę lub synonimy odmienione do zdania. Opcja
+  **Odrzuć** usuwa podkreślenie tego wystąpienia w otwartej notatce.
   [Źródła i licencje](assets/proofreading/README.md).
 - Kliknij kłódkę notatnika i ustaw osobne hasło lub 6-cyfrowy PIN. Kłódka
   przy tytule notatki zmienia jej widoczność. Ukrycie notatki, przejście do
@@ -116,15 +131,26 @@ zakreśl pętlą dowolne napisane wcześniej fragmenty (tekst albo wzór), aby
 przekazać je do wbudowanego modelu [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR).
 Silnik startuje sam w tle (~1,4 GB wagi do `~/.cache/notatnik/models/glm-ocr`),
 a po 8 minutach bezczynności automatycznie zwalnia pamięć RAM.
+Sputnik ładuje dołączony polski adapter GLM-OCR przy każdym uruchomieniu
+silnika. Adapter obsługuje tekst techniczny, macierze i wzory z analizy.
 
 - Rozpoznany tekst zastępuje zakreślone kreski odręcznym krojem pisma
   (`Kalam`), a rozpoznane wzory trafiają do silnika SymPy razem ze zmiennymi
   zdefiniowanymi wyżej na kartce (`R = 4 kΩ`, potem odręczne `U = I·R`).
+  Gdy rozpoznany wzór da się złożyć, a SymPy go nie obsługuje, Sputnik
+  umieszcza na kartce sam zapis matematyczny.
 - Polski tekst przechodzi lokalną korektę typowych pomyłek liter i znaków
   diakrytycznych na podstawie [listy słów KWJP100](sheet/ocr_data/README.md).
+  Lista odmian SJP.PL chroni poprawnie odczytane słowa.
   Gdy aplikacja nie może odczytać wzoru, zachowuje odręczne kreski.
 - `Esc` przerywa aktywne rozpoznawanie bez zmian w piśmie. Jedno `Ctrl+Z`
   (albo **Cofnij** w powiadomieniu) przywraca wszystkie zakreślone kreski.
+
+W polskim edytorze ContextGRU-LM podkreśla literówki na podstawie
+sąsiednich słów. Kliknięcie podkreślenia pokazuje propozycję poprawki.
+Jednoznaczne literówki poprawia już po wpisaniu spacji lub znaku
+interpunkcyjnego. Naciśnięcie Backspace zaraz po zmianie ją cofa.
+Model jest dołączony do aplikacji i działa lokalnie.
 
 **Gotowe** przenosi kartkę do szkicu notatki. Podczas pracy edytor przekazuje
 zmienioną scenę i jej podgląd do otwartego szkicu co pięć sekund. Zamknięcie

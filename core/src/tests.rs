@@ -38,7 +38,37 @@ fn listen(e: &mut Engine, book: &Value) {
     run(e, json!({"op":"connect","bookId":book,"address":addr}));
 }
 fn invite(e: &mut Engine, book: &Value, ro: bool) -> Value {
-    run(e, json!({"op":"invite","bookId":book,"readOnly":ro}))["invite"].clone()
+    run(e, json!({"op":"invite","bookId":book,"readOnly":ro}))["invitation"]["code"].clone()
+}
+
+#[test]
+fn theme_variants_round_trip_through_settings_and_storage() -> Result<()> {
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let mut ids = HashSet::new();
+    for family in themes::catalog() {
+        for (variant, dark) in [(&family.light, false), (&family.dark, true)] {
+            assert!(ids.insert(variant.id), "duplicate theme ID: {}", variant.id);
+            assert_eq!(themes::find(variant.id).unwrap().2, dark);
+            let mut command = snapshot(&mut engine)["settings"].clone();
+            command["op"] = json!("settings");
+            command["theme"] = json!(variant.id);
+            assert_eq!(engine.execute(command)?["settings"]["theme"], variant.id);
+            drop(engine);
+            engine = Engine::open(dir.path())?;
+            assert_eq!(snapshot(&mut engine)["settings"]["theme"], variant.id);
+        }
+    }
+    for legacy in ["light", "dark", "rose", "violet"] {
+        assert!(ids.contains(legacy), "missing existing theme: {legacy}");
+    }
+    let saved = snapshot(&mut engine)["settings"].clone();
+    let mut invalid = saved.clone();
+    invalid["op"] = json!("settings");
+    invalid["theme"] = json!("unknown-theme");
+    assert!(engine.execute(invalid).is_err());
+    assert_eq!(snapshot(&mut engine)["settings"], saved);
+    Ok(())
 }
 
 #[test]
@@ -70,6 +100,37 @@ fn persistence_order_and_stale_writes() -> Result<()> {
     fs::write(dir.path().join("library.v1"), &data)?;
     assert!(Engine::open(dir.path()).is_err());
     assert_eq!(fs::read(dir.path().join("library.v1"))?, data);
+    Ok(())
+}
+
+#[test]
+fn swap_notes_persists_without_moving_intervening_notes() -> Result<()> {
+    let dir = tempdir()?;
+    let mut e = Engine::open(dir.path())?;
+    let book = first(&mut e);
+    let a = add(&mut e, &book, "a");
+    let b = add(&mut e, &book, "b");
+    let c = add(&mut e, &book, "c");
+    let other_book = run(
+        &mut e,
+        json!({"op":"createBook","name":"Inny","color":"#5b83cd"}),
+    )["createdId"]
+        .clone();
+    let other_note = add(&mut e, &other_book, "other");
+
+    run(
+        &mut e,
+        json!({"op":"swapNotes","id":a["id"],"targetId":c["id"]}),
+    );
+    assert!(
+        e.execute(json!({"op":"swapNotes","id":a["id"],"targetId":other_note["id"]}))
+            .is_err()
+    );
+    drop(e);
+
+    let mut e = Engine::open(dir.path())?;
+    let state = snapshot(&mut e);
+    assert_eq!(&state["notes"].as_array().unwrap()[..3], &[c, b, a]);
     Ok(())
 }
 
@@ -189,11 +250,34 @@ fn p2p_round_trip_preserves_concurrent_edits_and_revokes_invites() -> Result<()>
     let mut guest = Engine::open(dir3.path())?;
     let b = first(&mut owner);
     let a = add(&mut owner, &b, &"a".repeat(80000));
-    listen(&mut owner, &b);
-    let rw = invite(&mut owner, &b, false);
+    let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let issued = run(
+        &mut owner,
+        json!({"op":"invite","bookId":b,"readOnly":false,"address":address}),
+    );
+    let invitation = &issued["invitation"];
+    let rw = &invitation["code"];
+    let writer = &invitation["id"];
+    assert!(
+        invitation["qr"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBORw0KGgo")
+    );
+    assert_eq!(issued["books"][0]["devices"][0]["id"], *writer);
+    assert!(issued["books"][0]["devices"][0]["name"].is_null());
     let ro = invite(&mut owner, &b, true);
-    let paired = run(&mut phone, json!({"op":"join","invite":rw}));
-    let reader = run(&mut guest, json!({"op":"join","invite":ro}));
+    let paired = run(
+        &mut phone,
+        json!({"op":"join","invite":rw,"name":"Telefon"}),
+    );
+    assert!(guest.execute(json!({"op":"join","invite":rw})).is_err());
+    let reader = run(&mut guest, json!({"op":"join","invite":ro,"name":"Gość"}));
+    let devices = snapshot(&mut owner)["books"][0]["devices"].clone();
+    assert_eq!(devices[0]["name"], "Telefon");
+    assert!(devices[0]["expiresAt"].is_null());
+    assert_eq!(devices[1]["name"], "Gość");
+    assert_eq!(devices[1]["readOnly"], true);
     assert_eq!(paired["notes"][0]["body"], a["body"]);
     assert!(guest.execute(update(&reader["notes"][0], "no")).is_err());
     assert!(
@@ -231,6 +315,13 @@ fn p2p_round_trip_preserves_concurrent_edits_and_revokes_invites() -> Result<()>
     drop(owner);
     let mut owner = Engine::open(dir1.path())?;
     run(&mut phone, sync.clone());
+    let revoked = run(
+        &mut owner,
+        json!({"op":"revokeDevice","bookId":b,"deviceId":writer}),
+    );
+    assert_eq!(revoked["books"][0]["devices"].as_array().unwrap().len(), 1);
+    assert!(phone.execute(sync.clone()).is_err());
+    run(&mut guest, guest_sync.clone());
     run(&mut owner, json!({"op":"disconnect","bookId":b}));
     assert!(phone.execute(sync).is_err());
     assert!(guest.execute(guest_sync).is_err());
@@ -342,6 +433,51 @@ fn calendar_points_to_the_chosen_inline_tag_after_an_emoji() -> Result<()> {
 }
 
 #[test]
+fn calendar_tracks_date_tags_on_kanban_cards() -> Result<()> {
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let body = "Plan\n!{board}";
+    let mut board = json!({"columns": [{
+        "id": "todo", "title": "Do zrobienia", "cards": [
+            {"id": "meeting", "text": "Spotkanie", "dateTag": "@{2028-01-31|1m}"},
+            {"id": "legacy", "text": "Bez daty"}
+        ]
+    }]});
+    let saved = run(&mut engine, json!({
+        "op": "saveNote", "bookId": book, "title": "Plan", "body": body, "emoji": "",
+        "media": [{"id": "board", "kind": "kanban", "title": "Kanban", "files": [], "text": board.to_string()}]
+    }));
+    let note = saved["notes"].as_array().unwrap().iter()
+        .find(|note| note["id"] == saved["createdId"]).unwrap();
+    let february = json!({"op":"calendar","month":"2028-02"});
+    let hits = run(&mut engine, february.clone());
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["id"], note["id"]);
+    assert_eq!(hits[0]["date"], "2028-02-29");
+    assert_eq!(hits[0]["line"], 2);
+    assert_eq!(hits[0]["length"], 0);
+    assert_eq!(hits[0]["text"], "Kanban · Spotkanie");
+
+    board["columns"][0]["cards"][0]["dateTag"] = json!("@{2028-02-10}");
+    let mut cmd = update(note, body);
+    cmd["media"][0]["text"] = json!(board.to_string());
+    let saved = run(&mut engine, cmd);
+    let hits = run(&mut engine, february.clone());
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["date"], "2028-02-10");
+
+    let current = saved["notes"].as_array().unwrap().iter()
+        .find(|current| current["id"] == note["id"]).unwrap();
+    let mut cmd = update(current, body);
+    board["columns"][0]["cards"][0].as_object_mut().unwrap().remove("dateTag");
+    cmd["media"][0]["text"] = json!(board.to_string());
+    run(&mut engine, cmd);
+    assert_eq!(run(&mut engine, february), json!([]));
+    Ok(())
+}
+
+#[test]
 fn three_writers_merge_offline_then_resolve_overlapping_edits() -> Result<()> {
     let (a, b, c) = (tempdir()?, tempdir()?, tempdir()?);
     let mut host = Engine::open(a.path())?;
@@ -350,9 +486,10 @@ fn three_writers_merge_offline_then_resolve_overlapping_edits() -> Result<()> {
     let book = first(&mut host);
     let note = add(&mut host, &book, "a\nb\nc");
     listen(&mut host, &book);
-    let invite = invite(&mut host, &book, false);
-    let p = run(&mut phone, json!({"op":"join","invite":invite}));
-    let t = run(&mut tablet, json!({"op":"join","invite":invite}));
+    let phone_invite = invite(&mut host, &book, false);
+    let tablet_invite = invite(&mut host, &book, false);
+    let p = run(&mut phone, json!({"op":"join","invite":phone_invite}));
+    let t = run(&mut tablet, json!({"op":"join","invite":tablet_invite}));
     let ps = json!({"op":"sync","bookId":p["createdId"]});
     let ts = json!({"op":"sync","bookId":t["createdId"]});
     run(&mut host, update(&note, "A\nb\nc"));
@@ -589,6 +726,36 @@ fn minimal_two_page_pdf(page1: &str, page2: &str) -> Vec<u8> {
         .as_bytes(),
     );
     pdf
+}
+
+#[test]
+fn pdf_annotations_validate_and_survive_reopening_the_library() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let annotations = json!([
+        {"page":1,"kind":"ink","points":[[0.125,0.375],[0.25,0.375]]},
+        {"page":2,"kind":"highlight","rects":[[0.25,0.125,0.625,0.25]]}
+    ]);
+    let save = json!({
+        "op":"saveNote","bookId":book,"title":"Dokument","emoji":"","body":"!{doc}",
+        "media":[{"id":"doc","kind":"pdf","title":"PDF","pdfAnnotations":annotations,
+          "files":[{"mime":"application/pdf","data":STANDARD.encode(minimal_two_page_pdf("a", "b"))}]}]
+    });
+
+    let mut invalid = save.clone();
+    invalid["media"][0]["pdfAnnotations"][1]["rects"][0][2] = json!(1.5);
+    assert!(engine.execute(invalid).is_err());
+    run(&mut engine, save);
+    drop(engine);
+
+    let mut engine = Engine::open(dir.path())?;
+    assert_eq!(
+        snapshot(&mut engine)["notes"][0]["media"][0]["pdfAnnotations"],
+        annotations
+    );
+    Ok(())
 }
 
 #[test]
@@ -843,6 +1010,32 @@ fn audio_to_text_block_conversion_and_retention_cleanup() -> Result<()> {
 }
 
 #[test]
+fn date_suggestions_return_utf16_offsets_without_creating_calendar_entries() -> Result<()> {
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let text = "📌 Łódź, jutro i pojutrze.";
+    add(&mut engine, &book, text);
+    let found = run(
+        &mut engine,
+        json!({"op":"dateSuggestions","text":text,"anchorDate":"2026-12-14"}),
+    );
+    assert_eq!(
+        found["matches"],
+        json!([
+            {"start": 9, "end": 14, "tag": "@{2026-12-15}"},
+            {"start": 17, "end": 25, "tag": "@{2026-12-16}"}
+        ])
+    );
+    assert_eq!(snapshot(&mut engine)["notes"][0]["body"], text);
+    assert_eq!(
+        run(&mut engine, json!({"op":"calendar","month":"2026-12"})),
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
 fn sheet_markers_are_indexed_with_nested_breadcrumbs_and_searchable() -> Result<()> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let dir = tempdir()?;
@@ -925,5 +1118,213 @@ fn sheet_markers_are_indexed_with_nested_breadcrumbs_and_searchable() -> Result<
             .iter()
             .any(|h| h["markerId"] == "z3")
     );
+    Ok(())
+}
+
+#[test]
+fn calendar_extracts_polish_inline_times_and_sorts_entries() -> Result<()> {
+    let dir = tempdir()?;
+    let mut e = Engine::open(dir.path())?;
+    let b = first(&mut e);
+    add(
+        &mut e,
+        &b,
+        concat!(
+            "wyniesc smieci o 19 @{2026-12-15}\n",
+            "praca od 10:00 do 18 @{2026-12-15}\n",
+            "szkoła od ósmej do 21:37 @{2026-12-15}\n",
+            "wyjazd rodzinny 16-18 @{2026-12-15}\n",
+            "całodniowe wydarzenie @{2026-12-15}\n",
+            "spotkanie o 12:00 bez tagu daty\n",
+            "16:00-19:00 @{2026-12-16}"
+        ),
+    );
+    let dec = run(&mut e, json!({"op":"calendar","month":"2026-12"}));
+    let items = dec.as_array().unwrap();
+    let day15: Vec<&Value> = items.iter().filter(|x| x["date"] == "2026-12-15").collect();
+    assert_eq!(day15.len(), 5);
+    assert_eq!(day15[0]["startTime"], "08:00");
+    assert_eq!(day15[0]["endTime"], "21:37");
+    assert_eq!(day15[0]["timeLabel"], "08:00–21:37");
+
+    assert_eq!(day15[1]["startTime"], "10:00");
+    assert_eq!(day15[1]["endTime"], "18:00");
+    assert_eq!(day15[1]["timeLabel"], "10:00–18:00");
+
+    assert_eq!(day15[2]["startTime"], "16:00");
+    assert_eq!(day15[2]["endTime"], "18:00");
+    assert_eq!(day15[2]["timeLabel"], "16:00–18:00");
+
+    assert_eq!(day15[3]["startTime"], "19:00");
+    assert!(day15[3].get("endTime").is_none());
+    assert_eq!(day15[3]["timeLabel"], "19:00");
+
+    // Untimed event comes after timed events on the same day
+    assert!(day15[4].get("startTime").is_none());
+    assert!(day15[4].get("timeLabel").is_none());
+
+    let day16: Vec<&Value> = items.iter().filter(|x| x["date"] == "2026-12-16").collect();
+    assert_eq!(day16.len(), 1);
+    assert_eq!(day16[0]["startTime"], "16:00");
+    assert_eq!(day16[0]["endTime"], "19:00");
+    assert_eq!(day16[0]["timeLabel"], "16:00–19:00");
+    Ok(())
+}
+
+#[test]
+fn notebook_variables_replay_dated_declarations_and_follow_the_vault() -> Result<()> {
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let book_key = book.as_str().unwrap();
+    let reader = add(&mut engine, &book, "Wydatki: $wydatki");
+    let zero = add(&mut engine, &book, "@x");
+    let first = add(&mut engine, &book, "🌿 @wydatki = 34\n$obecnytemat = \"renesans\"");
+    let later = add(&mut engine, &book, "$wydatki += 15\n$wplywy = 100\nSaldo $wplywy - $wydatki");
+    let initial = snapshot(&mut engine);
+    let scope = &initial["variables"][book_key];
+    let history = scope["history"]["wydatki"].as_array().unwrap();
+    assert_eq!(scope["values"]["wydatki"].as_f64(), Some(49.));
+    assert_eq!(scope["values"]["obecnytemat"], "renesans");
+    assert_eq!(scope["notes"][zero["id"].as_str().unwrap()]["0"][0]["value"].as_f64(), Some(0.));
+    assert_eq!(scope["notes"][first["id"].as_str().unwrap()]["0"][0]["value"].as_f64(), Some(49.));
+    assert_eq!(history[0]["chip"]["value"].as_f64(), Some(34.));
+    let reader_id = reader["id"].as_str().unwrap();
+    assert_eq!(scope["notes"][reader_id]["0"][0]["value"].as_f64(), Some(49.));
+    assert_eq!(scope["notes"][later["id"].as_str().unwrap()]["2"][0]["value"].as_f64(), Some(51.));
+    assert_eq!(history[0]["chip"]["start"], 3);
+    assert_eq!(history[0]["before"], "🌿 ");
+    assert_eq!(history[1]["chip"]["operation"], "add");
+    assert!(history[0]["modified"].as_u64() < history[1]["modified"].as_u64());
+
+    let other = run(&mut engine, json!({"op":"createBook","name":"Inny","color":"#5b83cd"}))["createdId"].clone();
+    add(&mut engine, &other, "$wydatki = 900");
+    let updated = run(&mut engine, update(&first, "Nagłówek\n🌿 @wydatki = 34\n$obecnytemat = \"renesans\""));
+    let scope = &updated["variables"][book_key];
+    assert_eq!(scope["values"]["wydatki"].as_f64(), Some(49.));
+    assert_eq!(scope["history"]["wydatki"][0]["modified"], history[0]["modified"]);
+    assert_eq!(scope["history"]["wydatki"][0]["line"], 1);
+
+    let preview = run(&mut engine, json!({"op":"previewVariables","bookId":book,"id":later["id"],"title":"Test","body":"$wydatki *= 2"}));
+    assert_eq!(preview["values"]["wydatki"].as_f64(), Some(68.));
+    assert_eq!(preview["notes"][reader_id]["0"][0]["value"].as_f64(), Some(68.));
+
+    let new_draft = run(&mut engine, json!({
+        "op":"previewVariables","bookId":book,"title":"Test","body":"$saldo = $wplywy - $wydatki + $wydatki"
+    }));
+    let formula = &new_draft["notes"][""]["0"][0];
+    assert_eq!(formula["value"].as_f64(), Some(100.));
+    assert_eq!(formula["occurrences"], json!([
+        {"start":0,"end":6,"name":"saldo"},
+        {"start":9,"end":16,"name":"wplywy"},
+        {"start":19,"end":27,"name":"wydatki"},
+        {"start":30,"end":38,"name":"wydatki"},
+    ]));
+    assert_eq!(new_draft["history"]["wydatki"].as_array().unwrap().len(), 2);
+    assert_eq!(snapshot(&mut engine)["variables"][book_key]["values"]["wydatki"].as_f64(), Some(49.));
+
+    run(&mut engine, json!({"op":"unlock","bookId":book,"password":"test-private-variables"}));
+    let first_id = first["id"].as_str().unwrap();
+    let updated_note = updated["notes"].as_array().unwrap().iter().find(|note| note["id"] == first_id).unwrap();
+    let hidden = run(&mut engine, json!({"op":"protect","id":first_id,"revision":updated_note["revision"],"hidden":true}));
+    let locked_scope = &hidden["variables"][book_key];
+    assert!(locked_scope["values"]["wydatki"].is_null());
+    assert!(locked_scope["history"]["obecnytemat"].is_null());
+    assert_eq!(locked_scope["history"]["wydatki"][0]["chip"]["problem"], "undefined");
+    let unlocked = run(&mut engine, json!({"op":"unlock","bookId":book,"password":"test-private-variables"}));
+    assert_eq!(unlocked["variables"][book_key]["values"]["wydatki"].as_f64(), Some(49.));
+    assert_eq!(unlocked["variables"][book_key]["history"]["wydatki"][0]["modified"], history[0]["modified"]);
+    Ok(())
+}
+
+#[test]
+fn shared_variables_keep_both_dated_operations_after_an_offline_merge() -> Result<()> {
+    let owner_dir = tempdir()?;
+    let peer_dir = tempdir()?;
+    let mut owner = Engine::open(owner_dir.path())?;
+    let mut peer = Engine::open(peer_dir.path())?;
+    let book = first(&mut owner);
+    let note = add(&mut owner, &book, "Pierwszy\n$x = 4\nDrugi");
+    listen(&mut owner, &book);
+    let invite_code = invite(&mut owner, &book, false);
+    let joined = run(&mut peer, json!({"op":"join","invite":invite_code}));
+    let peer_book = &joined["createdId"];
+    let host_edit = run(&mut owner, update(&note, "Pierwszy $x *= 3\n$x = 4\nDrugi"));
+    let peer_edit = run(&mut peer, update(&joined["notes"][0], "Pierwszy\n$x = 4\nDrugi $x += 2"));
+    let sync = json!({"op":"sync","bookId":peer_book});
+    let merged = run(&mut peer, sync.clone());
+    let host_history = &host_edit["variables"][book.as_str().unwrap()]["history"]["x"];
+    let peer_history = &peer_edit["variables"][peer_book.as_str().unwrap()]["history"]["x"];
+    let scope = &merged["variables"][peer_book.as_str().unwrap()];
+    assert_eq!(scope["values"]["x"].as_f64(), Some(14.));
+    assert_eq!(scope["history"]["x"][1]["modified"], host_history[1]["modified"]);
+    assert_eq!(scope["history"]["x"][2]["modified"], peer_history[1]["modified"]);
+    assert_eq!(run(&mut peer, sync)["variables"][peer_book.as_str().unwrap()], *scope);
+    assert_eq!(snapshot(&mut owner)["variables"][book.as_str().unwrap()], *scope);
+    Ok(())
+}
+
+#[test]
+fn kanban_with_canvas_and_heading_links_round_trips() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use crate::note_widgets::HeadingLink;
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let note = run(&mut engine, json!({
+        "op":"saveNote","bookId":book,"title":"Projekt","body":"## Żółty plan","emoji":"","media":[]
+    }));
+    let target: String = serde_json::from_value(note["createdId"].clone())?;
+    let link = HeadingLink { note_id: target, occurrence: 0, heading: "Żółty plan | 50%".into() };
+    let card = json!({"id":"card","text":"Sprawdź plan","links":[link],"canvasId":"canvas"});
+    let board = json!({"columns":[{"id":"todo","title":"Do zrobienia","cards":[card]}]});
+    let scene = STANDARD.encode(br#"{"version":1,"paper":"blank","elements":[],"files":{}}"#);
+    let media = json!([
+        {"id":"board","kind":"kanban","title":"Kanban","text":board.to_string(),"files":[]},
+        {"id":"canvas","kind":"sheet","title":"Canvas","files":[
+            {"mime":"application/vnd.notatnik.sheet+json","data":scene},
+            {"mime":"image/jpeg","page":0,"data":STANDARD.encode([0xff,0xd8,0xff,0xd9])}
+        ]}
+    ]);
+    let body = format!("Patrz {}\n!{{board}}", link.markup());
+    let saved = run(&mut engine, json!({
+        "op":"saveNote","bookId":book,"title":"Tablica","body":body,"emoji":"","media":media
+    }));
+    let id = saved["createdId"].clone();
+    drop(engine);
+    let mut engine = Engine::open(dir.path())?;
+    let notes = snapshot(&mut engine)["notes"].clone();
+    let note = notes.as_array().unwrap().iter().find(|note| note["id"] == id).unwrap();
+    assert_eq!(note["body"], body);
+    assert_eq!(note["media"], media);
+    let (decoded, _) = HeadingLink::from_prefix(body.strip_prefix("Patrz ").unwrap()).unwrap();
+    assert_eq!(decoded, link);
+    Ok(())
+}
+
+#[test]
+fn link_search_uses_the_draft_and_stays_in_its_notebook() -> Result<()> {
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let source = add(&mut engine, &book, "stara wersja");
+    let target = add(&mut engine, &book, "zwykły akapit\nŁódź i zadania");
+    let other = run(&mut engine, json!({"op":"createBook","name":"Inny","color":"#5b83cd"}))["createdId"].clone();
+    add(&mut engine, &other, "Łódź i zadania");
+
+    let mut request = json!({
+        "op": "search", "query": "lodz", "bookId": book,
+        "linkDraft": {"id":source["id"], "title":"Szkic", "body":"Łódź w szkicu"}
+    });
+    let results = run(&mut engine, request.clone());
+    let hits = results.as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|hit| hit["id"] == target["id"] && hit["line"] == 2));
+    assert!(hits.iter().any(|hit| hit["id"] == source["id"] && hit["line"] == 1));
+
+    request["query"] = json!("stara wersja");
+    assert_eq!(run(&mut engine, request.clone()), json!([]));
+    request.as_object_mut().unwrap().remove("bookId");
+    assert!(engine.execute(request).is_err());
     Ok(())
 }

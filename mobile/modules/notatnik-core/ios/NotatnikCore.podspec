@@ -11,7 +11,7 @@ Pod::Spec.new do |s|
   s.static_framework = true
   s.dependency 'ExpoModulesCore'
 
-  s.source_files = 'NotatnikCoreModule.swift', 'NotatnikBridge.h'
+  s.source_files = 'NotatnikCoreModule.swift', 'DictationAudio.swift', 'NotatnikBridge.h'
   s.public_header_files = 'NotatnikBridge.h'
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
   s.vendored_libraries = 'libnotatnik_mobile.a'

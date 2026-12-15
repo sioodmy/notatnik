@@ -3,20 +3,20 @@
 mod audio;
 mod dates;
 mod editor;
+mod emoji;
 mod heading_links;
 mod image_search;
 mod kanban;
-mod emoji;
 mod media;
 mod motion;
 mod note_links;
 mod note_search;
-mod search_list;
 mod panels;
 mod pdf_viewer;
 mod proofreading;
 mod rich_doc;
 mod rich_editor;
+mod search_list;
 mod sheet;
 mod social_preview;
 mod store;
@@ -525,8 +525,7 @@ impl Notebook {
     }
 
     fn input_blocked(&self) -> bool {
-        self.busy.is_some()
-            && !(self.busy == Some(Effect::Save) && self.returning_draft.is_some())
+        self.busy.is_some() && !(self.busy == Some(Effect::Save) && self.returning_draft.is_some())
     }
 
     fn command(&mut self, effect: Effect, cmd: Value, cx: &mut Cx) {
@@ -617,7 +616,10 @@ impl Notebook {
                 if effect == Effect::Settings && self.preview_theme.take().is_some() {
                     themes::apply(&self.db.settings.theme, w, cx);
                 }
-                if matches!(effect, Effect::Save | Effect::LiveSave) { self.variable_jump = None; self.note_link_jump = None; }
+                if matches!(effect, Effect::Save | Effect::LiveSave) {
+                    self.variable_jump = None;
+                    self.note_link_jump = None;
+                }
                 if effect == Effect::MoveNote {
                     self.note_move = None;
                 }
@@ -745,8 +747,9 @@ impl Notebook {
                 }
                 let first = self.db.books.is_empty();
                 let displayed_theme = self.theme_id();
-                if first || ((self.preview_theme.is_none() || effect == Effect::Settings)
-                    && displayed_theme != db.settings.theme)
+                if first
+                    || ((self.preview_theme.is_none() || effect == Effect::Settings)
+                        && displayed_theme != db.settings.theme)
                 {
                     themes::apply(&db.settings.theme, w, cx);
                 }
@@ -813,7 +816,10 @@ impl Notebook {
                     None
                 };
                 if !returning
-                    && matches!(effect, Effect::Save | Effect::Finish | Effect::Unlock | Effect::Import)
+                    && matches!(
+                        effect,
+                        Effect::Save | Effect::Finish | Effect::Unlock | Effect::Import
+                    )
                 {
                     self.dismiss(w, cx);
                 }
@@ -850,10 +856,14 @@ impl Notebook {
                     self.search(cx);
                 }
                 self.refresh_variables(cx);
-                if effect == Effect::Save && let Some((id, line, column)) = self.variable_jump.take() {
+                if effect == Effect::Save
+                    && let Some((id, line, column)) = self.variable_jump.take()
+                {
                     self.reveal_variable_note(&id, line, column, w, cx);
                 }
-                if effect == Effect::Save { self.finish_note_link_jump(w, cx); }
+                if effect == Effect::Save {
+                    self.finish_note_link_jump(w, cx);
+                }
                 self.calendar(cx);
                 self.enqueue_lazy_transcriptions();
                 self.update_conflict(cx);
@@ -1058,7 +1068,10 @@ impl Notebook {
             && !(self.returning_draft.is_some() && self.finish_after_live);
         // The lock job owns recovery of private drafts, even if the editor is already closed.
         if (self.finish_after_live
-            || self.returning_draft.as_ref().is_some_and(|d| d.original.hidden))
+            || self
+                .returning_draft
+                .as_ref()
+                .is_some_and(|d| d.original.hidden))
             && let Some(draft) = self.returning_draft.take()
         {
             self.draft = Some(draft);
@@ -1090,7 +1103,8 @@ impl Notebook {
         if self.panel == Panel::VariablePicker {
             self.dismiss(w, cx);
         }
-        self.variable_jump = None; self.note_link_jump = None;
+        self.variable_jump = None;
+        self.note_link_jump = None;
         self.refresh_variables(cx);
         self.index_rows();
         self.db.books.iter_mut().for_each(|b| b.unlocked = false);
@@ -1245,7 +1259,9 @@ impl Notebook {
         }
         if self.panel == Panel::None
             && let Some(draft) = &self.draft
-            && draft.body.update(cx, |ed, cx| ed.handle_variable_key(&e.keystroke, w, cx))
+            && draft
+                .body
+                .update(cx, |ed, cx| ed.handle_variable_key(&e.keystroke, w, cx))
         {
             cx.stop_propagation();
             w.prevent_default();
@@ -1265,22 +1281,23 @@ impl Notebook {
             return;
         }
         match (self.panel, key) {
-            (Panel::None, "escape") if self.mic_mode != MicUiMode::Idle => {
-                match self.mic_mode {
-                    MicUiMode::Dictating => self.stop_dictation(),
-                    MicUiMode::FinishingDictation => {}
-                    MicUiMode::Recording => {
-                        self.sound(audio::Action::Stop);
-                        self.mic_mode = MicUiMode::Idle;
-                    }
-                    _ => self.mic_mode = MicUiMode::Idle,
+            (Panel::None, "escape") if self.mic_mode != MicUiMode::Idle => match self.mic_mode {
+                MicUiMode::Dictating => self.stop_dictation(),
+                MicUiMode::FinishingDictation => {}
+                MicUiMode::Recording => {
+                    self.sound(audio::Action::Stop);
+                    self.mic_mode = MicUiMode::Idle;
                 }
-            }
+                _ => self.mic_mode = MicUiMode::Idle,
+            },
             (Panel::None, "escape") if self.draft.is_some() => self.finish(w, cx),
             (Panel::None, "escape") if self.agenda => self.agenda = false,
             (Panel::Themes, "escape") => self.show(Panel::Settings, w, cx),
             (Panel::PdfViewer, "escape")
-                if self.pdf_viewer.as_ref().is_some_and(|viewer| viewer.search_open) =>
+                if self
+                    .pdf_viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.search_open) =>
             {
                 self.close_pdf_search(w, cx);
             }
@@ -1291,7 +1308,13 @@ impl Notebook {
                 self.open_link_search(w, cx);
             }
             (Panel::None, "k") if ctrl => self.show(
-                if self.draft.is_some() { Panel::NoteSearch } else { Panel::Search }, w, cx,
+                if self.draft.is_some() {
+                    Panel::NoteSearch
+                } else {
+                    Panel::Search
+                },
+                w,
+                cx,
             ),
             (Panel::Search | Panel::NoteSearch, "k") if ctrl && !e.keystroke.modifiers.shift => {
                 self.query.update(cx, |input, cx| input.focus(w, cx));

@@ -168,7 +168,12 @@ impl Notebook {
     }
 
     pub fn open_card_canvas(
-        &mut self, board_id: String, card_id: String, block: Option<Media>, w: &mut Window, cx: &mut Cx,
+        &mut self,
+        board_id: String,
+        card_id: String,
+        block: Option<Media>,
+        w: &mut Window,
+        cx: &mut Cx,
     ) {
         if self.sheet.is_some() {
             return;
@@ -354,7 +359,8 @@ impl Notebook {
                             files.clone(),
                             preview.clone(),
                             true,
-                            card.as_ref().map(|(board, card)| (board.as_str(), card.as_str())),
+                            card.as_ref()
+                                .map(|(board, card)| (board.as_str(), card.as_str())),
                             w,
                             cx,
                         )
@@ -388,7 +394,8 @@ impl Notebook {
                             files.clone(),
                             preview.clone(),
                             false,
-                            card.as_ref().map(|(board, card)| (board.as_str(), card.as_str())),
+                            card.as_ref()
+                                .map(|(board, card)| (board.as_str(), card.as_str())),
                             w,
                             cx,
                         )

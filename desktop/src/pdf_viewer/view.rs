@@ -298,7 +298,11 @@ impl Notebook {
             .text_color(c.ink)
             .child(toolbar)
             .when(viewer.search_open, |el| {
-                el.child(motion::appear(self.pdf_search_bar(viewer, cx), "pdf-search-bar-entrance", -4.))
+                el.child(motion::appear(
+                    self.pdf_search_bar(viewer, cx),
+                    "pdf-search-bar-entrance",
+                    -4.,
+                ))
             })
             .child(
                 row()
@@ -307,7 +311,11 @@ impl Notebook {
                     .min_h_0()
                     .items_stretch()
                     .when(viewer.search_open, |row| {
-                        row.child(motion::appear(self.pdf_results(viewer, w, cx), "pdf-results-entrance", 4.))
+                        row.child(motion::appear(
+                            self.pdf_results(viewer, w, cx),
+                            "pdf-results-entrance",
+                            4.,
+                        ))
                     })
                     .when(!viewer.search_open && viewer.show_thumbs, |row| {
                         row.child(motion::appear(
@@ -335,7 +343,11 @@ impl Notebook {
                     })
                     .child(stage)
                     .when(viewer.show_text, |row| {
-                        row.child(motion::appear(self.pdf_text_drawer(viewer, w, cx), "pdf-text-entrance", 4.))
+                        row.child(motion::appear(
+                            self.pdf_text_drawer(viewer, w, cx),
+                            "pdf-text-entrance",
+                            4.,
+                        ))
                     }),
             )
     }

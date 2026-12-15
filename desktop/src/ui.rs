@@ -451,7 +451,10 @@ impl Notebook {
                 btn(
                     cx,
                     "join",
-                    label(I::ScanQrCode, self.t("Dołącz do notatnika", "Join notebook")),
+                    label(
+                        I::ScanQrCode,
+                        self.t("Dołącz do notatnika", "Join notebook"),
+                    ),
                     |s, w, cx| s.show(Panel::Join, w, cx),
                 )
                 .justify_start(),
@@ -746,13 +749,17 @@ impl Render for Notebook {
             w.request_animation_frame();
         }
         if let Some(session) = &self.sheet {
-            if let Some(morph) = &self.sheet_morph && morph.opening {
+            if let Some(morph) = &self.sheet_morph
+                && morph.opening
+            {
                 if let Some(d) = &self.draft {
                     root = root.child(self.editor(d, w, cx));
                 }
                 return root.child(self.sheet_morph_overlay(morph, w, cx));
             }
-            return root.bg(rgb(0xeeece9)).child(self.sheet_page(session, w, cx));
+            return root
+                .bg(rgb(0xeeece9))
+                .child(self.sheet_page(session, w, cx));
         }
         let page = if self.panel == Panel::PdfViewer {
             motion::Page::Pdf(self.pdf_seq)
@@ -784,7 +791,7 @@ impl Render for Notebook {
             motion::Page::Note(_) => self.editor(self.draft.as_ref().unwrap(), w, cx),
             motion::Page::Library(_) | motion::Page::Calendar => {
                 let body = if self.agenda {
-                self.agenda_view(cx)
+                    self.agenda_view(cx)
                 } else {
                     self.list(cx)
                 };
@@ -813,7 +820,9 @@ impl Render for Notebook {
                     .left(px(painted_rail - SIDEBAR_WIDTH))
                     .occlude()
                     .child(self.sidebar(cx))
-                    .when(!show_sidebar, |rail| rail.child(div().absolute().inset_0().occlude())),
+                    .when(!show_sidebar, |rail| {
+                        rail.child(div().absolute().inset_0().occlude())
+                    }),
             );
         }
         if self.panel == Panel::None && self.draft.is_some() && self.emoji_picker.open {
@@ -847,7 +856,9 @@ impl Render for Notebook {
                     )),
             );
         }
-        if let Some(morph) = &self.sheet_morph && !morph.opening {
+        if let Some(morph) = &self.sheet_morph
+            && !morph.opening
+        {
             root = root.child(self.sheet_morph_overlay(morph, w, cx));
         }
         if self.input_blocked() && self.preview_theme.is_none() {

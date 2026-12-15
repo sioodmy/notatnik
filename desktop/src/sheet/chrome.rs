@@ -2184,7 +2184,11 @@ impl CanvasEditor {
             .right_0()
             .flex()
             .justify_center()
-            .child(crate::motion::appear(pop, ("sheet-popover-entrance", menu as usize), 6.))
+            .child(crate::motion::appear(
+                pop,
+                ("sheet-popover-entrance", menu as usize),
+                6.,
+            ))
     }
 
     // -----------------------------------------------------------------------

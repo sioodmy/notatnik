@@ -64,12 +64,15 @@ fn rich_text_from_runs_with_highlights(
             }
             Run::Link(link) => {
                 plain.push_str(&link.pill());
-                highlights.push((start..plain.len(), HighlightStyle {
-                    color: Some(c.red.into()),
-                    background_color: Some(c.peach.into()),
-                    font_weight: Some(FontWeight::SEMIBOLD),
-                    ..Default::default()
-                }));
+                highlights.push((
+                    start..plain.len(),
+                    HighlightStyle {
+                        color: Some(c.red.into()),
+                        background_color: Some(c.peach.into()),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                ));
             }
             Run::Date(tag) => {
                 plain.push('\u{00A0}');
@@ -182,8 +185,7 @@ impl Notebook {
         let emoji = note.emoji.clone();
         let placeholder = self.t("Zacznij pisać…", "Start writing…");
         let lang = self.db.settings.language.clone();
-        let body =
-            cx.new(|cx| RichEditor::new(&note.body, placeholder, &lang, read_only, w, cx));
+        let body = cx.new(|cx| RichEditor::new(&note.body, placeholder, &lang, read_only, w, cx));
         cx.subscribe_in(
             &body,
             w,
@@ -208,9 +210,14 @@ impl Notebook {
                 RichEditorEvent::RemoveMedia(ids) => {
                     if let Some(d) = s.draft.as_mut() {
                         let before = d.media.len();
-                        let attached: Vec<_> = d.media.iter().filter(|m| ids.contains(&m.id))
-                            .flat_map(crate::kanban::board_canvases).collect();
-                        d.media.retain(|m| !ids.contains(&m.id) && !attached.contains(&m.id));
+                        let attached: Vec<_> = d
+                            .media
+                            .iter()
+                            .filter(|m| ids.contains(&m.id))
+                            .flat_map(crate::kanban::board_canvases)
+                            .collect();
+                        d.media
+                            .retain(|m| !ids.contains(&m.id) && !attached.contains(&m.id));
                         if d.media.len() != before {
                             d.media_changed = true;
                         }
@@ -486,8 +493,12 @@ impl Notebook {
                         }
                         BlockKind::Paragraph => {}
                     }
-                    let annotations = self.db.variables.get(&note.book_id)
-                        .and_then(|view| view.notes.get(&note.id)).and_then(|lines| lines.get(&n));
+                    let annotations = self
+                        .db
+                        .variables
+                        .get(&note.book_id)
+                        .and_then(|view| view.notes.get(&note.id))
+                        .and_then(|lines| lines.get(&n));
                     let has_dates = runs.iter().any(|r| matches!(r, Run::Date(_)));
                     let line_body: AnyElement = if has_dates || annotations.is_some() {
                         // Build flat text + date pill ranges so time expressions anywhere on this
@@ -508,7 +519,9 @@ impl Notebook {
                             }
                         }
                         let variables = notatnik_core::variables::project_chips(
-                            line, &flat, annotations.map_or(&[], Vec::as_slice),
+                            line,
+                            &flat,
+                            annotations.map_or(&[], Vec::as_slice),
                         );
                         let time_matches: Vec<Range<usize>> =
                             notatnik_core::time_nlp::extract_times_for_date_tags(
@@ -554,27 +567,51 @@ impl Notebook {
                                     let start = run_offsets[idx];
                                     let end = start + text.len();
                                     let mut cursor = start;
-                                    for (range, chip) in variables.iter().filter(|(range, _)| range.end > start && range.start < end) {
+                                    for (range, chip) in variables
+                                        .iter()
+                                        .filter(|(range, _)| range.end > start && range.start < end)
+                                    {
                                         if cursor < range.start {
                                             chunk_start.get_or_insert(cursor);
                                             chunk_len += range.start - cursor;
-                                            text_chunk.push(Run::Text { text: flat[cursor..range.start].into(), marks: *marks });
+                                            text_chunk.push(Run::Text {
+                                                text: flat[cursor..range.start].into(),
+                                                marks: *marks,
+                                            });
                                         }
                                         if range.start >= start {
-                                            parts = flush_chunk(parts, &mut text_chunk, &mut chunk_start, &mut chunk_len);
-                                            parts = parts.child(self.variable_chip(note, n, chip, cx));
+                                            parts = flush_chunk(
+                                                parts,
+                                                &mut text_chunk,
+                                                &mut chunk_start,
+                                                &mut chunk_len,
+                                            );
+                                            parts =
+                                                parts.child(self.variable_chip(note, n, chip, cx));
                                         }
                                         cursor = range.end;
                                     }
                                     if cursor < end {
                                         chunk_start.get_or_insert(cursor);
                                         chunk_len += end - cursor;
-                                        text_chunk.push(Run::Text { text: flat[cursor..end].into(), marks: *marks });
+                                        text_chunk.push(Run::Text {
+                                            text: flat[cursor..end].into(),
+                                            marks: *marks,
+                                        });
                                     }
                                 }
                                 Run::Link(link) => {
-                                    parts = flush_chunk(parts, &mut text_chunk, &mut chunk_start, &mut chunk_len);
-                                    parts = parts.child(div().child(rich_text_from_runs(&[Run::Link(link.clone())], lang, c)));
+                                    parts = flush_chunk(
+                                        parts,
+                                        &mut text_chunk,
+                                        &mut chunk_start,
+                                        &mut chunk_len,
+                                    );
+                                    parts = parts.child(div().child(rich_text_from_runs(
+                                        &[Run::Link(link.clone())],
+                                        lang,
+                                        c,
+                                    )));
                                 }
                                 Run::Date(tag) => {
                                     parts = flush_chunk(
@@ -1210,8 +1247,12 @@ impl Notebook {
                     whisper::WhisperState::Downloading { progress, .. } => {
                         format!("Whisper {progress}%…")
                     }
-                    _ if self.mic_mode == MicUiMode::Dictating => self.t("Dyktowanie", "Dictation").into(),
-                    _ => self.t("Kończenie dyktowania…", "Finishing dictation…").into(),
+                    _ if self.mic_mode == MicUiMode::Dictating => {
+                        self.t("Dyktowanie", "Dictation").into()
+                    }
+                    _ => self
+                        .t("Kończenie dyktowania…", "Finishing dictation…")
+                        .into(),
                 };
                 row()
                     .h(px(34.))
@@ -1231,9 +1272,18 @@ impl Notebook {
                     )
                     .when(self.mic_mode == MicUiMode::Dictating, |r| {
                         r.child(
-                            tip_btn_plain(cx, "dictation-stop", icon(I::Square).size(px(14.)),
-                                self.t("Zatrzymaj dyktowanie", "Stop dictation"), |s, _, _| s.stop_dictation())
-                                .size(px(26.)).px_0().rounded_full().text_color(dictate_accent).bg(c.paper),
+                            tip_btn_plain(
+                                cx,
+                                "dictation-stop",
+                                icon(I::Square).size(px(14.)),
+                                self.t("Zatrzymaj dyktowanie", "Stop dictation"),
+                                |s, _, _| s.stop_dictation(),
+                            )
+                            .size(px(26.))
+                            .px_0()
+                            .rounded_full()
+                            .text_color(dictate_accent)
+                            .bg(c.paper),
                         )
                     })
                     .into_any_element()
@@ -1349,19 +1399,43 @@ impl Notebook {
         bar.child(div().mx(px(4.)).h(px(18.)).w(px(1.)).bg(c.line))
             .child(
                 tip_btn_plain(
-                    cx, "insert-link", ui::icon(I::Link2),
+                    cx,
+                    "insert-link",
+                    ui::icon(I::Link2),
                     self.t("Wstaw link (Ctrl+Shift+K)", "Insert link (Ctrl+Shift+K)"),
                     |s, w, cx| s.open_link_search(w, cx),
                 )
-                .size(px(34.)).px_0().rounded(px(11.)).hover(|b| b.bg(c.wash)),
+                .size(px(34.))
+                .px_0()
+                .rounded(px(11.))
+                .hover(|b| b.bg(c.wash)),
             )
-            .child(div().relative()
-                .child(tip_btn_plain(cx, "insert-menu", ui::icon(I::Plus), self.t("Wstaw", "Insert"), |s,_,cx| {
-                    s.insert_open = !s.insert_open;
-                    cx.notify();
-                }).size(px(34.)).px_0().rounded(px(11.)).hover(|b| b.bg(c.wash))
-                    .when(self.insert_open || has_date, |b| b.bg(c.peach).text_color(c.red)))
-                .when(self.insert_open, |anchor| anchor.child(self.insert_menu(cx))))
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        tip_btn_plain(
+                            cx,
+                            "insert-menu",
+                            ui::icon(I::Plus),
+                            self.t("Wstaw", "Insert"),
+                            |s, _, cx| {
+                                s.insert_open = !s.insert_open;
+                                cx.notify();
+                            },
+                        )
+                        .size(px(34.))
+                        .px_0()
+                        .rounded(px(11.))
+                        .hover(|b| b.bg(c.wash))
+                        .when(self.insert_open || has_date, |b| {
+                            b.bg(c.peach).text_color(c.red)
+                        }),
+                    )
+                    .when(self.insert_open, |anchor| {
+                        anchor.child(self.insert_menu(cx))
+                    }),
+            )
             .child(div().mx(px(4.)).h(px(18.)).w(px(1.)).bg(c.line))
             .child(self.mic_toolbar_control(cx))
             .child(
@@ -1384,16 +1458,35 @@ impl Notebook {
 
     fn insert_menu(&self, cx: &Cx) -> impl IntoElement {
         let c = self.colors();
-        let mut menu = col().id("insert-options").w(px(189.))
-            .p(px(5.)).rounded(px(14.)).border_1().border_color(c.line).bg(c.paper).shadow_lg().occlude();
+        let mut menu = col()
+            .id("insert-options")
+            .w(px(189.))
+            .p(px(5.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(c.line)
+            .bg(c.paper)
+            .shadow_lg()
+            .occlude();
         menu = menu.child(
-            btn_plain(cx, "insert-variable", row().gap_2()
-                .child(icon(I::Brain).size(px(17.))).child(self.t("Zmienna", "Variable")), |s, w, cx| {
+            btn_plain(
+                cx,
+                "insert-variable",
+                row()
+                    .gap_2()
+                    .child(icon(I::Brain).size(px(17.)))
+                    .child(self.t("Zmienna", "Variable")),
+                |s, w, cx| {
                     s.insert_open = false;
                     s.open_variable_picker(w, cx);
-                })
-                .h(px(36.)).justify_start().rounded(px(9.)).bg(c.peach).text_color(c.red)
-                .hover(|r| r.opacity(0.82)),
+                },
+            )
+            .h(px(36.))
+            .justify_start()
+            .rounded(px(9.))
+            .bg(c.peach)
+            .text_color(c.red)
+            .hover(|r| r.opacity(0.82)),
         );
         for (index, (icon, label)) in [
             (I::Image, self.t("Zdjęcia", "Photos")),
@@ -1401,21 +1494,40 @@ impl Notebook {
             (I::PenTool, "Canvas"),
             (I::Columns3, "Kanban"),
             (I::FileText, "PDF"),
-        ].into_iter().enumerate() {
-            menu = menu.child(btn_plain(cx, ("insert-option", index), row().gap_2()
-                .child(ui::icon(icon).size(px(17.)).text_color(c.dim)).child(label), move |s,w,cx| {
-                    s.insert_open = false;
-                    match index {
-                        0 => s.media_editor(None, true, w, cx),
-                        1 => s.open_date(None, w, cx),
-                        2 => s.open_sheet(None, w, cx),
-                        3 => s.new_board(w, cx),
-                        _ => s.pick_file(Effect::AttachPdf, w, cx),
-                    }
-                    cx.notify();
-                }).h(px(35.)).justify_start().rounded(px(9.)).hover(|r| r.bg(c.wash)));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            menu = menu.child(
+                btn_plain(
+                    cx,
+                    ("insert-option", index),
+                    row()
+                        .gap_2()
+                        .child(ui::icon(icon).size(px(17.)).text_color(c.dim))
+                        .child(label),
+                    move |s, w, cx| {
+                        s.insert_open = false;
+                        match index {
+                            0 => s.media_editor(None, true, w, cx),
+                            1 => s.open_date(None, w, cx),
+                            2 => s.open_sheet(None, w, cx),
+                            3 => s.new_board(w, cx),
+                            _ => s.pick_file(Effect::AttachPdf, w, cx),
+                        }
+                        cx.notify();
+                    },
+                )
+                .h(px(35.))
+                .justify_start()
+                .rounded(px(9.))
+                .hover(|r| r.bg(c.wash)),
+            );
         }
-        div().absolute().bottom(px(43.)).right_0()
+        div()
+            .absolute()
+            .bottom(px(43.))
+            .right_0()
             .child(motion::appear(menu, "insert-menu-entrance", 6.))
     }
 
@@ -1616,9 +1728,10 @@ impl Notebook {
             .iter()
             .filter(|media| media.kind == "kanban")
             .map(|media| {
-                let scroll = w.use_keyed_state(format!("kanban-scroll-{}", media.id), cx, |_, _| {
-                    ScrollHandle::new()
-                });
+                let scroll =
+                    w.use_keyed_state(format!("kanban-scroll-{}", media.id), cx, |_, _| {
+                        ScrollHandle::new()
+                    });
                 (media.id.as_str(), scroll.read(cx).clone())
             })
             .collect();
@@ -1710,11 +1823,13 @@ impl Notebook {
                                     cx.stop_propagation();
                                 })
                                 .when(selected, |d| d.border_2().border_color(c.red))
-                                .child(if let Some(scroll) = board_scrolls.get(media.id.as_str()) {
-                                    self.board_widget(draft, media, scroll, w, cx)
-                                } else {
-                                    self.media_card(media, note, true, cx)
-                                }),
+                                .child(
+                                    if let Some(scroll) = board_scrolls.get(media.id.as_str()) {
+                                        self.board_widget(draft, media, scroll, w, cx)
+                                    } else {
+                                        self.media_card(media, note, true, cx)
+                                    },
+                                ),
                         );
                     }
                 }
@@ -1788,9 +1903,10 @@ impl Notebook {
                         is_single_empty && idx == 0,
                         idx == input_handler_idx,
                     ));
-                    doc_rows = doc_rows.child(
-                        block_row.child(content.children(preview_cards.remove(&idx).unwrap_or_default())),
-                    );
+                    doc_rows =
+                        doc_rows.child(block_row.child(
+                            content.children(preview_cards.remove(&idx).unwrap_or_default()),
+                        ));
                 }
             }
         }
@@ -1860,8 +1976,10 @@ impl Notebook {
             .child(col().w_full().pt_2().child(title_row).child(editor_canvas));
 
         let body_focused = focus_handle.is_focused(w);
-        let show_dock = !frozen && self.card_date_target().is_none()
-            && (self.insert_open || body_focused
+        let show_dock = !frozen
+            && self.card_date_target().is_none()
+            && (self.insert_open
+                || body_focused
                 || draft.title.read(cx).focus_handle(cx).is_focused(w)
                 || self.mic_mode != MicUiMode::Idle
                 || matches!(self.panel, Panel::Date | Panel::Album | Panel::Voice));
@@ -1869,13 +1987,18 @@ impl Notebook {
         content = content.child(page);
         let show_suggestions = !frozen && self.panel == Panel::None;
         let show_suggestions = show_suggestions && !self.insert_open;
-        let variable_menu = if show_suggestions { body_state.variable_menu(w) } else { None };
+        let variable_menu = if show_suggestions {
+            body_state.variable_menu(w)
+        } else {
+            None
+        };
         let date_menu = if show_suggestions && variable_menu.is_none() {
             body_state.date_menu(w)
         } else {
             None
         };
-        let proof_menu = body_state.suggestion()
+        let proof_menu = body_state
+            .suggestion()
             .filter(|_| show_suggestions && variable_menu.is_none() && date_menu.is_none());
         col()
             .relative()
@@ -1893,11 +2016,15 @@ impl Notebook {
                         .child(pill),
                 )
             })
-            .when(self.insert_open, |root| root.child(div().absolute().size_full()
-                .on_mouse_down(MouseButton::Left, cx.listener(|s,_,_,cx| {
-                    s.insert_open = false;
-                    cx.notify();
-                }))))
+            .when(self.insert_open, |root| {
+                root.child(div().absolute().size_full().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| {
+                        s.insert_open = false;
+                        cx.notify();
+                    }),
+                ))
+            })
             .when(show_dock, |root| {
                 root.child(
                     row()
@@ -1909,147 +2036,217 @@ impl Notebook {
                         .child(motion::appear(self.toolbar(draft, cx), "editor-dock", 6.)),
                 )
             })
-            .when_some(
-                variable_menu,
-                |root, (position, choices, selected)| {
-                    let width = px(246.);
-                    let height = px(36.) + px(31.) * choices.len() as f32;
-                    let x = position.x.min(w.bounds().size.width - width - px(8.)).max(px(8.));
-                    let y = if position.y + height + px(70.) > w.bounds().size.height {
-                        (position.y - height - px(26.)).max(px(8.))
-                    } else { position.y };
-                    root.child(col().absolute().left(x).top(y).w(width).p_1().bg(c.paper)
-                        .rounded_lg().border_1().border_color(c.line).shadow_md().occlude()
+            .when_some(variable_menu, |root, (position, choices, selected)| {
+                let width = px(246.);
+                let height = px(36.) + px(31.) * choices.len() as f32;
+                let x = position
+                    .x
+                    .min(w.bounds().size.width - width - px(8.))
+                    .max(px(8.));
+                let y = if position.y + height + px(70.) > w.bounds().size.height {
+                    (position.y - height - px(26.)).max(px(8.))
+                } else {
+                    position.y
+                };
+                root.child(
+                    col()
+                        .absolute()
+                        .left(x)
+                        .top(y)
+                        .w(width)
+                        .p_1()
+                        .bg(c.paper)
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(c.line)
+                        .shadow_md()
+                        .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(row().h(px(28.)).px_2().justify_between().text_xs().text_color(c.dim)
-                            .child(self.t("Zmienne notatnika", "Notebook variables"))
-                            .child("↑ ↓ · Tab"))
-                        .children(choices.into_iter().enumerate().map(|(index, (name, value))| {
-                            let name = name.to_owned();
-                            btn_plain(cx, ("variable-choice", index), row().w_full().gap_2()
-                                .child(div().flex_1().min_w_0().truncate().text_color(c.red).child(format!("${name}")))
-                                .child(div().max_w(px(95.)).truncate().font_weight(FontWeight::SEMIBOLD).child(value.label())),
-                                move |s, w, cx| {
-                                    if let Some(d) = &s.draft {
-                                        d.body.update(cx, |ed, cx| ed.apply_variable_completion(&name, w, cx));
-                                    }
-                                })
-                                .w_full().h(px(31.)).text_size(px(13.))
-                                .when(index == selected, |b| b.bg(c.wash)).hover(|b| b.bg(c.wash))
-                        })))
-                },
-            )
-            .when_some(
-                date_menu,
-                |root, (position, tag)| {
-                    let width = px(242.);
-                    let x = position.x.min(w.bounds().size.width - width - px(8.)).max(px(8.));
-                    let y = if position.y + px(119.) > w.bounds().size.height {
-                        (position.y - px(80.)).max(px(8.))
-                    } else { position.y };
-                    root.child(
-                        row().absolute().left(x).top(y).w(width).gap_1().p_1()
-                            .bg(c.paper).border_1().border_color(c.line).rounded_lg().shadow_md().occlude()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                tip_btn_plain(cx, "accept-date-suggestion",
-                                    row().gap_2()
-                                        .child(icon(I::CalendarDays).size(px(15.)))
-                                        .child(div().truncate().child(tag.short_text(&self.db.settings.language)))
-                                        .when_some(tag.short_repeat_text(&self.db.settings.language), |r, repeat| {
-                                            r.child(div().truncate().text_xs().child(repeat))
-                                        }),
-                                    self.t("Zamień na znacznik daty", "Convert to date tag"),
-                                    |s, w, cx| {
-                                        if let Some(draft) = &s.draft {
-                                            draft.body.update(cx, |ed, cx| ed.accept_date_suggestion(w, cx));
-                                        }
-                                    },
-                                )
-                                .flex_1().justify_start().text_color(c.red).bg(c.peach),
-                            )
-                            .child(
-                                btn_plain(cx, "ignore-date-suggestion", self.t("Odrzuć", "Dismiss"), |s, _, cx| {
-                                    if let Some(draft) = &s.draft {
-                                        draft.body.update(cx, |ed, cx| { ed.ignore_date_at_cursor(cx); });
-                                    }
-                                })
-                                .text_color(c.dim).hover(|b| b.bg(c.wash)),
-                            ),
-                    )
-                },
-            )
-            .when_some(
-                proof_menu,
-                |root, popup| {
-                    let width = px(206.);
-                    let height = px(32.) + px(29.) * (popup.hint.choices.len() + 1) as f32;
-                    let x = popup
-                        .position
-                        .x
-                        .min(w.bounds().size.width - width - px(8.))
-                        .max(px(8.));
-                    let y = if popup.position.y + height + px(70.) > w.bounds().size.height {
-                        (popup.position.y - height - px(34.)).max(px(8.))
-                    } else {
-                        popup.position.y
-                    };
-                    let heading = match popup.hint.kind {
-                        crate::proofreading::Kind::Punctuation => self.t("Korekta", "Correction"),
-                        crate::proofreading::Kind::Spelling => self.t("Literówka", "Spelling"),
-                        crate::proofreading::Kind::Repetition => self.t("Synonimy", "Synonyms"),
-                    };
-                    let menu =
-                        col()
-                            .absolute()
-                            .left(x)
-                            .top(y)
-                            .w(width)
-                            .p(px(5.))
-                            .bg(c.paper)
-                            .border_1()
-                            .border_color(c.line)
-                            .rounded_lg()
-                            .shadow_md()
-                            .occlude()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .text_size(px(11.))
-                                    .text_color(c.dim)
-                                    .child(heading),
-                            )
-                            .children(popup.hint.choices.iter().enumerate().map(
-                                |(index, choice)| {
+                        .child(
+                            row()
+                                .h(px(28.))
+                                .px_2()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(c.dim)
+                                .child(self.t("Zmienne notatnika", "Notebook variables"))
+                                .child("↑ ↓ · Tab"),
+                        )
+                        .children(
+                            choices
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (name, value))| {
+                                    let name = name.to_owned();
                                     btn_plain(
                                         cx,
-                                        ("prose-choice", index),
-                                        choice.clone(),
+                                        ("variable-choice", index),
+                                        row()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(c.red)
+                                                    .child(format!("${name}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .max_w(px(95.))
+                                                    .truncate()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(value.label()),
+                                            ),
                                         move |s, w, cx| {
-                                            if let Some(draft) = &s.draft {
-                                                draft.body.update(cx, |ed, cx| {
-                                                    ed.apply_suggestion(index, w, cx)
+                                            if let Some(d) = &s.draft {
+                                                d.body.update(cx, |ed, cx| {
+                                                    ed.apply_variable_completion(&name, w, cx)
                                                 });
                                             }
                                         },
                                     )
                                     .w_full()
-                                    .h(px(29.))
-                                    .justify_start()
+                                    .h(px(31.))
                                     .text_size(px(13.))
+                                    .when(index == selected, |b| b.bg(c.wash))
                                     .hover(|b| b.bg(c.wash))
+                                }),
+                        ),
+                )
+            })
+            .when_some(date_menu, |root, (position, tag)| {
+                let width = px(242.);
+                let x = position
+                    .x
+                    .min(w.bounds().size.width - width - px(8.))
+                    .max(px(8.));
+                let y = if position.y + px(119.) > w.bounds().size.height {
+                    (position.y - px(80.)).max(px(8.))
+                } else {
+                    position.y
+                };
+                root.child(
+                    row()
+                        .absolute()
+                        .left(x)
+                        .top(y)
+                        .w(width)
+                        .gap_1()
+                        .p_1()
+                        .bg(c.paper)
+                        .border_1()
+                        .border_color(c.line)
+                        .rounded_lg()
+                        .shadow_md()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            tip_btn_plain(
+                                cx,
+                                "accept-date-suggestion",
+                                row()
+                                    .gap_2()
+                                    .child(icon(I::CalendarDays).size(px(15.)))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .child(tag.short_text(&self.db.settings.language)),
+                                    )
+                                    .when_some(
+                                        tag.short_repeat_text(&self.db.settings.language),
+                                        |r, repeat| {
+                                            r.child(div().truncate().text_xs().child(repeat))
+                                        },
+                                    ),
+                                self.t("Zamień na znacznik daty", "Convert to date tag"),
+                                |s, w, cx| {
+                                    if let Some(draft) = &s.draft {
+                                        draft
+                                            .body
+                                            .update(cx, |ed, cx| ed.accept_date_suggestion(w, cx));
+                                    }
                                 },
-                            ))
-                            .child(
+                            )
+                            .flex_1()
+                            .justify_start()
+                            .text_color(c.red)
+                            .bg(c.peach),
+                        )
+                        .child(
+                            btn_plain(
+                                cx,
+                                "ignore-date-suggestion",
+                                self.t("Odrzuć", "Dismiss"),
+                                |s, _, cx| {
+                                    if let Some(draft) = &s.draft {
+                                        draft.body.update(cx, |ed, cx| {
+                                            ed.ignore_date_at_cursor(cx);
+                                        });
+                                    }
+                                },
+                            )
+                            .text_color(c.dim)
+                            .hover(|b| b.bg(c.wash)),
+                        ),
+                )
+            })
+            .when_some(proof_menu, |root, popup| {
+                let width = px(206.);
+                let height = px(32.) + px(29.) * (popup.hint.choices.len() + 1) as f32;
+                let x = popup
+                    .position
+                    .x
+                    .min(w.bounds().size.width - width - px(8.))
+                    .max(px(8.));
+                let y = if popup.position.y + height + px(70.) > w.bounds().size.height {
+                    (popup.position.y - height - px(34.)).max(px(8.))
+                } else {
+                    popup.position.y
+                };
+                let heading = match popup.hint.kind {
+                    crate::proofreading::Kind::Punctuation => self.t("Korekta", "Correction"),
+                    crate::proofreading::Kind::Spelling => self.t("Literówka", "Spelling"),
+                    crate::proofreading::Kind::Repetition => self.t("Synonimy", "Synonyms"),
+                };
+                let menu = col()
+                    .absolute()
+                    .left(x)
+                    .top(y)
+                    .w(width)
+                    .p(px(5.))
+                    .bg(c.paper)
+                    .border_1()
+                    .border_color(c.line)
+                    .rounded_lg()
+                    .shadow_md()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_size(px(11.))
+                            .text_color(c.dim)
+                            .child(heading),
+                    )
+                    .children(
+                        popup
+                            .hint
+                            .choices
+                            .iter()
+                            .enumerate()
+                            .map(|(index, choice)| {
                                 btn_plain(
                                     cx,
-                                    "reject-prose-suggestion",
-                                    self.t("Odrzuć", "Dismiss"),
-                                    |s, w, cx| {
+                                    ("prose-choice", index),
+                                    choice.clone(),
+                                    move |s, w, cx| {
                                         if let Some(draft) = &s.draft {
-                                            draft.body.update(cx, |ed, cx| ed.reject_suggestion(w, cx));
+                                            draft.body.update(cx, |ed, cx| {
+                                                ed.apply_suggestion(index, w, cx)
+                                            });
                                         }
                                     },
                                 )
@@ -2057,12 +2254,29 @@ impl Notebook {
                                 .h(px(29.))
                                 .justify_start()
                                 .text_size(px(13.))
-                                .text_color(c.dim)
-                                .hover(|b| b.bg(c.wash)),
-                            );
-                    root.child(menu)
-                },
-            )
+                                .hover(|b| b.bg(c.wash))
+                            }),
+                    )
+                    .child(
+                        btn_plain(
+                            cx,
+                            "reject-prose-suggestion",
+                            self.t("Odrzuć", "Dismiss"),
+                            |s, w, cx| {
+                                if let Some(draft) = &s.draft {
+                                    draft.body.update(cx, |ed, cx| ed.reject_suggestion(w, cx));
+                                }
+                            },
+                        )
+                        .w_full()
+                        .h(px(29.))
+                        .justify_start()
+                        .text_size(px(13.))
+                        .text_color(c.dim)
+                        .hover(|b| b.bg(c.wash)),
+                    );
+                root.child(menu)
+            })
     }
 }
 

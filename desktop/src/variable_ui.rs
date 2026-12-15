@@ -29,9 +29,20 @@ impl Notebook {
                 .cloned()
                 .unwrap_or_default()
         } else {
-            let notes = self.db.notes.iter().filter(|note| note.book_id == original.book_id);
-            let latest = notes.clone().map(|note| note.modified.max(0) as u64).max().unwrap_or(0);
-            let now = variables::next_change_time(chrono::Utc::now().timestamp_millis().max(0) as u64, latest);
+            let notes = self
+                .db
+                .notes
+                .iter()
+                .filter(|note| note.book_id == original.book_id);
+            let latest = notes
+                .clone()
+                .map(|note| note.modified.max(0) as u64)
+                .max()
+                .unwrap_or(0);
+            let now = variables::next_change_time(
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+                latest,
+            );
             let times = variables::retime(
                 body,
                 &[(
@@ -116,7 +127,9 @@ impl Notebook {
         let book_id = note.book_id.clone();
         let id = (line as u64) << 32 | chip.start as u64;
         if !chip.occurrences.is_empty() {
-            let mut expression = row().flex_wrap().gap_x(px(4.))
+            let mut expression = row()
+                .flex_wrap()
+                .gap_x(px(4.))
                 .child(icon(I::Brain).size(px(15.)));
             let mut cursor = 0;
             for (range, name) in chip.occurrence_ranges() {
@@ -125,15 +138,20 @@ impl Notebook {
                 }
                 let book_id = book_id.clone();
                 let name = name.to_owned();
-                expression = expression.child(btn_plain(
-                    cx,
-                    ("variable-occurrence", range.start),
-                    chip.source[range.clone()].to_owned(),
-                    move |s, w, cx| {
-                        cx.stop_propagation();
-                        s.open_variable_history(book_id.clone(), vec![name.clone()], w, cx);
-                    },
-                ).h(px(26.)).px(px(4.)).hover(|button| button.bg(c.red.opacity(0.19))));
+                expression = expression.child(
+                    btn_plain(
+                        cx,
+                        ("variable-occurrence", range.start),
+                        chip.source[range.clone()].to_owned(),
+                        move |s, w, cx| {
+                            cx.stop_propagation();
+                            s.open_variable_history(book_id.clone(), vec![name.clone()], w, cx);
+                        },
+                    )
+                    .h(px(26.))
+                    .px(px(4.))
+                    .hover(|button| button.bg(c.red.opacity(0.19))),
+                );
                 cursor = range.end;
             }
             if cursor < chip.source.len() {
@@ -146,15 +164,20 @@ impl Notebook {
                 .text_size(px(13.))
                 .rounded(px(7.))
                 .px(px(5.))
-                .child(btn_plain(
-                    cx,
-                    "variable-result",
-                    div().font_weight(FontWeight::BOLD).child(chip.label()),
-                    move |s, w, cx| {
-                        cx.stop_propagation();
-                        s.open_variable_history(book_id.clone(), names.clone(), w, cx);
-                    },
-                ).h(px(26.)).px(px(4.)).hover(|button| button.bg(c.red.opacity(0.19))));
+                .child(
+                    btn_plain(
+                        cx,
+                        "variable-result",
+                        div().font_weight(FontWeight::BOLD).child(chip.label()),
+                        move |s, w, cx| {
+                            cx.stop_propagation();
+                            s.open_variable_history(book_id.clone(), names.clone(), w, cx);
+                        },
+                    )
+                    .h(px(26.))
+                    .px(px(4.))
+                    .hover(|button| button.bg(c.red.opacity(0.19))),
+                );
         }
         let source: String = chip.display_name().chars().take(64).collect();
         btn_plain(
@@ -571,7 +594,9 @@ impl Notebook {
             );
         }
         let has_numbers = all.iter().any(|(_, _, entries)| {
-            entries.iter().any(|entry| matches!(entry.chip.value, Some(VariableValue::Number(_))))
+            entries
+                .iter()
+                .any(|entry| matches!(entry.chip.value, Some(VariableValue::Number(_))))
         });
         if !history.full && (total > limit || has_numbers) {
             content = content.child(

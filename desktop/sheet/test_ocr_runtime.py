@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import ocr_runtime as rt
 
@@ -76,13 +77,20 @@ class RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "llama-server"
             binary.write_text("#!/bin/sh\necho 'version: 1.1.0 (build 12774, commit test)'\n", encoding="utf-8")
-            binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
-            self.assertGreaterEqual(rt.llama_build_number(binary), rt.MIN_BUILD)
+            if os.name == "posix":
+                binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+            version = subprocess.CompletedProcess(
+                [str(binary), "--version"],
+                0,
+                stdout=b"version: 1.1.0 (build 12774, commit test)\n",
+            )
             old = os.environ.get("NOTATNIK_LLAMA_SERVER")
             os.environ["NOTATNIK_LLAMA_SERVER"] = str(binary)
             rt._usable_cache.pop(str(binary), None)
             try:
-                self.assertEqual(rt.find_llama_server(), str(binary))
+                with mock.patch.object(rt.subprocess, "run", return_value=version):
+                    self.assertGreaterEqual(rt.llama_build_number(binary), rt.MIN_BUILD)
+                    self.assertEqual(rt.find_llama_server(), str(binary))
             finally:
                 if old is None:
                     os.environ.pop("NOTATNIK_LLAMA_SERVER", None)

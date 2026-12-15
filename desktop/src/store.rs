@@ -153,7 +153,11 @@ pub struct Media {
         skip_serializing_if = "Option::is_none"
     )]
     pub audio_policy: Option<String>,
-    #[serde(default, rename = "pdfAnnotations", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        rename = "pdfAnnotations",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub pdf_annotations: Vec<notatnik_core::pdf::Annotation>,
     pub files: Vec<Attachment>,
 }
@@ -394,8 +398,8 @@ fn prepare_photo(mime: &str, bytes: Vec<u8>, cover: bool) -> Result<Attachment> 
     );
     let orientation = decoder.orientation()?;
     let keep_original = w.max(h) <= 2048 && (mime == "image/png" || bytes.len() < 160 * 1024);
-    let make_preview = cover && w.max(h) > 320 && bytes.len() > 32768
-        && !decoder.color_type().has_alpha();
+    let make_preview =
+        cover && w.max(h) > 320 && bytes.len() > 32768 && !decoder.color_type().has_alpha();
     if keep_original && !make_preview {
         drop(decoder);
         return Ok(Attachment::from_bytes(mime, bytes));
@@ -926,17 +930,22 @@ mod photo_tests {
         image::RgbImage::from_fn(900, 600, |x, y| {
             let pattern = (x.wrapping_mul(47) ^ y.wrapping_mul(113)) as u8;
             image::Rgb([pattern, pattern.wrapping_mul(7), pattern.wrapping_mul(11)])
-        }).write_to(&mut source, image::ImageFormat::Png)?;
+        })
+        .write_to(&mut source, image::ImageFormat::Png)?;
         let original = source.into_inner();
         let file = prepare_photo("image/png", original.clone(), true)?;
         assert_eq!(STANDARD.decode(file.data.as_bytes())?, original);
         let preview = file.preview.as_ref().expect("cover thumbnail");
         assert!(preview.len() <= 32768);
         let decoded = STANDARD.decode(preview.as_bytes())?;
-        let image = file.preview_image.as_ref().expect("ready to use before saving");
+        let image = file
+            .preview_image
+            .as_ref()
+            .expect("ready to use before saving");
         assert_eq!(image.bytes.as_slice(), decoded.as_slice());
         let (width, height) = image::ImageReader::new(Cursor::new(decoded))
-            .with_guessed_format()?.into_dimensions()?;
+            .with_guessed_format()?
+            .into_dimensions()?;
         assert!(width <= 320 && height <= 320);
         Ok(())
     }

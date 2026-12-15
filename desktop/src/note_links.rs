@@ -215,9 +215,9 @@ impl Notebook {
         let Some(draft) = &self.draft else { return };
         self.board = None;
         if id.is_empty() || id == draft.original.id {
-            draft.body.update(cx, |ed, cx| {
-                ed.reveal_link_line(line.saturating_sub(1), cx)
-            });
+            draft
+                .body
+                .update(cx, |ed, cx| ed.reveal_link_line(line.saturating_sub(1), cx));
             self.focus.focus(w, cx);
         } else {
             self.note_link_jump = Some((id.to_owned(), line));
@@ -231,8 +231,12 @@ impl Notebook {
             && let Some(note) = self.note(&id).cloned()
         {
             self.edit(note, Some(line), w, cx);
-            if line > 0 && let Some(draft) = &self.draft {
-                draft.body.update(cx, |ed, cx| ed.reveal_link_line(line - 1, cx));
+            if line > 0
+                && let Some(draft) = &self.draft
+            {
+                draft
+                    .body
+                    .update(cx, |ed, cx| ed.reveal_link_line(line - 1, cx));
             }
         }
     }

@@ -847,11 +847,16 @@ impl Notebook {
             }
             grid = grid.child(row_el);
         }
-        col().w_full().gap(px(6.)).child(header).child(weekdays).child(motion::appear(
-            grid,
-            ("calendar-month-entrance", first.num_days_from_ce() as usize),
-            4.,
-        ))
+        col()
+            .w_full()
+            .gap(px(6.))
+            .child(header)
+            .child(weekdays)
+            .child(motion::appear(
+                grid,
+                ("calendar-month-entrance", first.num_days_from_ce() as usize),
+                4.,
+            ))
     }
 
     pub fn agenda_view(&self, cx: &Cx) -> Div {

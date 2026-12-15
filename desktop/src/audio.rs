@@ -75,7 +75,11 @@ pub enum Event {
         peaks: Vec<u8>,
         duration_secs: u32,
     },
-    DictationChunk { id: u64, pcm: Vec<Vec<i16>>, finished: bool },
+    DictationChunk {
+        id: u64,
+        pcm: Vec<Vec<i16>>,
+        finished: bool,
+    },
     Error(String),
 }
 
@@ -202,7 +206,9 @@ impl Recorder {
             _ => bail!("Nieobsługiwany format mikrofonu"),
         };
         let file = if save_audio {
-            Some(BufWriter::new(tempfile::tempfile().context("Nie można utworzyć bufora audio")?))
+            Some(BufWriter::new(
+                tempfile::tempfile().context("Nie można utworzyć bufora audio")?,
+            ))
         } else {
             None
         };
@@ -219,7 +225,10 @@ impl Recorder {
     }
 
     fn take_samples(&self) -> Vec<i16> {
-        self.capture.lock().map(|mut buffer| std::mem::take(&mut buffer.pending)).unwrap_or_default()
+        self.capture
+            .lock()
+            .map(|mut buffer| std::mem::take(&mut buffer.pending))
+            .unwrap_or_default()
     }
 
     fn drain_to_disk(&mut self) -> Result<f32> {
@@ -263,7 +272,6 @@ impl Recorder {
             duration_secs,
         ))
     }
-
 }
 
 #[derive(Default)]
@@ -290,7 +298,10 @@ impl DictationAudio {
             if !finished && to - from < FRAME {
                 break;
             }
-            let level = self.samples[from..to].iter().map(|sample| u32::from(sample.unsigned_abs())).sum::<u32>()
+            let level = self.samples[from..to]
+                .iter()
+                .map(|sample| u32::from(sample.unsigned_abs()))
+                .sum::<u32>()
                 / (to - from) as u32;
             self.scanned = to;
             if level > 150 {
@@ -649,13 +660,20 @@ impl Audio {
                 self.dictation = Some((id, DictationAudio::default()));
             }
             Action::FinishDictation(id) => {
-                if self.dictation.as_ref().is_some_and(|(active, _)| *active == id)
+                if self
+                    .dictation
+                    .as_ref()
+                    .is_some_and(|(active, _)| *active == id)
                     && let Some(mut rec) = self.recorder.take()
                     && let Some((_, mut dictation)) = self.dictation.take()
                 {
                     drop(rec.stream.take());
                     let pcm = dictation.push(rec.take_samples(), true);
-                    return Ok(Event::DictationChunk { id, pcm, finished: true });
+                    return Ok(Event::DictationChunk {
+                        id,
+                        pcm,
+                        finished: true,
+                    });
                 }
             }
             Action::PauseRecording => {
@@ -731,7 +749,11 @@ impl Audio {
             if let Some((id, dictation)) = &mut self.dictation {
                 let pcm = dictation.push(rec.take_samples(), false);
                 if !pcm.is_empty() {
-                    return Ok(Event::DictationChunk { id: *id, pcm, finished: false });
+                    return Ok(Event::DictationChunk {
+                        id: *id,
+                        pcm,
+                        finished: false,
+                    });
                 }
                 return Ok(Event::Status(self.status.clone()));
             }
@@ -813,7 +835,10 @@ mod recording_tests {
         assert!(audio.push(vec![2000; 12800], false).is_empty());
         let first = audio.push(vec![0; 4800], false);
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].iter().filter(|&&sample| sample == 2000).count(), 12800);
+        assert_eq!(
+            first[0].iter().filter(|&&sample| sample == 2000).count(),
+            12800
+        );
         let tail = audio.push(vec![1000; 3213], true);
         assert_eq!(tail, [vec![1000; 3213]]);
     }

@@ -143,7 +143,9 @@ mod tests {
             start: 5,
             text: text.to_owned(),
         };
-        let hint = punctuation(&slice("Nie wiem czy dzisiaj wrócę")).pop().unwrap();
+        let hint = punctuation(&slice("Nie wiem czy dzisiaj wrócę"))
+            .pop()
+            .unwrap();
         assert_eq!(hint.kind, Kind::Punctuation);
         assert_eq!(hint.choices, ["wiem,"]);
         let hint = punctuation(&slice("Tak , to właśnie ona.")).pop().unwrap();

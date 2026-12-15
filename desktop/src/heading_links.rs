@@ -134,4 +134,3 @@ impl Notebook {
         self.navigate_note_link(&link.note_id, line + 1, w, cx);
     }
 }
-

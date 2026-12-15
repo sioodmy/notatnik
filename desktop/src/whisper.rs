@@ -1138,8 +1138,16 @@ pub fn start() -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
             let force_mlx = backend_pref == "mlx";
             let mut mlx_worker: Option<MlxWhisperWorker> = None;
 
-            let process_dictation = |job: DictationJob, mlx_worker: &mut Option<MlxWhisperWorker>, mlx_disabled: &mut bool| {
-                let DictationJob { id, pcm, language, current, finished } = job;
+            let process_dictation = |job: DictationJob,
+                                     mlx_worker: &mut Option<MlxWhisperWorker>,
+                                     mlx_disabled: &mut bool| {
+                let DictationJob {
+                    id,
+                    pcm,
+                    language,
+                    current,
+                    finished,
+                } = job;
                 if current.strong_count() == 0 {
                     return;
                 }
@@ -1158,12 +1166,16 @@ pub fn start() -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
                     }
                     Err(error) => {
                         emit(WhisperState::Error(error.to_string()));
-                        WhisperEvent::DictationError { id, error: error.to_string() }
+                        WhisperEvent::DictationError {
+                            id,
+                            error: error.to_string(),
+                        }
                     }
                 };
                 let _ = tx.send_blocking(event);
             };
-            let drain_dictation = |mlx_worker: &mut Option<MlxWhisperWorker>, mlx_disabled: &mut bool| {
+            let drain_dictation = |mlx_worker: &mut Option<MlxWhisperWorker>,
+                                   mlx_disabled: &mut bool| {
                 loop {
                     let job = worker_state.0.lock().unwrap().dictate.pop_front();
                     let Some(job) = job else { break };
@@ -1220,7 +1232,9 @@ pub fn start() -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
                 };
 
                 match job {
-                    WorkerJob::Dictate(job) => process_dictation(job, &mut mlx_worker, &mut mlx_disabled),
+                    WorkerJob::Dictate(job) => {
+                        process_dictation(job, &mut mlx_worker, &mut mlx_disabled)
+                    }
                     WorkerJob::Note {
                         note_id,
                         media_id,
@@ -1300,8 +1314,6 @@ pub fn start() -> (WhisperHandle, async_channel::Receiver<WhisperEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-
 
     #[test]
     fn cleans_whisper_timestamps_and_blank_markers() {

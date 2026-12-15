@@ -1672,9 +1672,10 @@ impl CanvasEditor {
                     return;
                 }
                 if res.items.is_empty()
-                    || res.items.iter().any(|item| {
-                        item.kind == "latex" && !supports_ocr_tex(&item.source_latex)
-                    })
+                    || res
+                        .items
+                        .iter()
+                        .any(|item| item.kind == "latex" && !supports_ocr_tex(&item.source_latex))
                 {
                     let label = if matches!(res.decision.as_str(), "math" | "unrecognized_math") {
                         "Nie udało się odczytać wzoru"

@@ -89,9 +89,9 @@ impl Assistance {
         let text = &projected.text;
         let (mut start, mut end) = (0, text.len());
         if text.len() > SLICE_BYTES {
-            let at_y = |y: Pixels| layout.source_for_position(
-                point(px(0.), (y - layout.bounds.top()).max(px(0.))),
-            );
+            let at_y = |y: Pixels| {
+                layout.source_for_position(point(px(0.), (y - layout.bounds.top()).max(px(0.))))
+            };
             start = at_y(viewport.top()).saturating_sub(96);
             end = (at_y(viewport.bottom()) + 160)
                 .min(start + SLICE_BYTES)
@@ -146,11 +146,17 @@ impl Assistance {
                     let limit = excluded.start.max(cursor).min(end);
                     let text = &projected.text[cursor..limit];
                     if text.trim().len() >= 3 {
-                        slices.push(Slice { block, start: cursor, text: text.to_owned() });
+                        slices.push(Slice {
+                            block,
+                            start: cursor,
+                            text: text.to_owned(),
+                        });
                         bytes += text.len();
                     }
                     cursor = excluded.end.min(end);
-                    if bytes >= 8_000 || slices.len() >= 48 { break; }
+                    if bytes >= 8_000 || slices.len() >= 48 {
+                        break;
+                    }
                 }
                 if bytes >= 8_000 || slices.len() >= 48 {
                     break;
@@ -229,8 +235,7 @@ impl Assistance {
         text: &'a str,
     ) -> impl Iterator<Item = &'a Hint> {
         let matches_text = move |hint: &Hint| {
-            hint.block == block
-                && text.get(hint.range.clone()) == Some(hint.original.as_str())
+            hint.block == block && text.get(hint.range.clone()) == Some(hint.original.as_str())
         };
         self.local_hints
             .iter()
@@ -366,7 +371,9 @@ impl RichEditor {
         let caret = self.doc.selection.head;
         let projected = self.active_block_text();
         let word_end = caret.offset.saturating_sub(delimiter.len());
-        if variables::literal_ranges(&projected).any(|range| range.start < word_end && word_end <= range.end) {
+        if variables::literal_ranges(&projected)
+            .any(|range| range.start < word_end && word_end <= range.end)
+        {
             return None;
         }
         let assist = self.assistance.as_mut()?;
@@ -407,11 +414,15 @@ impl RichEditor {
             block: caret.block,
             offset: origin + start,
         };
-        if assist.is_dismissed(pos.block, Kind::Spelling, &(pos.offset..origin + word_end), word)
-            || assist
-                .rejected
-                .as_ref()
-                .is_some_and(|(at, rejected)| *at == pos && rejected == word)
+        if assist.is_dismissed(
+            pos.block,
+            Kind::Spelling,
+            &(pos.offset..origin + word_end),
+            word,
+        ) || assist
+            .rejected
+            .as_ref()
+            .is_some_and(|(at, rejected)| *at == pos && rejected == word)
         {
             return None;
         }

@@ -1,6 +1,6 @@
+use chrono::NaiveDate;
 use notatnik_core::note_links::NoteLink;
 use notatnik_core::social_preview::PreviewSource;
-use chrono::NaiveDate;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -242,7 +242,11 @@ pub struct ProjectedBlock {
 
 impl ProjectedBlock {
     pub fn without_link_labels(&self) -> std::borrow::Cow<'_, str> {
-        let mut spans = self.spans.iter().filter(|span| matches!(span.kind, DisplaySpanKind::Link(_))).peekable();
+        let mut spans = self
+            .spans
+            .iter()
+            .filter(|span| matches!(span.kind, DisplaySpanKind::Link(_)))
+            .peekable();
         if spans.peek().is_none() {
             return std::borrow::Cow::Borrowed(&self.text);
         }
@@ -391,7 +395,9 @@ fn parse_inline_inner(input: &str, active: Marks) -> Vec<Run> {
     let bytes = syntax.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'@' && let Some((link, len)) = NoteLink::from_prefix(&input[i..]) {
+        if bytes[i] == b'@'
+            && let Some((link, len)) = NoteLink::from_prefix(&input[i..])
+        {
             flush(&mut out, &mut buf, active);
             out.push(Run::Link(link));
             i += len;
@@ -487,12 +493,18 @@ fn standalone_social_link(line: &str) -> Option<Vec<Run>> {
     let start = line.len() - line.trim_start().len();
     let mut runs = Vec::new();
     if start > 0 {
-        runs.push(Run::Text { text: line[..start].to_owned(), marks: Marks::default() });
+        runs.push(Run::Text {
+            text: line[..start].to_owned(),
+            marks: Marks::default(),
+        });
     }
     runs.push(Run::Link(link));
     let tail = &line[start + trimmed.len()..];
     if !tail.is_empty() {
-        runs.push(Run::Text { text: tail.to_owned(), marks: Marks::default() });
+        runs.push(Run::Text {
+            text: tail.to_owned(),
+            marks: Marks::default(),
+        });
     }
     Some(runs)
 }
@@ -650,7 +662,11 @@ pub fn project_runs(runs: &[Run], lang: &str) -> ProjectedBlock {
             }
             Run::Link(link) => {
                 text.push_str(&link.pill());
-                spans.push(DisplaySpan { range: start..text.len(), run_index, kind: DisplaySpanKind::Link(link.clone()) });
+                spans.push(DisplaySpan {
+                    range: start..text.len(),
+                    run_index,
+                    kind: DisplaySpanKind::Link(link.clone()),
+                });
             }
             Run::Date(tag) => {
                 let label = tag.display_label(lang);
@@ -703,7 +719,10 @@ pub fn plain_snippet(line: &str, lang: &str, agenda: bool) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DateEditTarget {
-    Existing { block: usize, run_index: usize },
+    Existing {
+        block: usize,
+        run_index: usize,
+    },
     InsertAtCursor,
     ReplaceSuggestion {
         block: usize,
@@ -951,7 +970,9 @@ impl RichDoc {
                         if span.range.start < pos.offset && pos.offset <= span.range.end {
                             return match span.kind {
                                 DisplaySpanKind::Text(m) => m,
-                                DisplaySpanKind::Date(_) | DisplaySpanKind::Link(_) => Marks::default(),
+                                DisplaySpanKind::Date(_) | DisplaySpanKind::Link(_) => {
+                                    Marks::default()
+                                }
                             };
                         }
                     }
@@ -1740,20 +1761,19 @@ impl RichDoc {
             return Vec::new();
         };
         let proj = project_runs(runs, lang);
-        let del_end = if let Some(date_span) = proj
-            .spans
-            .iter()
-            .find(|s| !matches!(s.kind, DisplaySpanKind::Text(_)) && s.range.start == pos.offset)
-        {
-            date_span.range.end
-        } else if word {
-            next_word_boundary(&proj.text, pos.offset)
-        } else {
-            proj.text[pos.offset..]
-                .chars()
-                .next()
-                .map_or(pos.offset, |c| pos.offset + c.len_utf8())
-        };
+        let del_end =
+            if let Some(date_span) = proj.spans.iter().find(|s| {
+                !matches!(s.kind, DisplaySpanKind::Text(_)) && s.range.start == pos.offset
+            }) {
+                date_span.range.end
+            } else if word {
+                next_word_boundary(&proj.text, pos.offset)
+            } else {
+                proj.text[pos.offset..]
+                    .chars()
+                    .next()
+                    .map_or(pos.offset, |c| pos.offset + c.len_utf8())
+            };
         let (mut left, _) = split_runs_at(runs, pos.offset, lang);
         let (_, right) = split_runs_at(runs, del_end, lang);
         left.extend(right);
@@ -1883,10 +1903,14 @@ impl RichDoc {
                     };
                     let mut plain = proj.text[lo..hi].to_owned();
                     for span in proj.spans.iter().rev() {
-                        if span.range.start >= lo && span.range.end <= hi
+                        if span.range.start >= lo
+                            && span.range.end <= hi
                             && let DisplaySpanKind::Link(NoteLink::Web { url, .. }) = &span.kind
                         {
-                            plain.replace_range(span.range.start - lo..span.range.end - lo, url.as_str());
+                            plain.replace_range(
+                                span.range.start - lo..span.range.end - lo,
+                                url.as_str(),
+                            );
                         }
                     }
                     plain_lines.push(plain);
@@ -2327,7 +2351,10 @@ mod tests {
         let mut doc = RichDoc::from_markdown("");
         doc.paste(url, "pl");
         assert!(doc.to_markdown().starts_with("@^<web|"));
-        assert_eq!(doc.to_markdown(), RichDoc::from_markdown(&doc.to_markdown()).to_markdown());
+        assert_eq!(
+            doc.to_markdown(),
+            RichDoc::from_markdown(&doc.to_markdown()).to_markdown()
+        );
         doc.select_all("pl");
         assert_eq!(doc.copy_selection("pl").unwrap().trim(), url);
         assert!(doc.undo());
@@ -2484,13 +2511,22 @@ mod tests {
     fn typing_multiplication_keeps_the_expression_and_caret_in_source_coordinates() {
         let source = "@wynik = $x*$y";
         let mut doc = RichDoc::from_markdown(source);
-        doc.selection = DocSelection::collapsed(DocPos { block: 0, offset: source.len() });
+        doc.selection = DocSelection::collapsed(DocPos {
+            block: 0,
+            offset: source.len(),
+        });
         doc.insert_text("*", "pl");
         assert_eq!(doc.selection.head.offset, source.len() + 1);
-        assert_eq!(doc.blocks[0], Block::Text {
-            kind: BlockKind::Paragraph,
-            runs: vec![Run::Text { text: format!("{source}*"), marks: Marks::default() }],
-        });
+        assert_eq!(
+            doc.blocks[0],
+            Block::Text {
+                kind: BlockKind::Paragraph,
+                runs: vec![Run::Text {
+                    text: format!("{source}*"),
+                    marks: Marks::default()
+                }],
+            }
+        );
     }
 
     #[test]

@@ -135,7 +135,10 @@ impl Notebook {
             Panel::Search => {
                 self.scope = self.selected.is_some();
                 let hint = if self.link_search.is_some() {
-                    self.t("Znajdź miejsce w notatniku…", "Find a place in this notebook…")
+                    self.t(
+                        "Znajdź miejsce w notatniku…",
+                        "Find a place in this notebook…",
+                    )
                 } else {
                     self.t("Szukaj tekstu lub zdjęć…", "Search text or photos…")
                 };
@@ -273,7 +276,10 @@ impl Notebook {
             self.search_list.reset();
             self.search_photos(cx);
         }
-        let scope_book = self.link_search.as_ref().map(|search| search.note.book_id.as_str())
+        let scope_book = self
+            .link_search
+            .as_ref()
+            .map(|search| search.note.book_id.as_str())
             .or_else(|| self.scope.then_some(self.selected.as_deref()).flatten());
         if query.trim().is_empty() {
             self.search_pending = false;
@@ -400,9 +406,20 @@ impl Notebook {
         };
 
         let scope_control = self.book(&link.note.book_id).map(|book| {
-            row().h(px(32.)).px(px(10.)).gap_2().rounded(px(9.)).bg(c.wash)
+            row()
+                .h(px(32.))
+                .px(px(10.))
+                .gap_2()
+                .rounded(px(9.))
+                .bg(c.wash)
                 .child(mini_book(&book.color))
-                .child(div().max_w(px(150.)).truncate().text_sm().child(book.name.clone()))
+                .child(
+                    div()
+                        .max_w(px(150.))
+                        .truncate()
+                        .text_sm()
+                        .child(book.name.clone()),
+                )
         });
 
         let top = row()
@@ -543,16 +560,16 @@ impl Notebook {
                     s.scroll_link_preview();
                     cx.notify();
                 })
-                    .w_full()
-                    .h_auto()
-                    .px(px(10.))
-                    .py(px(9.))
-                    .rounded(px(12.))
-                    .justify_start()
-                    .border_1()
-                    .border_color(if selected { c.line } else { rgba(0x00000000) })
-                    .when(selected, |b| b.bg(c.wash))
-                    .when(!selected, |b| b.hover(|h| h.bg(c.wash.opacity(0.6)))),
+                .w_full()
+                .h_auto()
+                .px(px(10.))
+                .py(px(9.))
+                .rounded(px(12.))
+                .justify_start()
+                .border_1()
+                .border_color(if selected { c.line } else { rgba(0x00000000) })
+                .when(selected, |b| b.bg(c.wash))
+                .when(!selected, |b| b.hover(|h| h.bg(c.wash.opacity(0.6)))),
             );
         }
 
@@ -564,13 +581,16 @@ impl Notebook {
                     .text_center()
                     .text_size(px(13.5))
                     .text_color(c.dim)
-                    .child(if self.search_pending {
-                        self.t("Wyszukiwanie…", "Searching…")
-                    } else if let Some(message) = &self.message {
-                        message.as_str()
-                    } else {
-                        self.t("Brak wyników", "No results")
-                    }.to_owned()),
+                    .child(
+                        if self.search_pending {
+                            self.t("Wyszukiwanie…", "Searching…")
+                        } else if let Some(message) = &self.message {
+                            message.as_str()
+                        } else {
+                            self.t("Brak wyników", "No results")
+                        }
+                        .to_owned(),
+                    ),
             );
         }
 
@@ -630,11 +650,17 @@ impl Notebook {
                         ),
                 );
 
-            detail = detail.child(uniform_list(
-                "link-destination-lines",
-                note.body.split('\n').count() + 1,
-                cx.processor(|s, indices, _, cx| s.link_preview_rows(indices, cx)),
-            ).track_scroll(&link.preview_scroll).flex_1().min_h_0().w_full());
+            detail = detail.child(
+                uniform_list(
+                    "link-destination-lines",
+                    note.body.split('\n').count() + 1,
+                    cx.processor(|s, indices, _, cx| s.link_preview_rows(indices, cx)),
+                )
+                .track_scroll(&link.preview_scroll)
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            );
         }
 
         let footer = row()
@@ -1278,7 +1304,10 @@ impl Notebook {
         }
         if self.panel == Panel::VariablePicker {
             return overlay
-                .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.dismiss(w, cx)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, w, cx| s.dismiss(w, cx)),
+                )
                 .child(dialog_surface(
                     self.variable_picker_dialog(w, cx),
                     surface,
@@ -1298,16 +1327,18 @@ impl Notebook {
             return overlay
                 // Keep the search field in place as results arrive or the query changes.
                 .when(!link_search, |overlay| {
-                    overlay.items_start().pt((w.viewport_size().height * 0.15).min(px(120.)))
+                    overlay
+                        .items_start()
+                        .pt((w.viewport_size().height * 0.15).min(px(120.)))
                 })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, w, cx| s.dismiss(w, cx)),
                 )
-                .child(dialog_surface(modal, surface, false).on_mouse_down(
-                    MouseButton::Left,
-                    |_, _, cx| cx.stop_propagation(),
-                ));
+                .child(
+                    dialog_surface(modal, surface, false)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                );
         }
         let title = match self.panel {
             Panel::Create => self.t("Nowy notatnik", "New notebook"),

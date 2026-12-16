@@ -8,7 +8,7 @@
       name="description"
       content="Lokalny notatnik na komputer i telefon. Synchronizuj notatki bezpośrednio między urządzeniami, bez konta i bez chmury."
     />
-    <meta name="theme-color" content="#f6f3eb" />
+    <meta name="theme-color" content="#030408" />
     <meta property="og:title" content="Sputnik — Notatki bez chmury" />
     <meta property="og:image" content="https://siood.my/notatnik/poster.jpg" />
     <link rel="icon" href="icon.svg" />
@@ -23,61 +23,13 @@
     <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
       <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></symbol>
       <symbol id="out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13" /></symbol>
-      <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v18m-7-7 7 7 7-7" /></symbol>
-      <symbol id="github" viewBox="0 0 24 24">
-        <path
-          fill="currentColor"
-          stroke="none"
-          d="M12 .7A11.6 11.6 0 0 0 8.33 23.3c.58.1.79-.25.79-.56v-2.17c-3.23.7-3.91-1.37-3.91-1.37-.52-1.34-1.29-1.69-1.29-1.69-1.05-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.03 1.77 2.71 1.26 3.37.97.1-.75.41-1.26.74-1.55-2.58-.29-5.29-1.29-5.29-5.74 0-1.27.45-2.31 1.2-3.12-.12-.29-.52-1.47.11-3.08 0 0 .98-.31 3.2 1.19a11 11 0 0 1 5.82 0c2.22-1.5 3.19-1.19 3.19-1.19.64 1.61.24 2.79.12 3.08a4.5 4.5 0 0 1 1.19 3.12c0 4.46-2.72 5.44-5.3 5.73.42.36.79 1.06.79 2.14v3.19c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"
-        />
-      </symbol>
     </svg>
     <main>
       <section class="hero" id="start">
-        <header>
-          <a class="brand" href="#start"><img src="icon.svg" width="40" height="40" alt="" />Sputnik</a>
-          <nav>
-            <a class="git" href="https://github.com/sioodmy/notatnik"
-              ><svg><use href="#github" /></svg>GitHub<svg class="out"><use href="#out" /></svg
-            ></a>
-            <div class="langs">
-              <button lang="pl" aria-pressed="true">PL</button><span>/</span
-              ><button lang="en" aria-pressed="false">EN</button>
-            </div>
-          </nav>
-        </header>
-        <div class="art" aria-hidden="true">
-          <div class="sun"></div>
-          <svg class="orbits" viewBox="0 0 1440 900" preserveAspectRatio="none">
-            <g transform="rotate(-32 1080 365)">
-              <ellipse cx="1080" cy="365" rx="691" ry="215" />
-              <ellipse cx="1080" cy="365" rx="778" ry="265" stroke-dasharray="2 6" />
-              <circle cx="842" cy="163" r="5" />
-              <circle cx="1260" cy="572.6" r="5" />
-            </g>
-            <path class="cross" d="M756 138h16m-8-8v16m570 225h16m-8-8v16M615 651h16m-8-8v16" />
-          </svg>
-          <div class="craft"><img src="sputnik.webp" fetchpriority="high" alt="" /></div>
-          <img class="terrain" src="moon.webp" alt="" />
+        <div class="flight" aria-hidden="true">
+          <img src="sputnik.webp" width="2700" height="2700" fetchpriority="high" alt="" />
         </div>
-        <div class="copy">
-          <div class="label micro"><i></i><span data-en="Local-first notes">Lokalny notatnik</span></div>
-          <h1>Sputnik</h1>
-          <p data-en="Your notes. No cloud. No account.">Twoje notatki. Bez chmury. Bez konta.</p>
-          <div class="actions">
-            <button class="primary" data-download>
-              <svg><use href="#download" /></svg><span data-en="Download Sputnik">Pobierz Sputnika</span>
-            </button>
-          </div>
-        </div>
-        <div class="horizon micro">
-          <a href="#demo"
-            ><svg><use href="#down" /></svg><span data-en="Scroll down">Przewiń</span></a
-          >
-          <button id="sound" aria-pressed="false">
-            <svg viewBox="0 0 46 22" aria-hidden="true"></svg><span data-en="Sound off">Dźwięk wył.</span>
-          </button>
-        </div>
+        <h1>Sputnik</h1>
       </section>
       <section id="demo">
         <div
@@ -86,7 +38,11 @@
           aria-label="Wpisanie daty w notatce, wydarzenie w kalendarzu i wyszukiwanie po skrócie."
         ></div>
         <footer>
-          <a class="brand" href="#start"><img src="icon.svg" width="36" height="36" alt="" />Sputnik</a>
+          <a class="brand" href="#start">Sputnik</a>
+          <div class="langs">
+            <button lang="pl" aria-pressed="true">PL</button><span aria-hidden="true">/</span>
+            <button lang="en" aria-pressed="false">EN</button>
+          </div>
           <button class="primary" data-download>
             <svg><use href="#download" /></svg><span data-en="Download Sputnik">Pobierz Sputnika</span>
           </button>

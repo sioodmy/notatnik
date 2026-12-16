@@ -92,3 +92,49 @@ jobs:
           name: sputnik-${{ matrix.platform }}
           path: desktop/${{ matrix.file }}
           if-no-files-found: error
+
+  release:
+    needs: build
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
+        with:
+          name: sputnik-linux-x86_64
+          path: release
+      - uses: actions/download-artifact@v6
+        with:
+          name: sputnik-windows-x86_64
+          path: release
+      - name: Publish desktop release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: desktop-build-${{ github.run_number }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          sha256sum release/*.tar.gz release/*.zip > release/SHA256SUMS.txt
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Linux and Windows desktop builds with the native Rust/GPUI app and bundled sheet/OCR helpers.
+
+          Commit $RELEASE_SHA
+
+          Windows: download sputnik-desktop.zip, extract the whole archive and run sputnik-desktop.exe (keep the sheet folder and licenses next to the executable).
+          Linux: download sputnik-desktop.tar.gz, extract it and run sputnik-desktop.
+          EOF
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/*.tar.gz release/*.zip release/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" release/*.tar.gz release/*.zip release/SHA256SUMS.txt \
+              --target "$RELEASE_SHA" --title "Sputnik desktop build $BUILD_NUMBER" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease
+          fi
+          gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"

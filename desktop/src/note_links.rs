@@ -1,7 +1,7 @@
-use crate::rich_doc::{DocSelection, media_id_from_line, plain_snippet};
+use crate::rich_doc::{media_id_from_line, plain_snippet};
 use crate::rich_editor::RichEditor;
 use crate::*;
-use notatnik_core::note_links::{NoteLink, PositionLink, subnote_line};
+use notatnik_core::note_links::{NoteLink, PositionLink};
 use std::sync::{Arc, OnceLock};
 
 pub struct LinkSearch {
@@ -9,13 +9,6 @@ pub struct LinkSearch {
     pub note: Note,
     pub preview_scroll: UniformListScrollHandle,
     pub preview: bool,
-}
-
-pub(crate) struct CachedParent {
-    note_id: String,
-    book_id: String,
-    hidden: bool,
-    parent: Option<(usize, usize)>,
 }
 
 impl Notebook {
@@ -118,97 +111,6 @@ impl Notebook {
         editor.update(cx, |editor, cx| {
             editor.insert_link(NoteLink::Position(link), w, cx)
         });
-    }
-
-    pub fn create_subnote(&mut self, w: &mut Window, cx: &mut Cx) {
-        let Some(search) = &self.link_search else {
-            return;
-        };
-        let Some(draft) = self.draft.as_ref().filter(|draft| {
-            draft.body == search.source
-                && !draft.read_only
-                && self.writable(&draft.original.book_id)
-        }) else {
-            return;
-        };
-        if self.busy.is_some() || self.live_sent.is_some() {
-            return;
-        }
-
-        let title: String = self
-            .query
-            .read(cx)
-            .value()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(200)
-            .collect();
-        let label = if title.is_empty() {
-            self.t("Podnotatka", "Subnote")
-        } else {
-            &title
-        };
-        let id = uuid::Uuid::new_v4();
-        let mut link = PositionLink::new(id.to_string(), 0, "", label);
-        link.subnote = true;
-        link.preview = search.preview;
-
-        let base = draft.original.clone();
-        let mut parent = self.changed(cx).unwrap_or_else(|| base.clone());
-        let mut doc = draft.body.read(cx).doc.clone();
-        // Keep the current draft and its undo history intact if the write fails.
-        // Insert beside selected text so creating a child preserves existing content.
-        doc.selection = DocSelection::collapsed(doc.selection.ordered().1);
-        doc.insert_link(NoteLink::Position(link), &self.db.settings.language);
-        parent.body = doc.to_markdown().into();
-        self.send(
-            Effect::CreateSubnote(id),
-            Job::CreateSubnote(parent, Box::new(base), id, title),
-            cx,
-        );
-        if self.busy.is_none() {
-            return;
-        }
-        self.dismiss(w, cx);
-        w.blur(cx);
-    }
-
-    pub fn subnote_parent(&self, note: &Note) -> Option<(&Note, usize)> {
-        if note.id.is_empty() {
-            return None;
-        }
-        let mut cache = self.subnote_parent_cache.borrow_mut();
-        if let Some(cached) = cache.as_ref()
-            && cached.note_id == note.id
-            && cached.book_id == note.book_id
-            && cached.hidden == note.hidden
-        {
-            return cached
-                .parent
-                .map(|(index, line)| (&self.db.notes[index], line));
-        }
-        let parent = self
-            .db
-            .notes
-            .iter()
-            .enumerate()
-            .filter(|(_, parent)| {
-                parent.id != note.id
-                    && parent.book_id == note.book_id
-                    && (note.hidden || !parent.hidden)
-            })
-            .find_map(|(index, parent)| {
-                subnote_line(&parent.body, &note.id).map(|line| (index, line))
-            });
-        *cache = Some(CachedParent {
-            note_id: note.id.clone(),
-            book_id: note.book_id.clone(),
-            hidden: note.hidden,
-            parent,
-        });
-        parent.map(|(index, line)| (&self.db.notes[index], line))
     }
 
     pub fn note_preview_card(

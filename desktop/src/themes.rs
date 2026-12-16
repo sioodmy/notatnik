@@ -14,7 +14,7 @@ fn color(hex: &str) -> Rgba {
 
 impl From<&Palette> for Colors {
     fn from(palette: &Palette) -> Self {
-        Self {
+        let mut colors = Self {
             paper: color(palette.paper),
             ink: color(palette.ink),
             dim: color(palette.dim),
@@ -22,7 +22,35 @@ impl From<&Palette> for Colors {
             line: color(palette.line),
             red: color(palette.accent),
             peach: color(palette.tint),
+        };
+        if colors.dark() {
+            // Dark papers sit a few steps from their fills and hairlines, and a
+            // black shadow cannot open that gap. Step the chrome toward the ink
+            // so chips, fields and dialog edges stay visible.
+            colors.line = colors.line.blend(colors.ink.opacity(0.18));
+            colors.wash = colors.wash.blend(colors.ink.opacity(0.08));
         }
+        colors
+    }
+}
+
+/// Fill for a selected menu row and for the trigger that opened it.
+///
+/// Light themes already use the tint. Dark themes mix the accent in, because
+/// the bare tint is too close to the popup to read as a selection.
+fn selection_fill(colors: Colors) -> Rgba {
+    if colors.dark() {
+        colors.peach.blend(colors.red.opacity(0.30))
+    } else {
+        colors.peach
+    }
+}
+
+fn popover_fill(colors: Colors, sheet: Rgba) -> Rgba {
+    if colors.dark() {
+        sheet.blend(colors.ink.opacity(0.07))
+    } else {
+        sheet
     }
 }
 
@@ -50,12 +78,15 @@ pub fn apply(id: &str, window: &mut Window, cx: &mut App) {
             cx,
         );
     }
+    let sheet = color(palette.sheet);
+    let popover = popover_fill(c, sheet);
+    let highlight = selection_fill(c);
     Theme::update(cx, |theme| {
         theme.font_family = font_family;
         let colors = &mut theme.colors;
         colors.background = c.paper.into();
         colors.foreground = c.ink.into();
-        colors.popover = color(palette.sheet).into();
+        colors.popover = popover.into();
         colors.popover_foreground = c.ink.into();
         colors.muted = c.wash.into();
         colors.muted_foreground = c.dim.into();
@@ -64,6 +95,41 @@ pub fn apply(id: &str, window: &mut Window, cx: &mut App) {
         colors.caret = c.red.into();
         colors.ring = c.red.into();
         colors.selection = c.red.opacity(0.28).into();
+        // Menus, ghost triggers and lists otherwise keep the default neutral
+        // accent (dark: #262626). On a tinted paper that gray reads as a stain.
+        colors.accent = highlight.into();
+        colors.accent_foreground = c.ink.into();
+        colors.button = c.wash.into();
+        colors.button_foreground = c.ink.into();
+        colors.button_hover = c.peach.into();
+        colors.button_active = highlight.into();
+        colors.secondary = c.wash.into();
+        colors.secondary_foreground = c.ink.into();
+        colors.secondary_hover = c.peach.into();
+        colors.secondary_active = highlight.into();
+        colors.button_secondary = c.wash.into();
+        colors.button_secondary_foreground = c.ink.into();
+        colors.button_secondary_hover = c.peach.into();
+        colors.button_secondary_active = highlight.into();
+        colors.primary = c.red.into();
+        colors.primary_foreground = c.paper.into();
+        colors.primary_hover = c.red.into();
+        colors.primary_active = c.red.into();
+        colors.button_primary = c.red.into();
+        colors.button_primary_foreground = c.paper.into();
+        colors.button_primary_hover = c.red.into();
+        colors.button_primary_active = c.red.into();
+        colors.link = c.red.into();
+        colors.link_hover = c.red.into();
+        colors.link_active = c.ink.into();
+        colors.list = popover.into();
+        colors.list_hover = highlight.into();
+        colors.list_active = c.red.opacity(if dark { 0.22 } else { 0.12 }).into();
+        colors.list_active_border = c.red.into();
+        colors.list_even = c.wash.into();
+        colors.list_head = c.wash.into();
+        colors.scrollbar_thumb = c.dim.opacity(0.4).into();
+        colors.scrollbar_thumb_hover = c.dim.opacity(0.65).into();
     });
 }
 
@@ -125,6 +191,8 @@ impl Notebook {
             .flex_none()
             .rounded(px(18.))
             .bg(c.paper)
+            .border_1()
+            .border_color(c.line)
             .shadow_xl()
             .text_color(c.ink)
             .child(
@@ -233,5 +301,68 @@ impl Notebook {
                 .text_color(c.ink)
                 .child(icon(mode).size(px(10.))),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Colors, Rgba, color, selection_fill, themes};
+
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        fn lin(channel: f32) -> f32 {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let luminance =
+            |color: Rgba| 0.2126 * lin(color.r) + 0.7152 * lin(color.g) + 0.0722 * lin(color.b);
+        let (hi, lo) = {
+            let (left, right) = (luminance(a), luminance(b));
+            if left > right {
+                (left, right)
+            } else {
+                (right, left)
+            }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn dark_menu_highlight_stays_in_the_palette() {
+        for family in themes::catalog() {
+            let colors = Colors::from(&family.dark);
+            let highlight = selection_fill(colors);
+            let spread = (highlight.r - highlight.g)
+                .abs()
+                .max((highlight.g - highlight.b).abs())
+                .max((highlight.r - highlight.b).abs());
+            assert!(
+                spread > 0.04,
+                "{} selection is gray ({highlight:?})",
+                family.dark.id
+            );
+            let text = contrast(colors.ink, highlight);
+            assert!(
+                text >= 4.5,
+                "{} ink on selection is {text:.2}",
+                family.dark.id
+            );
+            let edge = contrast(colors.line, colors.paper);
+            assert!(
+                edge >= 2.2,
+                "{} dialog edge on paper is {edge:.2}",
+                family.dark.id
+            );
+            assert!(
+                colors.wash != color(family.dark.wash),
+                "{} wash was not lifted",
+                family.dark.id
+            );
+            let light = Colors::from(&family.light);
+            assert_eq!(light.line, color(family.light.line));
+            assert_eq!(light.wash, color(family.light.wash));
+        }
     }
 }

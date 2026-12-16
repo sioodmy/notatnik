@@ -32,6 +32,36 @@ impl Render for DraggedNote {
     }
 }
 
+#[derive(Clone)]
+pub struct DraggedWidget {
+    pub id: String,
+    pub title: String,
+    pub colors: Colors,
+}
+
+impl Render for DraggedWidget {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        row()
+            .max_w(px(280.))
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(self.colors.paper)
+            .border_1()
+            .border_color(self.colors.line)
+            .shadow_md()
+            .text_color(self.colors.ink)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(
+                icon(I::GripVertical)
+                    .size(px(14.))
+                    .text_color(self.colors.dim),
+            )
+            .child(div().truncate().child(self.title.clone()))
+    }
+}
+
 fn motion_progress(started: Instant, millis: f32) -> Option<f32> {
     let t = started.elapsed().as_secs_f32() * 1000. / millis;
     (t < 1.).then(|| gpui::ease_out_quint()(t))
@@ -210,8 +240,14 @@ pub struct Colors {
 impl Colors {
     /// Soft highlighter tint derived from the date tag color (`red`).
     pub fn time_highlight(self) -> Hsla {
-        let alpha = if self.paper.r < 0.2 { 0.24 } else { 0.17 };
+        let alpha = if self.dark() { 0.24 } else { 0.17 };
         self.red.opacity(alpha).into()
+    }
+
+    /// Page is a dark paper. Channel weights are sRGB, which is enough to
+    /// separate the bundled dark papers (all under 0.2) from the light ones.
+    pub fn dark(self) -> bool {
+        0.2126 * self.paper.r + 0.7152 * self.paper.g + 0.0722 * self.paper.b < 0.4
     }
 }
 
@@ -375,10 +411,22 @@ impl Notebook {
     fn sidebar(&self, cx: &Cx) -> Div {
         let c = self.colors();
         let mut books = col().gap_1().child(
-            btn(cx, "home-nav", row().gap_3().w_full().child(icon(I::House))
-                .child(div().flex_1().child(self.t("Dzisiaj", "Today"))), |s, _, cx| s.show_home(cx))
-                .h(px(38.)).justify_start().mb_1()
-                .when(self.home.active, |b| b.bg(c.paper).shadow_sm().font_weight(FontWeight::SEMIBOLD)),
+            btn(
+                cx,
+                "home-nav",
+                row()
+                    .gap_3()
+                    .w_full()
+                    .child(icon(I::House))
+                    .child(div().flex_1().child(self.t("Dzisiaj", "Today"))),
+                |s, _, cx| s.show_home(cx),
+            )
+            .h(px(38.))
+            .justify_start()
+            .mb_1()
+            .when(self.home.active, |b| {
+                b.bg(c.paper).shadow_sm().font_weight(FontWeight::SEMIBOLD)
+            }),
         );
         for book in std::iter::once(None).chain(self.db.books.iter().map(Some)) {
             let selected = book.map(|b| b.id.clone());
@@ -574,15 +622,38 @@ impl Notebook {
             );
         }
         if let Some(book) = book {
-            let count = self.db.inbox.iter().filter(|n| n.book_id == book.id).count();
+            let count = self
+                .db
+                .inbox
+                .iter()
+                .filter(|n| n.book_id == book.id)
+                .count();
             let id = book.id.clone();
-            head = head.child(btn(cx, "notebook-inbox", row().gap_1().child(icon(I::Inbox).size(px(16.)))
-                .child(if self.home.inbox { self.t("Notatki", "Notes") } else { self.t("Skrzynka", "Inbox") })
-                .when(!self.home.inbox && count > 0, |r| r.child(self.caption(count.to_string()))),
-                move |s, _, _| {
-                    if s.home.inbox { s.select(Some(id.clone())); }
-                    else { s.show_inbox(id.clone()); }
-                }).text_color(c.dim));
+            head = head.child(
+                btn(
+                    cx,
+                    "notebook-inbox",
+                    row()
+                        .gap_1()
+                        .child(icon(I::Inbox).size(px(16.)))
+                        .child(if self.home.inbox {
+                            self.t("Notatki", "Notes")
+                        } else {
+                            self.t("Skrzynka", "Inbox")
+                        })
+                        .when(!self.home.inbox && count > 0, |r| {
+                            r.child(self.caption(count.to_string()))
+                        }),
+                    move |s, _, _| {
+                        if s.home.inbox {
+                            s.select(Some(id.clone()));
+                        } else {
+                            s.show_inbox(id.clone());
+                        }
+                    },
+                )
+                .text_color(c.dim),
+            );
             head = head
                 .child(
                     btn(
@@ -712,7 +783,11 @@ impl Render for Notebook {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let c = self.colors();
         if self.feed.reader.is_some() {
-            return self.feed_reader_view(w, cx);
+            return div()
+                .relative()
+                .size_full()
+                .child(scroll::capture())
+                .child(self.feed_reader_view(w, cx));
         }
         let reduce_motion = cx.reduce_motion();
         if reduce_motion
@@ -759,7 +834,8 @@ impl Render for Notebook {
             .text_size(px(14.))
             .line_height(px(21.))
             .on_mouse_move(cx.listener(|s, _, _, _| s.last_input = Instant::now()))
-            .on_scroll(cx.listener(|s, _, _, _| s.last_input = Instant::now()));
+            .on_scroll(cx.listener(|s, _, _, _| s.last_input = Instant::now()))
+            .child(scroll::capture());
         if reduce_motion || self.sheet_morph.as_ref().is_some_and(sheet::Morph::is_done) {
             self.sheet_morph = None;
         }
@@ -779,10 +855,14 @@ impl Render for Notebook {
                 .bg(rgb(0xeeece9))
                 .child(self.sheet_page(session, w, cx));
         }
-        if self.panel == Panel::None && let Some(form) = self.form_settings_page(w, cx) {
+        if self.panel == Panel::None
+            && let Some(form) = self.form_settings_page(w, cx)
+        {
             return root.child(form);
         }
-        if self.panel == Panel::None && let Some(table) = self.full_table_page(w, cx) {
+        if self.panel == Panel::None
+            && let Some(table) = self.full_table_page(w, cx)
+        {
             return root.child(table);
         }
         let page = if self.panel == Panel::PdfViewer {
@@ -818,8 +898,14 @@ impl Render for Notebook {
             self.home.search_return = None;
         }
         let content = match page {
-            motion::Page::Home => self.home_view(w.viewport_size().width - px(if show_sidebar { SIDEBAR_WIDTH } else { 0. }), cx),
-            motion::Page::Inbox(_) => col().size_full().child(self.header(cx)).child(self.inbox_view(cx)),
+            motion::Page::Home => self.home_view(
+                w.viewport_size().width - px(if show_sidebar { SIDEBAR_WIDTH } else { 0. }),
+                cx,
+            ),
+            motion::Page::Inbox(_) => col()
+                .size_full()
+                .child(self.header(cx))
+                .child(self.inbox_view(cx)),
             motion::Page::Pdf(_) => self.pdf_viewer_view(w, cx),
             motion::Page::Note(_) => self.editor(self.draft.as_ref().unwrap(), w, cx),
             motion::Page::Library(_) | motion::Page::Calendar => {

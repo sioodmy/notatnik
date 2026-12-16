@@ -10,8 +10,6 @@ import { Action, Button, Field, Icon, Layer, Txt, pageInset, styles, useBack, us
 type Destinations = {
   draft: Draft;
   pick: (note: Note, line: number, preview: boolean) => void;
-  create: (title: string, preview: boolean) => void;
-  creating: boolean;
 };
 
 export type SearchAnchor = { x: number; y: number; width: number; height: number };
@@ -56,7 +54,6 @@ export function Search({ data, book, open, destinations, close, anchor }: {
     .map(note => ({ id: note.id, line: 0, text: '' })) : [], [draft, byId]);
   const matches = !query.trim() ? recent : hits;
   const back = browsing ? () => browse(undefined) : () => {
-    if (destinations?.creating) return;
     if (!origin) return close();
     if (leaving.current) return;
     leaving.current = true;
@@ -109,8 +106,8 @@ export function Search({ data, book, open, destinations, close, anchor }: {
       <Action icon="chevron-back" label={t('Wróć', 'Back')} onPress={back} color={c.dim} size={20} />
       {preview ? <Txt numberOfLines={1} style={[styles.grow, { fontWeight: '700' }]}>{preview.title || t('Bez tytułu', 'Untitled')}</Txt>
       : <Field inputRef={inputRef} style={[styles.grow, { paddingHorizontal: 0, paddingVertical: 8, backgroundColor: 'transparent' }]}
-          autoFocus={!origin} editable={!destinations?.creating}
-          placeholder={destinations ? t('Znajdź miejsce lub wpisz tytuł…', 'Find a place or enter a title…') : t('Szukaj w notatkach', 'Search notes')}
+          autoFocus={!origin}
+          placeholder={destinations ? t('Znajdź miejsce…', 'Find a place…') : t('Szukaj w notatkach', 'Search notes')}
           value={query} returnKeyType="search" autoCorrect={false} onChangeText={value => {
             setHits([]);
             setBusy(!!value.trim());
@@ -134,8 +131,8 @@ export function Search({ data, book, open, destinations, close, anchor }: {
       borderBottomWidth: StyleSheet.hairlineWidth, borderColor: c.line }}>
       <View style={[styles.row, { alignSelf: 'flex-start', borderRadius: 10, padding: 3, gap: 2, backgroundColor: c.wash }]}>
         {([false, true] as const).map(value => <Pressable key={String(value)} accessibilityRole="button"
-          accessibilityState={{ selected: card === value, disabled: destinations.creating }}
-          disabled={destinations.creating} onPress={() => setCard(value)} style={[styles.row, {
+          accessibilityState={{ selected: card === value }}
+          onPress={() => setCard(value)} style={[styles.row, {
             minHeight: 34, borderRadius: 8, paddingHorizontal: 10, gap: 6, backgroundColor: card === value ? c.paper : undefined,
           }]}>
           <Icon name={value ? 'document-text-outline' : 'link-outline'} size={15} color={card === value ? c.accent : c.dim} />
@@ -144,23 +141,6 @@ export function Search({ data, book, open, destinations, close, anchor }: {
           </Txt>
         </Pressable>)}
       </View>
-      {!preview && <Pressable accessibilityRole="button" disabled={destinations.creating}
-        accessibilityState={{ busy: destinations.creating }} onPress={() => {
-          Keyboard.dismiss();
-          destinations.create(query, card);
-        }} style={({ pressed }) => [styles.row, { minHeight: 54, gap: 10, padding: 6, borderRadius: 10,
-          backgroundColor: pressed ? c.wash : undefined }]}>
-        <View style={[styles.center, { width: 36, height: 36, borderRadius: 10, backgroundColor: c.tint }]}>
-          {destinations.creating ? <ActivityIndicator size="small" color={c.accent} /> : <Icon name="add" size={22} color={c.accent} />}
-        </View>
-        <View style={styles.grow}>
-          <Txt style={{ fontSize: 15, fontWeight: '700' }}>{t('Utwórz podnotatkę', 'Create subnote')}</Txt>
-          <Txt muted numberOfLines={1} style={{ fontSize: 13 }}>
-            {query.trim() || t('Nowa notatka z linkiem w bieżącej', 'A new note linked here')}
-          </Txt>
-        </View>
-        <Icon name="chevron-forward" size={16} color={c.dim} />
-      </Pressable>}
     </View>}
     <Animated.View style={{ flex: 1, opacity: progress.interpolate({ inputRange: [0, 0.45, 1], outputRange: [0, 0, 1] }) }}>
     {preview && browsing ? <FlatList key="locations" data={previewLines} keyboardShouldPersistTaps="handled"

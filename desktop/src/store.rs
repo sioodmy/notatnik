@@ -329,7 +329,6 @@ pub enum Effect {
     Addresses,
     Finish,
     Save,
-    CreateSubnote(uuid::Uuid),
     Settings,
     Sync,
     ScanQr,
@@ -378,7 +377,6 @@ pub enum Job {
     Command(Value),
     Save(Note),
     SaveDraft(Note, Box<Note>),
-    CreateSubnote(Note, Box<Note>, uuid::Uuid, String),
     Lock { draft: Option<Note>, saving: bool },
     Import(PathBuf),
     Export(PathBuf),
@@ -686,7 +684,7 @@ impl Store {
     }
 
     fn run(&mut self, effect: Effect, job: Job) -> Result<Reply> {
-        if matches!(effect, Effect::Save | Effect::CreateSubnote(_)) {
+        if effect == Effect::Save {
             self.editor_saved = false;
         }
         let mut fallback = None;
@@ -714,11 +712,6 @@ impl Store {
                 cmd
             }
             Job::SaveDraft(note, base) => note.save_draft(&base),
-            Job::CreateSubnote(note, base, id, title) => {
-                let mut cmd = note.save_draft(&base);
-                cmd["subnote"] = json!({"id": id, "title": title});
-                cmd
-            }
             Job::Lock { draft, saving } => {
                 self.snapshot_rows = SnapshotRows::default();
                 // Focus can be lost while Save/Delete is already in flight. Never replay
@@ -775,7 +768,7 @@ impl Store {
         {
             result = self.execute_with_snapshot_base(note.save_draft(&base))?;
         }
-        if matches!(effect, Effect::Save | Effect::CreateSubnote(_)) {
+        if effect == Effect::Save {
             self.editor_saved = true;
         }
         match effect {

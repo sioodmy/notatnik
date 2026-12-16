@@ -69,6 +69,7 @@ impl Notebook {
         self.home.search_return = home_search;
         self.feed.reader = None;
         self.variable_history = None;
+        self.table_query = None;
         self.variable_picker = None;
         self.delete_target = None;
         self.secret = input("", "", true, w, cx);
@@ -142,8 +143,8 @@ impl Notebook {
                 self.scope = self.selected.is_some();
                 let hint = if self.link_search.is_some() {
                     self.t(
-                        "Znajdź miejsce lub wpisz tytuł…",
-                        "Find a place or enter a title…",
+                        "Znajdź miejsce…",
+                        "Find a place…",
                     )
                 } else {
                     self.t("Szukaj tekstu lub zdjęć…", "Search text or photos…")
@@ -714,49 +715,6 @@ impl Notebook {
                 )
             });
 
-        let create = btn_plain(
-            cx,
-            "create-subnote",
-            row()
-                .w_full()
-                .gap_2()
-                .child(
-                    row()
-                        .size(px(29.))
-                        .justify_center()
-                        .rounded_md()
-                        .bg(c.peach)
-                        .child(icon(I::Plus).size(px(17.)).text_color(c.red)),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.t("Utwórz podnotatkę", "Create subnote")),
-                        )
-                        .child(div().truncate().text_xs().text_color(c.dim).child(
-                            if query_empty {
-                                self.t(
-                                    "Nowa notatka z linkiem w bieżącej",
-                                    "A new note linked here",
-                                )
-                                .to_owned()
-                            } else {
-                                query_text.trim().to_owned()
-                            },
-                        )),
-                )
-                .child(icon(I::ArrowRight).size(px(15.)).text_color(c.dim)),
-            |s, w, cx| s.create_subnote(w, cx),
-        )
-        .h(px(53.))
-        .w_full()
-        .hover(|button| button.bg(c.wash));
-
         col()
             .id("link-search-modal")
             .w(modal_w)
@@ -767,14 +725,6 @@ impl Notebook {
             .border_color(c.line)
             .overflow_hidden()
             .child(top)
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(c.line)
-                    .child(create),
-            )
             .child(row().items_stretch().child(list).child(detail))
             .child(footer)
     }
@@ -1199,6 +1149,7 @@ impl Notebook {
     fn settings_panel(&self, cx: &Cx) -> Div {
         let c = self.colors();
         let mut languages = row().gap_2();
+        let mut scroll_speeds = row().gap_1().flex_wrap();
         let mut sleep = row().gap_1().flex_wrap();
         let mut audio_days = row().gap_1().flex_wrap();
         let mut audio_min = row().gap_1().flex_wrap();
@@ -1216,6 +1167,26 @@ impl Notebook {
                 name,
                 settings.language == language,
                 move |s, _, cx| s.setting("language", json!(language), cx),
+            ));
+        }
+        let scroll_speed = scroll::Scrolling::speed(cx);
+        for (speed, label) in scroll::SPEEDS {
+            scroll_speeds = scroll_speeds.child(self.chip(
+                cx,
+                label,
+                scroll_speed == speed,
+                move |s, _, cx| {
+                    if let Err(error) = scroll::Scrolling::set_speed(speed, cx) {
+                        eprintln!("Could not save scroll speed: {error:#}");
+                        s.message = Some(
+                            s.t(
+                                "Nie udało się zapisać prędkości przewijania.",
+                                "Could not save scroll speed.",
+                            )
+                            .into(),
+                        );
+                    }
+                },
             ));
         }
         for (days, name) in [
@@ -1302,6 +1273,8 @@ impl Notebook {
             )
             .child(self.caption(self.t("Język", "Language")))
             .child(languages)
+            .child(self.caption(self.t("Prędkość przewijania", "Scroll speed")))
+            .child(scroll_speeds)
             .child(self.caption(self.t(
                 "Lokalna, bezstratna kompresja notatek z mediami po dniach bezczynności:",
                 "Losslessly compress notes with media locally after this many idle days:",
@@ -1352,7 +1325,7 @@ impl Notebook {
         self.command(Effect::Settings, cmd, cx);
     }
 
-    pub fn dialog(&self, w: &Window, cx: &Cx, frame: &motion::Frame) -> Div {
+    pub fn dialog(&self, w: &mut Window, cx: &mut Cx, frame: &motion::Frame) -> Div {
         let c = self.colors();
         let overlay = row()
             .absolute()
@@ -1378,6 +1351,10 @@ impl Notebook {
                 surface,
                 false,
             ));
+        }
+        if self.panel == Panel::TableQuery {
+            return overlay.on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.dismiss(w, cx)))
+                .child(dialog_surface(self.query_dialog(w, cx), surface, false));
         }
         if self.panel == Panel::VariablePicker {
             return overlay
@@ -1520,6 +1497,8 @@ impl Notebook {
                 .rounded(px(18.))
                 .shadow_xl()
                 .bg(c.paper)
+                .border_1()
+                .border_color(c.line)
                 .p_6()
                 .max_h(w.viewport_size().height - px(36.))
                 .w(px(width))

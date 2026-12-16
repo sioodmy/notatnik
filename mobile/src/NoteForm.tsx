@@ -5,7 +5,7 @@ import { today } from './dates';
 import { accents, newField, readForm, responseError, validForm, type FormField, type TableForm, type TableSource } from './formData';
 import type { Media } from './model';
 import { kindIcons, TableValue } from './NoteTable';
-import { maxCell, maxLabel, validLabel, type TableRow } from './tableData';
+import { maxCell, maxLabel, normalizeInput, validLabel, validValue, type TableRow } from './tableData';
 import { Action, Button, Field, Icon, Row, Sheet, Txt, styles, useUI } from './ui';
 
 export type SubmitResponse = (source: TableSource, form: TableForm, row: TableRow) => Promise<'saved' | 'draft' | false>;
@@ -39,9 +39,16 @@ function FormCard({ title, form, source, edit, submit }: {
   const store = async () => {
     if (!source || !submit || sending.current) return;
     const cells = Object.fromEntries(fields.flatMap(({ field, column }) => {
-      const value = values[column.id] ?? (field.today && column.kind === 'date' ? today() : '');
+      const value = normalizeInput(column.kind, values[column.id] ?? (field.today && column.kind === 'date' ? today() : ''));
       return value.trim() ? [[column.id, value]] : [];
     }));
+    const invalidNumber = fields.find(({ column }) => column.kind === 'number'
+      && cells[column.id] && !validValue('number', cells[column.id]));
+    if (invalidNumber) {
+      const label = invalidNumber.field.label || invalidNumber.column.title;
+      setMessage({ text: t(`Wpisz poprawną liczbę w polu „${label}”.`, `Enter a valid number in “${label}”.`) });
+      return;
+    }
     const row = { id: requestId.current ?? randomUUID(), cells };
     const error = responseError(source.table, form, row);
     if (error) {

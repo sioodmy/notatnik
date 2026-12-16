@@ -1,3 +1,5 @@
+import { tableSources, type TableSource } from './formData';
+import { querySizes, type TableQuery } from './tableQuery';
 import { faviconUrl, linkLabel, resolvePosition, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
 import { LinearGradient } from 'expo-linear-gradient';
 import { memo, useMemo, useState } from 'react';
@@ -5,7 +7,7 @@ import { Image, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'r
 import { formatDate, today, type Tag } from './dates';
 import { MediaBlock, type ShowStory } from './Media';
 import type { AudioPolicy, Book, Draft, Media, Note } from './model';
-import { parseBlockLine, projectBlock, withoutLinkLabels } from './richText';
+import { parseBlockLine, projectBlock, resolveQueries, withoutLinkLabels } from './richText';
 import { mediaPattern, snippet, type Range } from './text';
 import { socialPreviewSource } from './socialPreviews';
 import { extractTimesForDateRanges, splitTextByTimeMatches } from './timeNlp';
@@ -13,7 +15,8 @@ import { InlineVariable, variableChipArrow, variableChipContent, variableChipExt
 import { projectVariables, type VariableChip } from './variables';
 import { Action, Icon, Txt, styles, noteTypeface, useUI } from './ui';
 
-export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, variables, variableRawLine, selectedVariable, onVariable, onLink, onExpandLink, onResizeNoteLink, isLinkCompact }: {
+export function Paragraph({ line, querySources, onQuery, press, toggle, onDate, compact, selectedTag, variables, variableRawLine, selectedVariable, onVariable, onLink, onExpandLink, onResizeNoteLink, isLinkCompact }: {
+  querySources?: TableSource[]; onQuery?: (query: TableQuery, range: Range) => void;
   onLink?: (link: NoteLink) => void;
   onExpandLink?: (run: number, link: WebLink | FeedLink) => void;
   onResizeNoteLink?: (run: number, link: PositionLink) => void;
@@ -25,7 +28,7 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, v
   const { fontScale } = useWindowDimensions();
   const [width, setWidth] = useState(0);
   const [dateWidths, setDateWidths] = useState<Record<string, number>>({});
-  const parsed = parseBlockLine(line, 'p');
+  const parsed = resolveQueries(parseBlockLine(line, 'p'), querySources ?? [], language);
   if (parsed.type !== 'text') return null;
   const { kind, checked, level, runs } = parsed;
   const done = kind === 'task' && !!checked;
@@ -108,6 +111,14 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, v
       }}>
         {spans.map(span => {
           const key = `${span.runIndex}:${span.start}`;
+          if (span.query) {
+            const q = span.query;
+            return <Text key={key} style={{ ...noteTypeface('700'), fontSize: querySizes[q.size],
+              color: q.highlight ? c.accent : c.ink, backgroundColor: q.highlight ? c.tint : undefined }}
+              onPress={onQuery ? e => { e.stopPropagation(); onQuery(q, { start: span.start, end: span.end }); } : undefined}>
+              {q.highlight && ' '}{span.text}{q.highlight && ' '}
+            </Text>;
+          }
           if (span.link) {
             const link = span.link;
             const pillWidth = dateWidths[`link:${fontScale}:${width}:${linkLabel(link)}`];
@@ -258,8 +269,12 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
 }) {
   const { c, t } = useUI();
   const [bodyHeight, setBodyHeight] = useState(0);
+  const querySources = useMemo(() => note.body.includes('@?{') ? tableSources(note, Array.from(linkedNotes.values()), note.hidden) : undefined, [note, linkedNotes]);
   const cap = 230;
-  const lines = note.body.slice(0, 3000).split('\n', 13);
+  const preview = note.body.slice(0, 3000);
+  const lastQuery = preview.lastIndexOf('@?{');
+  const end = lastQuery > preview.lastIndexOf('}') ? lastQuery : preview.length;
+  const lines = preview.slice(0, end).split('\n', 13);
   const overflow = bodyHeight > cap || lines.length > 12 || note.body.length > 3000;
   return <View style={{ paddingTop: first ? 17 : 25, paddingBottom: 18, borderBottomColor: c.line, borderBottomWidth: StyleSheet.hairlineWidth }}>
     {showBook && <View style={[styles.row, { gap: 6, marginBottom: 5 }]}>
@@ -296,7 +311,7 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
                 onSetAudioPolicy={!book.readOnly && onSetAudioPolicy ? policy => onSetAudioPolicy(media, policy) : undefined}
               /></View>
             : <View key={i}>
-                <Paragraph compact line={line} variables={variables?.[i]} onVariable={onVariable} press={open}
+                <Paragraph compact querySources={querySources} line={line} variables={variables?.[i]} onVariable={onVariable} press={open}
                   toggle={book.readOnly ? undefined : () => toggle(i)} />
                 {block?.type === 'text' && block.runs.map((run, index) => {
                   if (run.type !== 'link' || !('kind' in run.link) || run.link.kind !== 'position' || !run.link.preview) return null;
@@ -319,4 +334,4 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
   </View>;
 }, (prev, next) => prev.note === next.note && prev.book === next.book && prev.first === next.first &&
   prev.showBook === next.showBook && prev.variables === next.variables &&
-  (!next.note.body.includes('-card|') || prev.linkedNotes === next.linkedNotes));
+  (!(next.note.body.includes('-card|') || next.note.body.includes('@?{')) || prev.linkedNotes === next.linkedNotes));

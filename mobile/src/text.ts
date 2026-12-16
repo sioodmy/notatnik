@@ -60,6 +60,7 @@ export function snippet(line: string, language: 'pl' | 'en', agenda = false) {
   const prefix = block.kind === 'task' ? (block.checked ? '✓ ' : '○ ') : '';
   const parts = block.runs.map(run => {
     if (run.type === 'text') return run.text;
+    if (run.type === 'query') return [run.query.prefix, '…', run.query.suffix].filter(Boolean).join(' ');
     if (run.type === 'link') return linkLabel(run.link);
     const { tag } = run;
     const rhythm = tag.rhythm ? `↻ ${tag.rhythm.every}${tag.rhythm.unit}` : '';

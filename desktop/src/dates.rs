@@ -616,6 +616,7 @@ impl Notebook {
             let start = plain.len();
             match run {
                 Run::Text { text, .. } => plain.push_str(&text),
+                Run::Query(_) => plain.push('\u{fffc}'),
                 Run::Link(link) => plain.push_str(&link.pill()),
                 Run::Date(tag) => {
                     plain.push_str(&tag.short_text(lang));

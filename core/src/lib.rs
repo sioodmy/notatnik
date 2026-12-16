@@ -8,6 +8,7 @@ pub mod flashcards;
 mod model;
 pub mod note_links;
 pub mod note_table;
+pub mod table_query;
 pub mod note_widgets;
 pub mod social_preview;
 pub mod pdf;
@@ -130,7 +131,6 @@ enum Command {
         emoji: String,
         body: String,
         media: Vec<Media>,
-        subnote: Option<note_links::SubnoteDraft>,
     },
     SaveRoutine {
         id: Option<Id>,
@@ -761,6 +761,10 @@ impl Engine {
     }
 
     pub fn execute(&mut self, command: Value) -> Result<Value> {
+        ensure!(
+            command["op"] != "saveNote" || command["subnote"].is_null(),
+            "Subnote creation is no longer supported"
+        );
         let base = command
             .get("snapshotBase")
             .map(|v| v.as_str().and_then(|v| Id::parse_str(v).ok()));
@@ -971,16 +975,7 @@ impl Engine {
                 emoji,
                 body,
                 media,
-                subnote,
             } => {
-                if let Some(subnote) = &subnote {
-                    ensure!(
-                        !subnote.id.is_nil() && !next.books.iter().any(|book| {
-                            book.id == subnote.id || book.data.notes.iter().any(|entry| entry.id == subnote.id)
-                        }),
-                        "A note with this ID already exists"
-                    );
-                }
                 let b = Arc::make_mut(&mut next).book_mut(book_id)?;
                 b.writable()?;
                 let mut media = if inherit_media {
@@ -1019,7 +1014,6 @@ impl Engine {
                 }
                 let now = variable_clock(b);
                 let mut content = Content { title, emoji, body, media, variable_times: Vec::new() };
-                let mut private = false;
                 if let Some(id) = id {
                     let entry = b
                         .data
@@ -1029,7 +1023,7 @@ impl Engine {
                         .context("Note not found in this notebook")?;
                     let key = self.keys.get(&book_id);
                     let revision = revision.context("Missing revision")?;
-                    private = entry.hidden() || was_hidden;
+                    let private = entry.hidden() || was_hidden;
                     ensure!(!private || key.is_some(), "Unlock the notebook first");
                     let current = entry.read(key)?.context("Unlock the notebook first")?;
                     content.variable_times = variables::retime(
@@ -1077,22 +1071,6 @@ impl Engine {
                     content.variable_times = variables::retime(&content.body, &[], now);
                     b.data.notes.push(Entry::write(id, Arc::new(content), None)?);
                     created = Some(id);
-                }
-                if let Some(subnote) = subnote {
-                    let parent = created.or(id).and_then(|id| b.data.notes.iter().find(|entry| entry.id == id))
-                        .context("Parent note not found")?;
-                    let key = self.keys.get(&book_id);
-                    let parent = parent.read(key)?.context("Unlock the notebook first")?;
-                    ensure!(note_links::subnote_line(&parent.body, &subnote.id.to_string()).is_some(),
-                        "The parent must contain a link to the subnote");
-                    let child = Content {
-                        title: subnote.title,
-                        emoji: String::new(),
-                        body: String::new(),
-                        variable_times: Vec::new(),
-                        media: Vec::new(),
-                    };
-                    b.data.notes.push(Entry::write(subnote.id, Arc::new(child), key.filter(|_| private))?);
                 }
             }
             Move { id, direction } => {

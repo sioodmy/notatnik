@@ -74,70 +74,18 @@ fn dense_search_keeps_the_best_matches_and_their_source_lines() -> Result<()> {
 }
 
 #[test]
-fn subnotes_save_with_the_parent_and_inherit_its_privacy() -> Result<()> {
+fn legacy_subnote_creation_cannot_save_a_dangling_link() -> Result<()> {
     let dir = tempdir()?;
     let mut engine = Engine::open(dir.path())?;
     let book = first(&mut engine);
-    let child_id = Id::new_v4();
-    let body = format!("Plan\n@^<subnote-card|{child_id}|0||Rozdział>");
-    let mut command = json!({
-        "op":"saveNote", "bookId":book, "title":"Rodzic", "body":body, "emoji":"", "media":[],
-        "subnote":{"id":child_id, "title":"Rozdział"}
-    });
-
-    let mut broken = command.clone();
-    broken["body"] = json!("Brak linku");
-    assert!(engine.execute(broken).is_err());
-    assert!(
-        snapshot(&mut engine)["notes"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-
-    let created = run(&mut engine, command.clone());
-    let child = created["notes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|note| note["id"] == json!(child_id))
-        .unwrap();
-    assert_eq!(child["title"], "Rozdział");
-    assert_eq!(child["bookId"], book);
-    assert_eq!(child["hidden"], false);
-    assert!(engine.execute(command.clone()).is_err());
-    assert_eq!(snapshot(&mut engine)["notes"].as_array().unwrap().len(), 2);
-
-    let unlock = json!({"op":"unlock", "bookId":book, "password":"test-private-subnotes"});
-    run(&mut engine, unlock.clone());
-    run(
-        &mut engine,
-        json!({
-            "op":"protect", "id":child_id, "revision":child["revision"], "hidden":true
-        }),
-    );
-    let protected = run(&mut engine, unlock.clone());
-    let child = protected["notes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|note| note["id"] == json!(child_id))
-        .unwrap();
-    let grandchild_id = Id::new_v4();
-    command = update(child, &format!("@^<subnote|{grandchild_id}|0||Szczegóły>"));
-    command["subnote"] = json!({"id":grandchild_id, "title":"Szczegóły"});
-    let nested = run(&mut engine, command);
-    assert!(
-        nested["notes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|note| { note["id"] == json!(grandchild_id) && note["hidden"] == true })
-    );
-    let locked = run(&mut engine, json!({"op":"lock", "bookId":book}));
-    assert_eq!(locked["notes"].as_array().unwrap().len(), 1);
-    let unlocked = run(&mut engine, unlock);
-    assert_eq!(unlocked["notes"].as_array().unwrap().len(), 3);
+    let id = Id::new_v4();
+    let result = engine.execute(json!({
+        "op": "saveNote", "bookId": book, "title": "Plan", "emoji": "", "media": [],
+        "body": format!("@^<subnote|{id}|0||Rozdział>"),
+        "subnote": {"id": id, "title": "Rozdział"}
+    }));
+    assert!(result.is_err());
+    assert!(snapshot(&mut engine)["notes"].as_array().unwrap().is_empty());
     Ok(())
 }
 
@@ -1690,7 +1638,8 @@ fn table_form_appends_to_the_linked_note_and_validates_the_latest_schema() -> Re
         "columns": [
             {"id":"day","title":"Date","kind":"date"},
             {"id":"mood","title":"Mood","kind":"rating"},
-            {"id":"status","title":"Status","kind":"status","options":["Rested"]}
+            {"id":"status","title":"Status","kind":"status","options":["Rested"]},
+            {"id":"cost","title":"Cost","kind":"number","summary":"sum"}
         ],
         "rows": []
     });
@@ -1700,27 +1649,54 @@ fn table_form_appends_to_the_linked_note_and_validates_the_latest_schema() -> Re
     }))["createdId"].clone();
     let form = json!({
         "table":"mood-table","description":"How was your day?","button":"Log mood","accent":"purple",
-        "fields":[{"column":"mood","label":"How do you feel?","required":true},{"column":"day","today":true},{"column":"status"}]
+        "fields":[{"column":"mood","label":"How do you feel?","required":true},{"column":"day","today":true},{"column":"status"},{"column":"cost"}]
     });
     let source = run(&mut engine, json!({
         "op":"saveNote","bookId":book,"title":"Journal","body":"!{mood-form}","emoji":"",
         "media":[{"id":"mood-form","kind":"form","title":"Mood check-in","text":form.to_string(),"files":[]}]
     }))["createdId"].clone();
     let response = json!({"op":"submitTableForm","bookId":book,"sourceNoteId":source,"targetNoteId":target,"form":form,
-        "row":{"id":"first-response","cells":{"mood":"2.5","day":"2028-02-29","status":"Rested"}}});
+        "row":{"id":"first-response","cells":{"mood":"2.5","day":"2028-02-29","status":"Rested","cost":"-12.50"}}});
     let saved = run(&mut engine, response.clone());
     let saved_target = saved["notes"].as_array().unwrap().iter().find(|note| note["id"] == target).unwrap();
     let retry = run(&mut engine, response.clone());
     let retry_target = retry["notes"].as_array().unwrap().iter().find(|note| note["id"] == target).unwrap();
     assert_eq!(saved_target["revision"], retry_target["revision"]);
     assert_eq!(retry_target["body"], "Private journal data\n!{mood-table}");
-    let stored = crate::note_table::Table::parse(retry_target["media"][0]["text"].as_str().unwrap()).unwrap();
+    let mut stored = crate::note_table::Table::parse(retry_target["media"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(stored.rows.len(), 1);
     assert_eq!(stored.rows[0].cells["mood"], "2.5");
+    assert_eq!(stored.rows[0].cells["cost"], "-12.50");
+    let cost_summary = stored.columns.iter().find(|column| column.id == "cost").unwrap();
+    assert_eq!(
+        cost_summary.summary.unwrap().calculate(cost_summary, &stored.rows).as_deref(),
+        Some("-12.50")
+    );
+    let kind = crate::note_table::Kind::Number;
+    let input = kind.normalize_input(" 12345678901234567890,50 ");
+    stored.set_cell("first-response", "cost", input.into_owned());
+    assert_eq!(stored.rows[0].cells["cost"], "12345678901234567890.50");
+    stored.set_cell("first-response", "cost", "0".into());
+    stored.set_cell("first-response", "cost", "1.2.3".into());
+    assert_eq!(stored.rows[0].cells["cost"], "0");
+    let mut cost = stored.columns.iter().find(|column| column.id == "cost").unwrap().clone();
+    cost.kind = crate::note_table::Kind::Text;
+    assert!(stored.replace_column(cost.clone()));
+    stored.set_cell("first-response", "cost", "15,25".into());
+    cost.kind = kind;
+    assert!(stored.replace_column(cost.clone()));
+    assert_eq!(stored.rows[0].cells["cost"], "15.25");
+    cost.kind = crate::note_table::Kind::Text;
+    assert!(stored.replace_column(cost.clone()));
+    stored.set_cell("first-response", "cost", "unpaid".into());
+    cost.kind = kind;
+    assert!(!stored.replace_column(cost));
+    assert_eq!(stored.rows[0].cells["cost"], "unpaid");
+
 
     let mut rejected = response.clone();
     rejected["row"]["id"] = json!("next-response");
-    for (column, bad) in [("mood", "2.25"), ("day", "2027-02-29"), ("status", "Removed option")] {
+    for (column, bad) in [("mood", "2.25"), ("day", "2027-02-29"), ("status", "Removed option"), ("cost", "not a number"), ("cost", "12,5")] {
         let mut invalid = rejected.clone();
         invalid["row"]["cells"][column] = json!(bad);
         assert!(engine.execute(invalid).is_err());
@@ -1732,4 +1708,41 @@ fn table_form_appends_to_the_linked_note_and_validates_the_latest_schema() -> Re
     wrong_book["bookId"] = other_book;
     assert!(engine.execute(wrong_book).is_err());
     Ok(())
+}
+
+#[test]
+fn table_summaries_keep_decimal_precision_and_use_only_the_given_rows() {
+    use crate::note_table::{Kind, Summary, Table};
+
+    let mut table = Table::parse(&json!({
+        "columns": [
+            {"id":"cost","title":"Cost","kind":"number","summary":"sum"},
+            {"id":"mood","title":"Mood","kind":"rating","summary":"average"}
+        ],
+        "rows": [
+            {"id":"first","cells":{"cost":"9007199254740993.10","mood":"2.5"}},
+            {"id":"second","cells":{"cost":"-9007199254740993.09","mood":"4"}},
+            {"id":"blank","cells":{}},
+            {"id":"zero","cells":{"cost":"0"}}
+        ]
+    }).to_string()).unwrap();
+
+    let cost = &table.columns[0];
+    let mood = &table.columns[1];
+    assert_eq!(Summary::Sum.calculate(cost, &table.rows).as_deref(), Some("0.01"));
+    assert_eq!(Summary::Count.calculate(cost, &table.rows).as_deref(), Some("3"));
+    assert_eq!(Summary::Min.calculate(cost, &table.rows).as_deref(), Some("-9007199254740993.09"));
+    assert_eq!(Summary::Max.calculate(cost, &table.rows).as_deref(), Some("9007199254740993.10"));
+    assert_eq!(Summary::Sum.calculate(cost, &table.rows[..1]).as_deref(), Some("9007199254740993.10"));
+    assert_eq!(Summary::Average.calculate(mood, &table.rows).as_deref(), Some("3.25"));
+    assert_eq!(Summary::Average.calculate(mood, &table.rows[2..]), None);
+    assert_eq!(Summary::Count.calculate(mood, &table.rows[2..]).as_deref(), Some("0"));
+    let mut renamed = cost.clone();
+    renamed.title = "Expenses".into();
+    renamed.summary = None;
+    assert!(table.replace_column(renamed.clone()));
+    assert_eq!(table.columns[0].summary, Some(Summary::Sum));
+    renamed.kind = Kind::Text;
+    assert!(table.replace_column(renamed));
+    assert_eq!(table.columns[0].summary, None);
 }

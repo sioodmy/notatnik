@@ -3,11 +3,13 @@ import { Canvas, editableScene } from './Canvas';
 import { Kanban } from './Kanban';
 import { canvasIds, readBoard, type Board } from './kanbanData';
 import { Buffer } from 'buffer';
+import { QueryPicker } from './QueryPicker';
+import { querySizes, type TableQuery } from './tableQuery';
 import { FormEditor, NoteForm, type SubmitResponse } from './NoteForm';
 import { newForm, readForm, responseError, tableSources, type TableForm, type TableSource } from './formData';
 import { NoteTable, TableEditor, type TableChange, type TableEdit } from './NoteTable';
 import { maxBytes as maxTableBytes, readTable, validTable, type Table } from './tableData';
-import { draftSearchId, feedLink, linkLabel, linkMarkup, positionLink, resolvePosition, subnoteLine, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
+import { draftSearchId, feedLink, linkLabel, linkMarkup, positionLink, resolvePosition, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
 import { SocialPreview } from './SocialPreview';
 import { socialPreviewSource } from './socialPreviews';
 import { FlashcardEditor, Flashcards, type DeckChange, type DeckEdit } from './Flashcards';
@@ -25,6 +27,7 @@ import {
   FlatList,
   Keyboard,
   Linking,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -63,22 +66,26 @@ import {
   formatDatePill,
   headingLevel,
   hiddenBlocks,
+  toggleParents,
   mapRawColumnToVisible,
   marksAtSelection,
   newBlockId,
+  moveWidget,
   normalizeRuns,
   parseBlockLine,
   parseDocument,
   projectBlock,
   withoutLinkLabels,
+  resolveQueries,
   revealBlock,
   replaceBlockWithSplit,
   serializeBlock,
-  serializeDocument,
   shiftBlockDepth,
+  splitRunsAt,
   splitBlockOnEnter,
+  swapWidgets,
   toggleBlockKind,
-  toggleDisclosureStyle,
+  toggleDisclosure as applyDisclosure,
   toggleInlineMark,
   type Mark,
   type Marks,
@@ -99,7 +106,6 @@ export type Session = {
   line?: number;
   column?: number;
   variableColumn?: number;
-  focusTitle?: boolean;
 };
 
 type PreviewLink = WebLink | FeedLink | PositionLink;
@@ -114,6 +120,7 @@ type Tool =
   | { type: 'album'; album?: Media; target: BlockTarget }
   | { type: 'canvas'; target?: BlockTarget; card?: string; media?: Media; scene: NonNullable<ReturnType<typeof editableScene>> }
   | { type: 'emoji' }
+  | { type: 'query'; target: BlockTarget; query?: TableQuery }
   | { type: 'variable'; names: string[] }
   | { type: 'variablePicker'; target?: BlockTarget; resumeEditing: boolean };
 
@@ -160,6 +167,7 @@ type BlockRowProps = {
   onCheckRoutine: (id: string, itemId: string, day: string, checked: boolean) => void;
   onOpenTable: (id: string) => void;
   onEditForm: (id: string) => void;
+  onQuery?: (target: BlockTarget, query: TableQuery) => void;
   formSources?: TableSource[];
   submitResponse?: SubmitResponse;
   onEditTable: (id: string, edit: TableEdit) => void;
@@ -168,6 +176,7 @@ type BlockRowProps = {
   onRemoveMedia?: (media: Media) => void;
   onConvertAudioToText?: (media: Media, plain?: boolean) => void;
   onSetAudioPolicy?: (media: Media, policy: AudioPolicy | null) => void;
+  onWidgetGesture?: (mediaId: string, pageY: number, phase: 'start' | 'move' | 'end' | 'cancel') => void;
 };
 
 const BlockRow = memo(function BlockRow({
@@ -212,6 +221,7 @@ const BlockRow = memo(function BlockRow({
   onOpenTable,
   onEditForm,
   formSources,
+  onQuery,
   submitResponse,
   onEditTable,
   onChangeTable,
@@ -219,9 +229,21 @@ const BlockRow = memo(function BlockRow({
   onRemoveMedia,
   onConvertAudioToText,
   onSetAudioPolicy,
+  onWidgetGesture,
 }: BlockRowProps) {
   const { c, t, language } = useUI();
   const lastHeightRef = useRef(0);
+  const widgetGesture = useRef(onWidgetGesture);
+  widgetGesture.current = onWidgetGesture;
+  const mediaId = block.type === 'media' ? block.mediaId : '';
+  const widgetPan = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onPanResponderTerminationRequest: () => false,
+    onPanResponderGrant: event => widgetGesture.current?.(mediaId, event.nativeEvent.pageY, 'start'),
+    onPanResponderMove: event => widgetGesture.current?.(mediaId, event.nativeEvent.pageY, 'move'),
+    onPanResponderRelease: () => widgetGesture.current?.(mediaId, 0, 'end'),
+    onPanResponderTerminate: () => widgetGesture.current?.(mediaId, 0, 'cancel'),
+  }), [mediaId]);
   const projection = useMemo(() => block.type === 'text' ? projectBlock(block.runs, language) : undefined, [block, language]);
   const detectedDates = useDateSuggestions(readOnly ? undefined : projection);
   const variableRanges = useMemo(() => projection
@@ -243,6 +265,13 @@ const BlockRow = memo(function BlockRow({
         ref={node => registerRow(block.id, node)}
         onLayout={onRowLayout}
         style={{ marginVertical: 9, backgroundColor: highlighted ? c.tint : undefined, borderRadius: 14 }}>
+        <View style={[styles.row, { alignItems: 'flex-start' }]}>
+        {!readOnly && onWidgetGesture && <View accessibilityRole="button"
+          accessibilityLabel={t('Przenieś widget', 'Move widget')} {...widgetPan.panHandlers}
+          style={[styles.center, { width: 28, height: 36 }]}>
+          <Icon name="reorder-three" size={18} color={c.dim} />
+        </View>}
+        <View style={styles.grow}>
         {routine ? <RoutineCard routine={routine} day={today()}
           edit={readOnly ? undefined : () => onEditRoutine(media.id)}
           check={readOnly ? undefined : (itemId, day, checked) => onCheckRoutine(media.id, itemId, day, checked)} /> : media.kind === 'flashcards' ? <Flashcards media={media}
@@ -270,11 +299,13 @@ const BlockRow = memo(function BlockRow({
             )}
           </View>
         )}
+        </View>
+        </View>
       </View>
     );
   }
 
-  if (readOnly || (!focused && (variables?.length || block.runs.some(run => run.type === 'link')))) {
+  if (readOnly || (!focused && (variables?.length || block.runs.some(run => run.type === 'link' || run.type === 'query')))) {
     return (
       <View
         ref={node => registerRow(block.id, node)}
@@ -282,6 +313,8 @@ const BlockRow = memo(function BlockRow({
         style={{ backgroundColor: highlighted ? c.tint : undefined, borderRadius: 6, marginVertical: 2 }}>
         <Paragraph
           line={serializeBlock(block)}
+          querySources={formSources}
+          onQuery={onQuery ? (q, selection) => onQuery({ blockId: block.id, selection }, q) : undefined}
           variables={variables}
           variableRawLine={variableRawLine}
           selectedVariable={selectedVariable}
@@ -419,10 +452,10 @@ const BlockRow = memo(function BlockRow({
                   <Text
                     key={`${span.runIndex}:${span.start}`}
                     style={{
-                      backgroundColor: selectedDateStart === span.start ? c.button : c.tint,
-                      color: selectedDateStart === span.start ? c.onButton : c.accent,
-                      fontSize: isHeading ? 17 : 15,
-                      ...noteTypeface('600'),
+                      backgroundColor: span.query && !span.query.highlight ? undefined : selectedDateStart === span.start ? c.button : c.tint,
+                      color: span.query && !span.query.highlight ? c.ink : selectedDateStart === span.start ? c.onButton : c.accent,
+                      fontSize: span.query ? querySizes[span.query.size] : isHeading ? 17 : 15,
+                      ...noteTypeface(span.query ? '700' : '600'),
                     }}>
                     {span.text}
                   </Text>
@@ -465,16 +498,24 @@ const BlockRow = memo(function BlockRow({
   );
 });
 
-export function Editor({ remote, acknowledge, session, book, notes, otherBytes, change, mutate, close, openSubnote, showStory, savedVariables }: {
+export function Editor({ remote, acknowledge, session, book, notes, otherBytes, change, mutate, close, showStory, savedVariables }: {
   remote?: Note; acknowledge: (sent: Session, remote: Note) => void;
   session: Session; book: Book; notes: Note[]; otherBytes: number; change: (draft: Draft) => void; mutate: Mutate; close: (saved?: string, target?: VariableChange | { noteId: string; line: number }) => void; showStory: ShowStory; savedVariables?: VariableBook;
-  openSubnote: (note: Note) => void;
 }) {
   const { t, c, language } = useUI();
   const { select } = useContext(Playback);
   const { draft, original } = session;
 
-  const [blocks, setBlocks] = useState<RichBlock[]>(() => parseDocument(draft.body));
+  const [tool, setTool] = useState<Tool>();
+  const [rawBlocks, setBlocks] = useState<RichBlock[]>(() => parseDocument(draft.body));
+  const hasQueries = draft.body.includes('@?{');
+  const needTables = tool?.type === 'query' || hasQueries || draft.media.some(item => item.kind === 'form');
+  const placements = useMemo(() => needTables ? draft.body.split('\n').filter(l => l.trimStart().startsWith('!{')).join('\n') : '', [needTables, draft.body]);
+  const formSources = useMemo(() => needTables
+    ? tableSources({ ...draft, body: placements }, notes, !!original?.hidden) : [],
+    [needTables, placements, draft.bookId, draft.id, draft.title, draft.media, notes, original?.hidden]);
+  const blocks = useMemo(() => hasQueries ? rawBlocks.map(b => resolveQueries(b, formSources, language)) : rawBlocks,
+    [rawBlocks, hasQueries, formSources, language]);
   const [previewOverrides, setPreviewOverrides] = useState<Record<string, boolean>>({});
   const blocksRef = useRef<RichBlock[]>(blocks);
   blocksRef.current = blocks;
@@ -526,10 +567,11 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const [syncGens, setSyncGens] = useState<Record<string, number>>({});
   const keyboardHeight = useKeyboardState(state => state.height);
   const keyboardVisible = keyboardHeight > 0;
-  const [editing, setEditing] = useState((!original || !!session.focusTitle) && !book.readOnly);
+  const [editing, setEditing] = useState(!original && !book.readOnly);
   const [contentsOpen, setContentsOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const hidden = useMemo(() => collapsed.size ? hiddenBlocks(blocks, collapsed) : [], [blocks, collapsed]);
+  const parents = useMemo(() => toggleParents(blocks), [blocks]);
   const visibleRows = useMemo(() => {
     const rows: { block: RichBlock; index: number }[] = [];
     blocks.forEach((block, index) => {
@@ -539,7 +581,6 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   }, [blocks, hidden]);
   const titleInputRef = useRef<TextInput>(null);
 
-  const [tool, setTool] = useState<Tool>();
   const [insertOpen, setInsertOpen] = useState(false);
   const [linkTarget, setLinkTarget] = useState<BlockTarget>();
   const [boardId, setBoardId] = useState<string>();
@@ -571,7 +612,6 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const rawVariableLines = useMemo(() => hasVariableLines ? draft.body.split('\n') : [], [draft.body, hasVariableLines]);
   const pendingVariableJump = useRef<VariableChange | { noteId: string; line: number } | undefined>(undefined);
   const [saving, setSaving] = useState(false);
-  const creatingSubnote = useRef(false);
   const [finishPending, setFinishPending] = useState(false);
   const [saveError, setSaveError] = useState(false);
   const [highlight, setHighlight] = useState(session.line);
@@ -607,14 +647,6 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const latest = useRef(session);
   latest.current = session;
   const notesById = useMemo(() => new Map(notes.filter(note => note.bookId === book.id).map(note => [note.id, note])), [notes, book.id]);
-  const parent = useMemo(() => {
-    if (!original) return;
-    for (const note of notesById.values()) {
-      if (note.id === original.id || !original.hidden && note.hidden) continue;
-      const line = subnoteLine(note.body, original.id);
-      if (line !== undefined) return { note, line };
-    }
-  }, [notesById, original]);
   const live = !!original && book.connected;
 
   const transcribeSavedRecordings = useCallback((note: Note) => {
@@ -632,7 +664,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   }, [live, dirty, remote, original, draft, session, acknowledge]);
 
   useEffect(() => {
-    if (!live || !dirty || saving || book.readOnly || saveError || linkTarget) return;
+    if (!live || !dirty || saving || book.readOnly || saveError) return;
     const timer = setInterval(() => {
       if (writing.current) return;
       const sent = latest.current;
@@ -646,7 +678,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       })().finally(() => { writing.current = undefined; });
     }, 700);
     return () => clearInterval(timer);
-  }, [live, dirty, saving, book.readOnly, saveError, linkTarget, mutate, acknowledge, transcribeSavedRecordings]);
+  }, [live, dirty, saving, book.readOnly, saveError, mutate, acknowledge, transcribeSavedRecordings]);
 
   const patch = useCallback((fields: Partial<Draft>) => {
     if (book.readOnly || saving) return;
@@ -775,6 +807,72 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     if (node) rowRefs.current.set(id, node);
     else rowRefs.current.delete(id);
   }, []);
+
+  type WidgetHint = { index: number; swap: boolean };
+  const [widgetDrag, setWidgetDrag] = useState<{ mediaId: string; hint: WidgetHint | null } | null>(null);
+  const widgetDragRef = useRef(widgetDrag);
+  widgetDragRef.current = widgetDrag;
+  const visibleRowsRef = useRef(visibleRows);
+  visibleRowsRef.current = visibleRows;
+  const dragBoxes = useRef<{ index: number; top: number; bottom: number; mediaId?: string }[]>([]);
+  const refreshDragBoxes = useCallback(() => {
+    const found: typeof dragBoxes.current = [];
+    let pending = 0;
+    for (const row of visibleRowsRef.current) {
+      const node = rowRefs.current.get(row.block.id);
+      if (!node) continue;
+      pending += 1;
+      const index = row.index;
+      const mediaId = row.block.type === 'media' ? row.block.mediaId : undefined;
+      node.measureInWindow((_x, y, _w, h) => {
+        found.push({ index, top: y, bottom: y + Math.max(h, 1), mediaId });
+        pending -= 1;
+        if (pending === 0) dragBoxes.current = found;
+      });
+    }
+  }, []);
+  const onWidgetGesture = useCallback((mediaId: string, pageY: number, phase: 'start' | 'move' | 'end' | 'cancel') => {
+    if (phase === 'cancel') {
+      setWidgetDrag(null);
+      return;
+    }
+    if (phase === 'start') {
+      refreshDragBoxes();
+      setWidgetDrag({ mediaId, hint: null });
+      return;
+    }
+    if (phase === 'move') {
+      refreshDragBoxes();
+      const ordered = [...dragBoxes.current].sort((a, b) => a.top - b.top);
+      const hit = ordered.find(box => pageY >= box.top && pageY < box.bottom);
+      const hint: WidgetHint | null = hit && hit.mediaId !== mediaId
+        ? { index: hit.index, swap: !!hit.mediaId }
+        : !hit && ordered.length > 0 && pageY >= ordered[ordered.length - 1].bottom
+          ? { index: blocksRef.current.length, swap: false }
+          : null;
+      const current = widgetDragRef.current;
+      if (current?.mediaId === mediaId && current.hint?.index === hint?.index && current.hint?.swap === hint?.swap) return;
+      setWidgetDrag({ mediaId, hint });
+      const container = listContainerRef.current;
+      container?.measureInWindow((_x, top, _w, height) => {
+        if (pageY < top + 56) {
+          scroll.current?.scrollToOffset({ offset: Math.max(0, scrollOffsetRef.current - 28), animated: false });
+        } else if (pageY > top + height - 72) {
+          scroll.current?.scrollToOffset({ offset: scrollOffsetRef.current + 28, animated: false });
+        }
+      });
+      return;
+    }
+    const hint = widgetDragRef.current?.mediaId === mediaId ? widgetDragRef.current.hint : null;
+    setWidgetDrag(null);
+    if (!hint) return;
+    const current = blocksRef.current;
+    const target = current[hint.index];
+    const next = hint.swap && target?.type === 'media'
+      ? swapWidgets(current, mediaId, target.mediaId)
+      : moveWidget(current, mediaId, hint.index);
+    if (next !== current) commitBlocks(next);
+  }, [commitBlocks, refreshDragBoxes]);
 
   const bumpSyncGen = useCallback((id: string) => {
     setSyncGens(prev => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
@@ -1014,7 +1112,6 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   };
 
   const closeLinkSearch = () => {
-    if (creatingSubnote.current) return;
     if (linkTarget) focusBlock(linkTarget.blockId, linkTarget.selection.start, linkTarget.selection.end);
     setLinkTarget(undefined);
   };
@@ -1039,38 +1136,6 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     commitBlocks(blocksRef.current.map(item => item.id === block.id ? block : item));
     bumpSyncGen(block.id);
     focusBlock(block.id, caretOffset);
-  };
-
-  const createSubnote = async (value: string, preview: boolean) => {
-    if (!linkTarget || readOnly || creatingSubnote.current) return;
-    creatingSubnote.current = true;
-    setSaving(true);
-    try {
-      await writing.current;
-      const current = blocksRef.current;
-      const source = current.find(block => block.id === linkTarget.blockId);
-      if (source?.type !== 'text') {
-        setLinkTarget(undefined);
-        Alert.alert(t('Wybierz ponownie miejsce na link', 'Choose the link location again'));
-        return;
-      }
-      const id = randomUUID();
-      const title = Array.from(value.trim().replace(/\s+/gu, ' ')).slice(0, 200).join('');
-      const link = { ...positionLink(id, 0, '', title || t('Podnotatka', 'Subnote')), subnote: true, preview };
-      const { block } = applyNoteLink(source, caret(linkTarget.selection.end), link, language);
-      const body = serializeDocument(current.map(item => item === source ? block : item));
-      const sent = latest.current;
-      const result = await mutate(saveCommand({ ...sent.draft, body }, sent.original, { id, title }));
-      const child = result?.notes.find(note => note.id === id);
-      if (child) {
-        const parent = result?.notes.find(note => note.id === (result.createdId ?? sent.draft.id));
-        if (parent) transcribeSavedRecordings(parent);
-        openSubnote(child);
-      }
-    } finally {
-      creatingSubnote.current = false;
-      setSaving(false);
-    }
   };
 
   const activeMarks = useMemo(() => {
@@ -1140,7 +1205,9 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const block = currentBlocks[index];
     if (block.type !== 'text') return;
 
-    const updated = kind === 'disclosure' ? toggleDisclosureStyle(block) : toggleBlockKind(block, kind, level);
+    const nextBlocks = kind === 'disclosure'
+      ? applyDisclosure(currentBlocks, index)
+      : currentBlocks.map((item, itemIndex) => itemIndex === index ? toggleBlockKind(block, kind, level) : item);
     if (collapsed.has(block.id)) {
       setCollapsed(previous => {
         const next = new Set(previous);
@@ -1148,8 +1215,6 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
         return next;
       });
     }
-    const nextBlocks = [...currentBlocks];
-    nextBlocks[index] = updated;
     commitBlocks(nextBlocks);
     if (focusedBlockIdRef.current !== block.id) {
       focusBlock(block.id, target.selection.start, target.selection.end);
@@ -1226,7 +1291,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const index = currentBlocks.findIndex(b => b.id === target.blockId);
     const insertAt = index === -1 ? currentBlocks.length : index + 1;
     const parent = currentBlocks[index];
-    const depth = (parent?.depth ?? 0) + (parent?.type === 'text' && parent.kind === 'bullet' && parent.disclosure ? 1 : 0);
+    const depth = (parent?.depth ?? 0) + (parent?.type === 'text' && parent.disclosure ? 1 : 0);
     const mediaBlock: MediaDocBlock = { id: newBlockId(), type: 'media', mediaId: media.id, depth };
     const nextBlocks = [...currentBlocks];
     nextBlocks.splice(insertAt, 0, mediaBlock);
@@ -1361,8 +1426,6 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     return true;
   }, [patch, readOnly, t]);
 
-  const formSources = useMemo(() => draft.media.some(item => item.kind === 'form')
-    ? tableSources(draft, notes, !!original?.hidden) : [], [draft, notes, original?.hidden]);
   const editForm = useCallback((id: string) => {
     endEdit();
     setFormEdit(id);
@@ -1725,6 +1788,21 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     focusBlock(activeVariableBlock.id, completion.start + replacement.length);
   };
 
+  const editQuery = useCallback((target: BlockTarget, query: TableQuery) => openTool({ type: 'query', target, query }), [openTool]);
+  const applyQuery = (query: TableQuery) => {
+    if (tool?.type !== 'query' || readOnly) return;
+    const { blockId, selection } = tool.target;
+    const block = blocksRef.current.find(b => b.id === blockId);
+    if (block?.type !== 'text') return;
+    const [left] = splitRunsAt(block.runs, selection.start, language);
+    const [, right] = splitRunsAt(block.runs, selection.end, language);
+    const runs = normalizeRuns([...left, { type: 'query', query }, ...right]);
+    commitBlocks(blocksRef.current.map(b => b === block ? { ...block, runs } : b));
+    bumpSyncGen(blockId);
+    closeTool();
+    endEdit();
+  };
+
   const chooseVariable = () => {
     const target = blocksRef.current.some(block => block.type === 'text') ? getActiveTarget() : undefined;
     openTool({ type: 'variablePicker', target, resumeEditing: editing && !!focusedBlockIdRef.current });
@@ -1867,9 +1945,10 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     return mapRawColumnToVisible(rawLine, session.column, language);
   }, [highlight, session.column, draft.body, language]);
 
-  const insertMenu = insertOpen ? (<View style={{ position: 'absolute', right: editing ? 14 : undefined, left: editing ? undefined : pageInset, bottom: editing ? 2 : 65, width: 166, padding: 5,
+  const insertMenu = insertOpen ? (<View style={{ position: 'absolute', right: editing ? 14 : undefined, left: editing ? undefined : pageInset, bottom: editing ? 2 : 65, maxHeight: editing ? '98%' : '84%', width: 180, padding: 5,
           borderRadius: 16, backgroundColor: c.sheet, borderWidth: StyleSheet.hairlineWidth, borderColor: c.line,
           elevation: 8, shadowColor: '#000', shadowOpacity: 0.12, shadowRadius: 14, shadowOffset: { width: 0, height: 5 } }}>
+          <ScrollView keyboardShouldPersistTaps="always">
           {([
             ['code-slash-outline', t('Zmienna', 'Variable'), chooseVariable],
             ['images-outline', t('Zdjęcia', 'Photos'), () => openTool({ type: 'album', target: getActiveTarget() })],
@@ -1877,6 +1956,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
             ['pencil-outline', 'Canvas', () => openCanvas()],
             ['grid-outline', 'Kanban', addBoard],
             ['list-outline', t('Tabela', 'Table'), addTable],
+            ['calculator-outline', t('Dane z tabeli', 'Table data'), () => openTool({ type: 'query', target: getActiveTarget() })],
             ['clipboard-outline', t('Formularz', 'Form'), addForm],
             ['layers-outline', t('Fiszki', 'Flashcards'), addDeck],
             ['checkbox-outline', t('Rutyna', 'Routine'), addRoutine],
@@ -1890,18 +1970,18 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
                 : <Icon name={icon} size={18} color={c.dim} />}
               <Txt style={{ fontSize: 14, fontWeight: '600', color: action === chooseVariable ? c.accent : c.ink }}>{label}</Txt>
             </Pressable>)}
+          </ScrollView>
         </View>) : null;
 
   return (
     <>
     <Layer keyboard={!tool && !tableEdit && !fullTable && !formEdit && !deckEdit && !routineEdit} tabletMaxWidth={900}>
       <View style={styles.top}>
-        <Action icon="chevron-back" label={parent ? t('Wróć do notatki nadrzędnej', 'Back to parent note') : t('Wróć', 'Back')}
-          onPress={() => parent ? followLink(positionLink(parent.note.id, parent.line, parent.note.body.split('\n')[parent.line - 1] ?? '', parent.note.title)) : void done()}
+        <Action icon="chevron-back" label={t('Wróć', 'Back')} onPress={() => void done()}
           disabled={saving} size={20} color={c.dim} />
         {original?.hidden && <Icon name="lock-closed-outline" size={15} color={c.dim} />}
         <Txt muted numberOfLines={1} style={[styles.grow, styles.small]}>
-          {parent ? parent.note.title || t('Notatka nadrzędna', 'Parent note') : book.name}
+          {book.name}
         </Txt>
         {dirty && !book.readOnly && (
           <Action label={t('Odrzuć zmiany', 'Discard changes')} icon="arrow-undo-outline" disabled={saving} onPress={discard} />
@@ -1928,6 +2008,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
           maxToRenderPerBatch={10}
           windowSize={9}
           removeClippedSubviews={false}
+          extraData={widgetDrag}
           onScroll={e => { scrollOffsetRef.current = e.nativeEvent.contentOffset.y; }}
           scrollEventThrottle={16}
           onContentSizeChange={jumpToHit}
@@ -1959,8 +2040,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
                 cursorColor={c.accent}
                 value={draft.title}
                 placeholder={t('Tytuł', 'Title')}
-                autoFocus={(!original || session.focusTitle) && !book.readOnly}
-                selectTextOnFocus={session.focusTitle}
+                autoFocus={!original && !book.readOnly}
                 editable={!readOnly}
                 multiline
                 submitBehavior="submit"
@@ -2062,8 +2142,25 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
             }) : [];
             const disclosure = item.type === 'text' && item.disclosure;
             const closed = collapsed.has(item.id);
+            const depth = item.depth ?? 0;
+            const parentIndex = parents[index];
+            const parentDepth = parentIndex === undefined ? undefined : blocks[parentIndex]?.depth ?? 0;
+            const shown = Math.min(depth, 7) * 22;
+            const lead = parentDepth === undefined ? shown : Math.min(parentDepth, 7) * 22 + 8;
+            const gutter = parentDepth === undefined ? 0 : Math.max(0, shown - lead);
+            const drop = widgetDrag?.hint?.index === index ? widgetDrag.hint : undefined;
             return (
-              <View style={[styles.row, { alignItems: 'flex-start', paddingLeft: Math.min(item.depth ?? 0, 7) * 22 }]}>
+              <View style={[styles.row, {
+                alignItems: 'flex-start',
+                marginLeft: lead,
+                paddingLeft: gutter,
+                borderLeftWidth: parentDepth === undefined ? 0 : 2,
+                borderLeftColor: c.line,
+                borderTopWidth: drop && !drop.swap ? 2 : 0,
+                borderTopColor: c.accent,
+                backgroundColor: drop?.swap ? c.tint : undefined,
+                borderRadius: drop?.swap ? 12 : 0,
+              }]}>
                 {disclosure && <Pressable accessibilityRole="button" accessibilityState={{ expanded: !closed }}
                   accessibilityLabel={closed ? t('Rozwiń blok', 'Expand block') : t('Zwiń blok', 'Collapse block')}
                   onPress={() => toggleDisclosure(item.id)}
@@ -2116,7 +2213,8 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
                     onCheckRoutine={checkRoutine}
                     onOpenTable={openTable}
                     onEditForm={editForm}
-                    formSources={media?.kind === 'form' ? formSources : undefined}
+                    formSources={media?.kind === 'form' || (item.type === 'text' && item.runs.some(r => r.type === 'query')) ? formSources : undefined}
+                    onQuery={readOnly ? undefined : editQuery}
                     submitResponse={media?.kind === 'form' ? submitResponse : undefined}
                     onEditTable={editTable}
                     onChangeTable={changeTable}
@@ -2124,6 +2222,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
                     onRemoveMedia={removeMedia}
                     onConvertAudioToText={handleConvertAudioToText}
                     onSetAudioPolicy={handleSetAudioPolicy}
+                    onWidgetGesture={readOnly ? undefined : onWidgetGesture}
                   />
                   {previews.length > 0 && <View style={{ marginLeft: item.type === 'text' &&
                     (item.kind === 'task' || (item.kind === 'bullet' && !item.disclosure)) ? 28 : 0 }}>
@@ -2136,7 +2235,11 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
           ListFooterComponent={
             !readOnly ? (
               <Pressable
-                style={{ minHeight: 160 }}
+                style={{
+                  minHeight: 160,
+                  borderTopWidth: widgetDrag?.hint?.index === blocks.length ? 2 : 0,
+                  borderTopColor: c.accent,
+                }}
                 accessibilityLabel={t('Dopisz tekst', 'Append text')}
                 onPress={() => {
                   const current = blocksRef.current;
@@ -2309,7 +2412,8 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
 
       {book.readOnly && <Txt muted style={{ textAlign: 'center', padding: 12 }}>{t('Tylko odczyt', 'Read only')}</Txt>}
       {linkTarget && <Search data={{ books: [book], notes }} book={book}
-        destinations={{ draft, pick: pickLink, create: createSubnote, creating: saving }} close={closeLinkSearch} />}
+        destinations={{ draft, pick: pickLink }} close={closeLinkSearch} />}
+      {tool?.type === 'query' && <QueryPicker sources={formSources} initial={tool.query} apply={applyQuery} close={closeTool} />}
       {tool?.type === 'variablePicker' && <VariablePicker book={book.name} values={variableView?.values} insert={applyPickedVariable} close={closeVariablePicker} />}
       {tool?.type === 'variable' && <VariableHistory view={variableView} names={tool.names} jump={jumpVariable} close={closeTool} />}
       {tool?.type === 'date' && <DateSheet value={tool.tag} allowRemove={!!tool.tag} apply={applyDate} close={closeTool} />}

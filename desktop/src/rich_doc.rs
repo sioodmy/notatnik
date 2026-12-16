@@ -1,7 +1,8 @@
 use chrono::NaiveDate;
 use notatnik_core::note_links::NoteLink;
 use notatnik_core::social_preview::PreviewSource;
-use std::ops::Range;
+use notatnik_core::table_query::Query;
+use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Marks {
@@ -158,6 +159,7 @@ pub enum Run {
     Text { text: String, marks: Marks },
     Date(DateTag),
     Link(NoteLink),
+    Query(Box<Query>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,36 +248,64 @@ impl Block {
     }
 }
 
-/// Each hidden row points to the outermost closed toggle that contains it.
-pub fn hidden_blocks(blocks: &[Block]) -> Vec<Option<usize>> {
-    let mut owner = None::<(usize, usize, Option<u8>)>;
+/// Nearest toggle whose indented body contains the block.
+/// A toggle owns the following run of blocks that are indented deeper than it.
+pub fn toggle_parents(blocks: &[Block]) -> Vec<Option<usize>> {
+    let mut stack = Vec::<(usize, usize)>::new();
     blocks
         .iter()
         .enumerate()
         .map(|(index, block)| {
             let depth = block.depth();
-            let kind = block.kind();
-            if let Some((_, parent_depth, heading)) = owner {
-                let within = depth > parent_depth
-                    || (depth == parent_depth
-                        && heading.is_some_and(|level| {
-                            kind.and_then(BlockKind::heading_level)
-                                .is_none_or(|next| next > level)
-                        }));
-                if !within {
-                    owner = None;
-                }
-            }
-            let hidden = owner.map(|(index, _, _)| index);
-            if owner.is_none()
-                && let Some(BlockKind::Toggle {
-                    heading,
-                    collapsed: true,
-                }) = kind
+            while stack
+                .last()
+                .is_some_and(|(_, parent_depth)| depth <= *parent_depth)
             {
-                owner = Some((index, depth, heading));
+                stack.pop();
             }
-            hidden
+            let parent = stack.last().map(|(parent, _)| *parent);
+            if matches!(block.kind(), Some(BlockKind::Toggle { .. })) {
+                stack.push((index, depth));
+            }
+            parent
+        })
+        .collect()
+}
+
+/// Parent depth of `block`, recorded so the next row can keep the same scope.
+pub fn enclosing_toggle_depth(stack: &mut Vec<usize>, block: &Block) -> Option<usize> {
+    let depth = block.depth();
+    while stack.last().is_some_and(|parent| depth <= *parent) {
+        stack.pop();
+    }
+    let parent = stack.last().copied();
+    if matches!(block.kind(), Some(BlockKind::Toggle { .. })) {
+        stack.push(depth);
+    }
+    parent
+}
+
+/// Each hidden row points at the outermost closed toggle that contains it.
+pub fn hidden_blocks(blocks: &[Block]) -> Vec<Option<usize>> {
+    let parents = toggle_parents(blocks);
+    parents
+        .iter()
+        .map(|parent| {
+            let mut owner = *parent;
+            let mut outermost = None;
+            while let Some(parent_index) = owner {
+                if matches!(
+                    blocks[parent_index].kind(),
+                    Some(BlockKind::Toggle {
+                        collapsed: true,
+                        ..
+                    })
+                ) {
+                    outermost = Some(parent_index);
+                }
+                owner = parents[parent_index];
+            }
+            outermost
         })
         .collect()
 }
@@ -318,6 +348,7 @@ pub enum DisplaySpanKind {
     Text(Marks),
     Date(DateTag),
     Link(NoteLink),
+    Query(Box<Query>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,7 +386,7 @@ pub fn normalize_runs(runs: Vec<Run>) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::with_capacity(runs.len());
     for run in runs {
         match run {
-            run @ (Run::Date(_) | Run::Link(_)) => out.push(run),
+            run @ (Run::Date(_) | Run::Link(_) | Run::Query(_)) => out.push(run),
             Run::Text { text, marks } => {
                 if text.is_empty() {
                     continue;
@@ -488,6 +519,14 @@ fn parse_inline_inner(input: &str, active: Marks) -> Vec<Run> {
     let bytes = syntax.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'@'
+            && let Some((query, len)) = Query::from_prefix(&input[i..])
+        {
+            flush(&mut out, &mut buf, active);
+            out.push(Run::Query(Box::new(query)));
+            i += len;
+            continue;
+        }
         if bytes[i] == b'@'
             && let Some((link, len)) = NoteLink::from_prefix(&input[i..])
         {
@@ -642,6 +681,10 @@ pub fn serialize_inline_runs(runs: &[Run]) -> String {
                 close_until(&mut out, &mut open, Marks::default());
                 out.push_str(&tag.to_markdown());
             }
+            Run::Query(query) => {
+                close_until(&mut out, &mut open, Marks::default());
+                out.push_str(&query.markup());
+            }
             Run::Link(link) => {
                 close_until(&mut out, &mut open, Marks::default());
                 out.push_str(&link.markup());
@@ -781,6 +824,15 @@ pub fn project_runs(runs: &[Run], lang: &str) -> ProjectedBlock {
                     kind: DisplaySpanKind::Text(*marks),
                 });
             }
+            Run::Query(query) => {
+                // A fixed object character keeps selection offsets stable as results change.
+                text.push('\u{fffc}');
+                spans.push(DisplaySpan {
+                    range: start..text.len(),
+                    run_index,
+                    kind: DisplaySpanKind::Query(query.clone()),
+                });
+            }
             Run::Link(link) => {
                 text.push_str(&link.pill());
                 spans.push(DisplaySpan {
@@ -818,6 +870,7 @@ pub fn plain_snippet(line: &str, lang: &str, agenda: bool) -> String {
             for run in runs {
                 match run {
                     Run::Text { text, .. } => out.push_str(&text),
+                    Run::Query(query) => out.push_str(&query.label("…", lang)),
                     Run::Link(link) => out.push_str(&link.label()),
                     Run::Date(tag) => {
                         if agenda {
@@ -1091,16 +1144,18 @@ impl RichDoc {
                         if span.range.start < pos.offset && pos.offset <= span.range.end {
                             return match span.kind {
                                 DisplaySpanKind::Text(m) => m,
-                                DisplaySpanKind::Date(_) | DisplaySpanKind::Link(_) => {
-                                    Marks::default()
-                                }
+                                DisplaySpanKind::Date(_)
+                                | DisplaySpanKind::Link(_)
+                                | DisplaySpanKind::Query(_) => Marks::default(),
                             };
                         }
                     }
                 } else if let Some(first) = proj.spans.first() {
                     return match first.kind {
                         DisplaySpanKind::Text(m) => m,
-                        DisplaySpanKind::Date(_) | DisplaySpanKind::Link(_) => Marks::default(),
+                        DisplaySpanKind::Date(_)
+                        | DisplaySpanKind::Link(_)
+                        | DisplaySpanKind::Query(_) => Marks::default(),
                     };
                 }
             }
@@ -1462,6 +1517,7 @@ impl RichDoc {
                 }
                 Run::Text { text, .. } => start += text.len(),
                 Run::Date(tag) => start += tag.display_label(lang).len(),
+                Run::Query(_) => start += '\u{fffc}'.len_utf8(),
                 Run::Link(link) => start += link.pill().len(),
             }
         }
@@ -1498,6 +1554,7 @@ impl RichDoc {
                 }
                 Run::Text { text, .. } => start += text.len(),
                 Run::Date(tag) => start += tag.display_label(lang).len(),
+                Run::Query(_) => start += '\u{fffc}'.len_utf8(),
                 Run::Link(link) => start += link.pill().len(),
             }
         }
@@ -1524,13 +1581,11 @@ impl RichDoc {
         if text.is_empty() {
             return Vec::new();
         }
-        // Check if clipboard matches our own internal rich copy!
         let normalized_input = text.replace("\r\n", "\n").replace('\r', "\n");
-        let rich_source = self
-            .last_copied
-            .as_ref()
-            .and_then(|(plain, md)| (*plain == normalized_input).then(|| md.clone()));
-        let effective = rich_source.as_deref().unwrap_or(&normalized_input);
+        self.insert_normalized(&normalized_input, false, lang)
+    }
+
+    fn insert_normalized(&mut self, effective: &str, rich: bool, lang: &str) -> Vec<String> {
         let (start, end) = self.selection.ordered();
         if start.block == end.block
             && !self.blocks[start.block].is_media()
@@ -1557,7 +1612,7 @@ impl RichDoc {
         let (mut left, right) = split_runs_at(runs, pos.offset, lang);
 
         let mut converted_paste = false;
-        let inserted_runs = if effective.len() > 2 || rich_source.is_some() {
+        let inserted_runs = if effective.len() > 2 || rich {
             let parsed = parse_inline_runs(effective);
             let is_plain_same = parsed.len() == 1
                 && matches!(&parsed[0], Run::Text { text: t, marks } if t == effective && marks.is_empty());
@@ -1748,8 +1803,7 @@ impl RichDoc {
             }
             _ => left,
         };
-        let next_depth =
-            *depth + usize::from(matches!(kind, BlockKind::Toggle { heading: None, .. }));
+        let next_depth = *depth + usize::from(matches!(kind, BlockKind::Toggle { .. }));
         if let BlockKind::Toggle { collapsed, .. } = kind {
             *collapsed = false;
         }
@@ -2007,10 +2061,75 @@ impl RichDoc {
     pub fn toggle_disclosure_style(&mut self) {
         self.push_undo();
         let (start, end) = self.selection.ordered();
-        for block in &mut self.blocks[start.block..=end.block] {
-            if let Block::Text { kind, .. } = block {
+        for index in start.block..=end.block {
+            let Some(kind) = self.blocks[index].kind() else {
+                continue;
+            };
+            if matches!(kind, BlockKind::Heading { .. }) {
+                let section_end = self.heading_section_end(index);
+                self.bump_depth(index + 1..section_end, false);
+            } else if matches!(
+                kind,
+                BlockKind::Toggle {
+                    heading: Some(_),
+                    ..
+                }
+            ) {
+                let child_end = self.indented_child_end(index);
+                self.bump_depth(index + 1..child_end, true);
+            }
+            if let Block::Text { kind, .. } = &mut self.blocks[index] {
                 *kind = kind.with_disclosure();
             }
+        }
+    }
+
+    /// Blocks a heading would fold: same indent, until the next heading of the same or higher rank.
+    fn heading_section_end(&self, index: usize) -> usize {
+        let depth = self.blocks[index].depth();
+        let Some(level) = self.blocks[index].kind().and_then(BlockKind::heading_level) else {
+            return index + 1;
+        };
+        let mut end = index + 1;
+        while let Some(block) = self.blocks.get(end) {
+            if block.depth() > depth {
+                end += 1;
+                continue;
+            }
+            if block.depth() < depth
+                || block
+                    .kind()
+                    .and_then(BlockKind::heading_level)
+                    .is_some_and(|next| next <= level)
+            {
+                break;
+            }
+            end += 1;
+        }
+        end
+    }
+
+    fn indented_child_end(&self, index: usize) -> usize {
+        let depth = self.blocks[index].depth();
+        let mut end = index + 1;
+        while self
+            .blocks
+            .get(end)
+            .is_some_and(|block| block.depth() > depth)
+        {
+            end += 1;
+        }
+        end
+    }
+
+    fn bump_depth(&mut self, range: Range<usize>, out: bool) {
+        for block in &mut self.blocks[range] {
+            let depth = block.depth();
+            block.set_depth(if out {
+                depth.saturating_sub(1)
+            } else {
+                depth + 1
+            });
         }
     }
 
@@ -2052,7 +2171,7 @@ impl RichDoc {
             let block = &self.blocks[prev];
             block.depth() > depth
                 || (block.depth() == depth
-                    && matches!(block.kind(), Some(BlockKind::Toggle { heading: None, .. })))
+                    && matches!(block.kind(), Some(BlockKind::Toggle { .. })))
         });
         if (outdent && depth == 0) || (!outdent && !can_indent) {
             return false;
@@ -2124,7 +2243,11 @@ impl RichDoc {
         let Some(Run::Link(link)) = runs.get(run) else {
             return false;
         };
-        if !matches!(link, NoteLink::Web { .. } | NoteLink::Feed { .. } | NoteLink::Position(_)) || link != expected {
+        if !matches!(
+            link,
+            NoteLink::Web { .. } | NoteLink::Feed { .. } | NoteLink::Position(_)
+        ) || link != expected
+        {
             return false;
         }
         self.push_local_undo(block);
@@ -2190,7 +2313,11 @@ impl RichDoc {
         true
     }
 
-    pub fn copy_selection(&mut self, lang: &str) -> Option<String> {
+    pub fn copy_selection(
+        &mut self,
+        lang: &str,
+        results: &HashMap<(usize, usize), String>,
+    ) -> Option<String> {
         if self.selection.is_collapsed() {
             return None;
         }
@@ -2210,15 +2337,18 @@ impl RichDoc {
                     };
                     let mut plain = proj.text[lo..hi].to_owned();
                     for span in proj.spans.iter().rev() {
-                        if span.range.start >= lo
-                            && span.range.end <= hi
-                            && let DisplaySpanKind::Link(NoteLink::Web { url, .. }) = &span.kind
-                        {
-                            plain.replace_range(
-                                span.range.start - lo..span.range.end - lo,
-                                url.as_str(),
-                            );
+                        if span.range.start < lo || span.range.end > hi {
+                            continue;
                         }
+                        let replacement = match &span.kind {
+                            DisplaySpanKind::Link(NoteLink::Web { url, .. }) => url.as_str(),
+                            DisplaySpanKind::Query(_) => results
+                                .get(&(bi, span.run_index))
+                                .map_or("—", String::as_str),
+                            _ => continue,
+                        };
+                        plain
+                            .replace_range(span.range.start - lo..span.range.end - lo, replacement);
                     }
                     plain_lines.push(plain);
                     let (_, rest) = split_runs_at(runs, lo, lang);
@@ -2246,8 +2376,12 @@ impl RichDoc {
         Some(plain)
     }
 
-    pub fn cut_selection(&mut self, lang: &str) -> Option<(String, Vec<String>)> {
-        let plain = self.copy_selection(lang)?;
+    pub fn cut_selection(
+        &mut self,
+        lang: &str,
+        results: &HashMap<(usize, usize), String>,
+    ) -> Option<(String, Vec<String>)> {
+        let plain = self.copy_selection(lang, results)?;
         self.push_undo();
         let removed = self.delete_selection_inner(lang);
         self.pending_marks = None;
@@ -2358,6 +2492,12 @@ impl RichDoc {
         if let Some(link) = NoteLink::web(text) {
             return self.insert_link(link, lang);
         }
+        // A copied result may be a single digit. Typing it must not insert a query.
+        if let Some((plain, md)) = &self.last_copied
+            && *plain == text.replace("\r\n", "\n").replace('\r', "\n")
+        {
+            return self.insert_normalized(&md.clone(), true, lang);
+        }
         self.insert_text(text, lang)
     }
 
@@ -2372,11 +2512,8 @@ impl RichDoc {
         self.push_undo();
         let insert_at = (self.selection.head.block + 1).min(self.blocks.len());
         let parent = &self.blocks[self.selection.head.block];
-        let depth = parent.depth()
-            + usize::from(matches!(
-                parent.kind(),
-                Some(BlockKind::Toggle { heading: None, .. })
-            ));
+        let depth =
+            parent.depth() + usize::from(matches!(parent.kind(), Some(BlockKind::Toggle { .. })));
         self.blocks.insert(insert_at, Block::Media { id, depth });
         if !matches!(self.blocks.get(insert_at + 1), Some(Block::Text { depth: next_depth, .. }) if *next_depth == depth)
         {
@@ -2389,6 +2526,63 @@ impl RichDoc {
             offset: 0,
         });
         self.pending_marks = None;
+    }
+
+    pub fn move_media_before(&mut self, id: &str, index: usize) -> bool {
+        let Some(from) = self
+            .blocks
+            .iter()
+            .position(|block| matches!(block, Block::Media { id: existing, .. } if existing == id))
+        else {
+            return false;
+        };
+        let index = index.min(self.blocks.len());
+        let landing = self.blocks.get(index).map(Block::depth).unwrap_or(0);
+        if from == index || (from + 1 == index && self.blocks[from].depth() == landing) {
+            return false;
+        }
+        self.push_undo();
+        let mut block = self.blocks.remove(from);
+        let insert_at = if index > from { index - 1 } else { index };
+        let depth = self.blocks.get(insert_at).map(Block::depth).unwrap_or(0);
+        block.set_depth(depth);
+        self.blocks.insert(insert_at, block);
+        self.selection = DocSelection::collapsed(DocPos {
+            block: insert_at,
+            offset: 0,
+        });
+        self.pending_marks = None;
+        true
+    }
+
+    pub fn swap_media(&mut self, id: &str, other: &str) -> bool {
+        if id == other {
+            return false;
+        }
+        let Some(from) = self
+            .blocks
+            .iter()
+            .position(|block| matches!(block, Block::Media { id: existing, .. } if existing == id))
+        else {
+            return false;
+        };
+        let Some(to) = self.blocks.iter().position(
+            |block| matches!(block, Block::Media { id: existing, .. } if existing == other),
+        ) else {
+            return false;
+        };
+        self.push_undo();
+        let from_depth = self.blocks[from].depth();
+        let to_depth = self.blocks[to].depth();
+        self.blocks.swap(from, to);
+        self.blocks[from].set_depth(from_depth);
+        self.blocks[to].set_depth(to_depth);
+        self.selection = DocSelection::collapsed(DocPos {
+            block: to,
+            offset: 0,
+        });
+        self.pending_marks = None;
+        true
     }
 
     pub fn remove_media(&mut self, id: &str, lang: &str) {
@@ -2474,7 +2668,7 @@ pub fn split_runs_at(runs: &[Run], offset: usize, lang: &str) -> (Vec<Run>, Vec<
             right.push(runs[span.run_index].clone());
         } else {
             match &runs[span.run_index] {
-                run @ (Run::Date(_) | Run::Link(_)) => {
+                run @ (Run::Date(_) | Run::Link(_) | Run::Query(_)) => {
                     if offset - span.range.start >= span.range.end - offset {
                         left.push(run.clone());
                     } else {
@@ -2674,9 +2868,13 @@ mod tests {
 
     #[test]
     fn toggle_sections_preserve_levels_children_and_attachments() {
-        let body = "# Tytuł\n## [>] Sekcja\n### Szczegóły\n- [>] Lista\n\t!{attachment}\n- Obok\n## Następna";
+        let body =
+            "# Tytuł\n## Sekcja\n### Szczegóły\n- [>] Lista\n\t!{attachment}\n- Obok\n## Następna";
+        let adopted = "# Tytuł\n## [>] Sekcja\n\t### Szczegóły\n\t- [>] Lista\n\t\t!{attachment}\n\t- Obok\n## Następna";
         let mut doc = RichDoc::from_markdown(body);
-        assert_eq!(doc.to_markdown(), body);
+        doc.focus_line(1, None, "pl");
+        doc.toggle_disclosure_style();
+        assert_eq!(doc.to_markdown(), adopted);
         doc.set_collapsed(1, true);
         doc.set_collapsed(3, true);
         assert_eq!(
@@ -2685,12 +2883,58 @@ mod tests {
         );
         assert!(doc.reveal_blocks(4..5));
         assert_eq!(hidden_blocks(&doc.blocks), [None; 7]);
-        assert_eq!(doc.to_markdown(), body);
-        doc.focus_line(2, None, "pl");
+        assert_eq!(doc.to_markdown(), adopted);
+        doc.focus_line(1, None, "pl");
         doc.toggle_disclosure_style();
-        assert!(doc.to_markdown().contains("### [>] Szczegóły"));
-        assert!(doc.undo());
         assert_eq!(doc.to_markdown(), body);
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), adopted);
+    }
+
+    #[test]
+    fn heading_toggle_scope_is_indented_and_outdent_pulls_a_line_out() {
+        let mut doc = RichDoc::from_markdown("## [>] Sekcja\nAkapit\n## Dalej");
+        doc.set_collapsed(0, true);
+        assert_eq!(hidden_blocks(&doc.blocks), [None, None, None]);
+
+        doc.focus_line(0, None, "pl");
+        doc.insert_newline("pl");
+        doc.insert_text("W środku", "pl");
+        assert_eq!(
+            doc.to_markdown(),
+            "## [>] Sekcja\n\tW środku\nAkapit\n## Dalej"
+        );
+        doc.set_collapsed(0, true);
+        assert_eq!(hidden_blocks(&doc.blocks), [None, Some(0), None, None]);
+
+        doc.set_collapsed(0, false);
+        doc.focus_line(1, None, "pl");
+        assert!(doc.change_indent(true));
+        assert_eq!(
+            doc.to_markdown(),
+            "## [>] Sekcja\nW środku\nAkapit\n## Dalej"
+        );
+        doc.set_collapsed(0, true);
+        assert_eq!(hidden_blocks(&doc.blocks), [None, None, None, None]);
+    }
+
+    #[test]
+    fn widgets_can_be_inserted_at_a_new_place_or_swapped() {
+        let mut doc = RichDoc::from_markdown("Akapit\n!{one}\nDalej\n!{two}");
+        assert!(doc.move_media_before("one", 0));
+        assert_eq!(doc.to_markdown(), "!{one}\nAkapit\nDalej\n!{two}");
+        assert!(!doc.move_media_before("one", 0));
+        assert!(doc.swap_media("one", "two"));
+        assert_eq!(doc.to_markdown(), "!{two}\nAkapit\nDalej\n!{one}");
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), "!{one}\nAkapit\nDalej\n!{two}");
+
+        let mut nested = RichDoc::from_markdown("## [>] Sekcja\n\t!{one}\nPoza");
+        assert!(nested.move_media_before("one", 2));
+        assert_eq!(nested.to_markdown(), "## [>] Sekcja\n!{one}\nPoza");
+        let mut pair = RichDoc::from_markdown("!{one}\n\t!{two}");
+        assert!(pair.swap_media("one", "two"));
+        assert_eq!(pair.to_markdown(), "!{two}\n\t!{one}");
     }
 
     #[test]
@@ -2741,7 +2985,12 @@ mod tests {
             RichDoc::from_markdown(&doc.to_markdown()).to_markdown()
         );
         doc.select_all("pl");
-        assert_eq!(doc.copy_selection("pl").unwrap().trim(), url);
+        assert_eq!(
+            doc.copy_selection("pl", &Default::default())
+                .unwrap()
+                .trim(),
+            url
+        );
         assert!(doc.undo());
         assert_eq!(doc.to_markdown(), "");
     }
@@ -2763,7 +3012,13 @@ mod tests {
         assert!(compact.starts_with("@^<web-chip|"));
         let mut reopened = RichDoc::from_markdown(&compact);
         reopened.select_all("pl");
-        assert_eq!(reopened.copy_selection("pl").unwrap().trim(), url);
+        assert_eq!(
+            reopened
+                .copy_selection("pl", &Default::default())
+                .unwrap()
+                .trim(),
+            url
+        );
         assert!(doc.undo());
         assert_eq!(doc.to_markdown(), expanded);
     }
@@ -2978,5 +3233,45 @@ mod tests {
         );
         assert_eq!(plain_snippet("## ***Ważne***", "pl", false), "Ważne");
         assert_eq!(plain_snippet("!{media-1}", "pl", false), "");
+    }
+}
+
+#[cfg(test)]
+mod table_query_tests {
+    use super::*;
+    use notatnik_core::{note_table::Summary, table_query::Size};
+    #[test]
+    fn query_is_one_inline_object_for_editing_and_undo() {
+        let q = Query {
+            table: "table".into(),
+            summary: Summary::Count,
+            column: String::new(),
+            filters: vec![],
+            prefix: "Łącznie".into(),
+            suffix: String::new(),
+            size: Size::Normal,
+            highlight: true,
+        };
+        let mut doc = RichDoc::from_markdown("Za zakupy.");
+        doc.selection = DocSelection::collapsed(DocPos {
+            block: 0,
+            offset: 9,
+        });
+        doc.insert_text(&q.markup(), "pl");
+        let body = format!("Za zakupy{}.", q.markup());
+        assert_eq!(doc.to_markdown(), body);
+        assert_eq!(RichDoc::from_markdown(&body).to_markdown(), body);
+        doc.backspace(false, "pl");
+        assert_eq!(doc.to_markdown(), "Za zakupy.");
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), body);
+        doc.selection.anchor.offset = 9;
+        let results = HashMap::from([((0, 1), "7".to_owned())]);
+        assert_eq!(doc.copy_selection("pl", &results).as_deref(), Some("7"));
+        doc.insert_text("7", "pl");
+        assert_eq!(doc.to_markdown(), "Za zakupy7.");
+        doc.selection.anchor.offset = 9;
+        doc.paste("7", "pl");
+        assert_eq!(doc.to_markdown(), body);
     }
 }

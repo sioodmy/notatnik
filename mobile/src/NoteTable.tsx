@@ -1,13 +1,14 @@
 import { randomUUID } from 'expo-crypto';
 import { useMemo, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { Alert, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { Grid } from './Calendar';
 import { formatDate, today } from './dates';
 import { matchRank } from './headingLinks';
 import type { Media } from './model';
 import {
-  cellValue, columnKinds, hasOptions, maxCell, maxColumns, maxLabel, maxOptions, maxRows,
-  readTable, removeColumn, setCell, validLabel, type Column, type ColumnKind, type Table,
+  canReplaceColumn, cellValue, columnKinds, hasOptions, maxCell, maxColumns, maxLabel, maxOptions, maxRows,
+  normalizeInput, readTable, removeColumn, replaceColumn, setCell, setSummary, summaries, summaryValue, supportsSummary,
+  validLabel, validValue, type Column, type ColumnKind, type Summary, type Table,
 } from './tableData';
 import { Action, Button, Field, Icon, Sheet, Txt, styles, useUI, type IconName } from './ui';
 
@@ -23,6 +24,7 @@ export const kindIcons: Record<ColumnKind, IconName> = {
   date: 'calendar-clear-outline',
   checkbox: 'checkbox-outline',
   rating: 'star-half-outline',
+  number: 'calculator-outline',
 };
 
 function useLabels() {
@@ -34,7 +36,31 @@ function useLabels() {
     date: t('Data', 'Date'),
     checkbox: t('Pole wyboru', 'Checkbox'),
     rating: t('Ocena', 'Rating'),
+    number: t('Liczba', 'Number'),
   };
+}
+
+export function useSummaryLabels(filtered = false): Record<Summary, string> {
+  const { t } = useUI();
+  return filtered ? {
+    sum: t('Suma wyników', 'Sum of matches'),
+    average: t('Średnia wyników', 'Average of matches'),
+    min: t('Minimum wyników', 'Minimum of matches'),
+    max: t('Maksimum wyników', 'Maximum of matches'),
+    count: t('Wpisy w wynikach', 'Filled matches'),
+  } : {
+    sum: t('Suma', 'Sum'),
+    average: t('Średnia', 'Average'),
+    min: t('Minimum', 'Minimum'),
+    max: t('Maksimum', 'Maximum'),
+    count: t('Liczba wpisów', 'Count'),
+  };
+}
+
+const numberKeyboard = Platform.OS === 'ios' ? 'numbers-and-punctuation' : 'numeric';
+
+function isInput(kind: ColumnKind) {
+  return kind === 'text' || kind === 'number';
 }
 
 function ChoiceLabel({ value, column }: { value: string; column: Column }) {
@@ -92,10 +118,13 @@ export function TableValue({ column, value, change, open, toggle, form, label = 
   const { c, t, language } = useUI();
   const pick = (next: string) => { change?.(next); if (open) toggle?.(); };
   const dropdown = hasOptions(column.kind) || column.kind === 'date';
-  const display = value && column.kind === 'date' ? formatDate(value, language, { dateStyle: 'medium' }) : value;
+  const display = value && column.kind === 'date' ? formatDate(value, language, { dateStyle: 'medium' })
+    : column.kind === 'number' && language === 'pl' ? value.replace('.', ',') : value;
   if (column.kind === 'rating') return <Stars value={value} change={change} label={label} />;
-  if (column.kind === 'text' && form) return <Field value={value} onChangeText={change} editable={!!change}
-    placeholder={t('Wpisz odpowiedź', 'Enter a response')} accessibilityLabel={label} maxLength={maxCell} />;
+  if (isInput(column.kind) && form) return <Field value={value} onChangeText={change} editable={!!change}
+    keyboardType={column.kind === 'number' ? numberKeyboard : undefined}
+    placeholder={column.kind === 'number' ? t('Wpisz liczbę', 'Enter a number') : t('Wpisz odpowiedź', 'Enter a response')}
+    accessibilityLabel={label} maxLength={maxCell} />;
   if (column.kind === 'checkbox') return <Pressable disabled={!change} onPress={() => change?.(value ? '' : 'true')}
     accessibilityLabel={label} accessibilityRole="checkbox" accessibilityState={{ checked: !!value, disabled: !change }}
     style={[styles.row, { gap: 8, minHeight: 44 }]}>
@@ -103,7 +132,8 @@ export function TableValue({ column, value, change, open, toggle, form, label = 
     {form && <Txt muted={!value}>{value ? t('Tak', 'Yes') : t('Zaznacz', 'Check')}</Txt>}
   </Pressable>;
   const content = hasOptions(column.kind) && value ? <ChoiceLabel value={value} column={column} />
-    : <Txt muted={!value} numberOfLines={1} style={{ flexShrink: 1, fontSize: form ? 15 : 14 }}>
+    : <Txt muted={!value} numberOfLines={1} style={[{ flexShrink: 1, fontSize: form ? 15 : 14 },
+      column.kind === 'number' && { flex: 1, textAlign: 'right', fontVariant: ['tabular-nums'] }]}>
       {display || (form ? column.kind === 'date' ? t('Wybierz datę', 'Choose a date') : t('Wybierz opcję', 'Choose an option') : '—')}
     </Txt>;
   return <View>
@@ -137,14 +167,15 @@ export function NoteTable({ media, compact, expanded, open, edit, update, remove
   media: Media; compact?: boolean; expanded?: boolean; open?: () => void;
   edit?: (edit: TableEdit) => void; update?: TableChange; remove?: () => void;
 }) {
-  const { c, t } = useUI();
+  const { c, t, language } = useUI();
   const table = useMemo(() => readTable(media.text), [media.text]);
   const [active, setActive] = useState<{ row: string; column: string }>();
   const [page, setPage] = useState(0);
   const [filter, setFilter] = useState('');
   const [width, setWidth] = useState(0);
-  if (!table) return <Txt muted>{media.title}</Txt>;
   const query = filter.trim();
+  const summaryLabels = useSummaryLabels(!!query);
+  if (!table) return <Txt muted>{media.title}</Txt>;
   const matching = query ? table.rows.filter(row => Object.values(row.cells).some(value => matchRank(value, query) !== undefined)) : table.rows;
   const last = Math.max(0, Math.ceil(matching.length / pageSize) - 1);
   const current = Math.min(page, last);
@@ -155,13 +186,19 @@ export function NoteTable({ media, compact, expanded, open, edit, update, remove
     minHeight: 44, paddingHorizontal: column ? 9 : 0, justifyContent: 'flex-start' as const,
     borderRightWidth: divider, borderBottomWidth: divider, borderColor: c.line,
   });
-  const count = t(`${table.rows.length} wierszy`, `${table.rows.length} rows`);
+  const count = query ? t(`${matching.length} z ${table.rows.length} wierszy`, `${matching.length} of ${table.rows.length} rows`)
+    : t(`${table.rows.length} wierszy`, `${table.rows.length} rows`);
+  const results = compact ? [] : table.columns.map(column => {
+    const value = summaryValue(column, matching);
+    if (!column.summary || value === undefined || (column.summary === 'count' && value === '0')) return;
+    return { label: summaryLabels[column.summary], value: language === 'pl' ? value.replace('.', ',') : value };
+  });
   const addRow = () => {
     const id = randomUUID();
     if (update?.(latest => latest.rows.length < maxRows ? { ...latest, rows: [...latest.rows, { id, cells: {} }] } : latest)) {
       setFilter('');
       setPage(Math.floor(table.rows.length / pageSize));
-      const firstText = table.columns.find(column => column.kind === 'text');
+      const firstText = table.columns.find(column => isInput(column.kind));
       if (firstText) setActive({ row: id, column: firstText.id });
     }
   };
@@ -204,11 +241,20 @@ export function NoteTable({ media, compact, expanded, open, edit, update, remove
               const editing = active?.row === item.id && active.column === column.id;
               const change = update ? (next: string) => update(latest => setCell(latest, item.id, column.id, next)) : undefined;
               return <View key={column.id} style={[cellStyle(column), editing && { backgroundColor: c.wash }]}>
-                {editing && column.kind === 'text' && change
-                  ? <Field autoFocus defaultValue={value} maxLength={maxCell} selectTextOnFocus
+                {editing && isInput(column.kind) && change
+                  ? <Field autoFocus defaultValue={column.kind === 'number' && language === 'pl' ? value.replace('.', ',') : value}
+                      keyboardType={column.kind === 'number' ? numberKeyboard : undefined} maxLength={maxCell} selectTextOnFocus
                       accessibilityLabel={column.title} returnKeyType="done"
                       style={{ minHeight: 43, paddingHorizontal: 0, paddingVertical: 4, fontSize: 14, backgroundColor: 'transparent' }}
-                      onEndEditing={event => { change(event.nativeEvent.text); setActive(current => current?.row === item.id && current.column === column.id ? undefined : current); }} />
+                      onEndEditing={event => {
+                        const next = normalizeInput(column.kind, event.nativeEvent.text);
+                        if (next && column.kind === 'number' && !validValue('number', next)) {
+                          Alert.alert(t('Wpisz poprawną liczbę', 'Enter a valid number'), t('Na przykład -12,5.', 'For example, -12.5.'));
+                        } else {
+                          change(next);
+                        }
+                        setActive(current => current?.row === item.id && current.column === column.id ? undefined : current);
+                      }} />
                   : <TableValue column={column} value={value} change={change} open={editing}
                     toggle={update ? () => setActive(editing ? undefined : { row: item.id, column: column.id }) : undefined} />}
               </View>;
@@ -224,11 +270,28 @@ export function NoteTable({ media, compact, expanded, open, edit, update, remove
             </View>}
           </View>)}
         </ScrollView>
+        {!rows.length && <Txt muted style={{ margin: 12 }}>{query ? t('Brak wyników', 'No matches') : t('Brak wierszy', 'No rows yet')}</Txt>}
+        {!compact && update && table.rows.length < maxRows && <View style={[styles.row, { paddingHorizontal: 6 }]}>
+          <Button quiet icon="add-outline" label={t('Nowy wiersz', 'New row')} onPress={addRow} />
+        </View>}
+        {results.some(Boolean) && <View style={[styles.row, { borderTopWidth: divider, borderColor: c.line }]}>
+          {table.columns.map((column, index) => {
+            const result = results[index];
+            return <View key={column.id} style={[cellStyle(column), styles.row,
+              { minHeight: 36, borderRightWidth: 0, borderBottomWidth: 0, justifyContent: 'flex-end', gap: 6 }]}>
+              {result && <>
+                <Txt muted numberOfLines={1} style={{ flexShrink: 1, fontSize: 11 }}>{result.label}</Txt>
+                <Txt numberOfLines={1} style={{ flexShrink: 1, fontSize: 14, fontWeight: '600', fontVariant: ['tabular-nums'] }}>
+                  {result.value}
+                </Txt>
+              </>}
+            </View>;
+          })}
+          {!!update && <View style={{ width: 36 }} />}
+        </View>}
       </View>
     </ScrollView>
-    {!rows.length && <Txt muted style={{ margin: 12 }}>{query ? t('Brak wyników', 'No matches') : t('Brak wierszy', 'No rows yet')}</Txt>}
-    {!compact && (update || last > 0) && <View style={[styles.row, { paddingHorizontal: 6, minHeight: 44, borderTopWidth: divider, borderColor: c.line }]}>
-      {update && table.rows.length < maxRows && <Button quiet icon="add-outline" label={t('Nowy wiersz', 'New row')} onPress={addRow} />}
+    {!compact && (expanded ? last > 0 : open && table.rows.length > previewRows) && <View style={[styles.row, { paddingHorizontal: 6, minHeight: 44, borderTopWidth: divider, borderColor: c.line }]}>
       <View style={styles.grow} />
       {expanded && last > 0 && <>
         <Action icon="chevron-back" disabled={current === 0} label={t('Poprzednie wiersze', 'Previous rows')} onPress={() => setPage(current - 1)} size={16} />
@@ -244,9 +307,30 @@ export function TableEditor({ media, edit, update, close }: {
   media: Media; edit: TableEdit; update: TableChange; close: () => void;
 }) {
   const table = useMemo(() => readTable(media.text), [media.text]);
-  const column = edit.kind === 'column' ? table?.columns.find(column => column.id === edit.column) : undefined;
-  if (!table || (edit.kind === 'column' && edit.column && !column)) return null;
+  const column = edit.kind !== 'title' ? table?.columns.find(column => column.id === edit.column) : undefined;
+  if (!table || (edit.kind !== 'title' && edit.column && !column)) return null;
   return <TableSettings media={media} table={table} rename={edit.kind === 'title'} column={column} update={update} close={close} />;
+}
+
+function SummarySettings({ summary, change }: { summary?: Summary; change: (choice?: Summary) => void }) {
+  const { c, t } = useUI();
+  const labels = useSummaryLabels();
+  const [open, setOpen] = useState(false);
+  const none = t('Bez podsumowania', 'No summary');
+  return <View>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
+      onPress={() => setOpen(!open)}
+      style={[styles.row, { minHeight: 44, gap: 6 }]}>
+      <Txt style={styles.grow}>{t('Podsumowanie', 'Summary')}</Txt>
+      <Txt muted>{summary ? labels[summary] : none}</Txt>
+      <Icon name={open ? 'chevron-up' : 'chevron-down'} size={14} color={c.dim} />
+    </Pressable>
+    {open && <View style={[styles.row, { flexWrap: 'wrap', gap: 4 }]}>
+      {[...summaries, undefined].map(choice => <Button key={choice ?? 'none'}
+        quiet active={choice === summary} label={choice ? labels[choice] : none}
+        onPress={() => { change(choice); setOpen(false); }} />)}
+    </View>}
+  </View>;
 }
 
 function TableSettings({ media, table, rename, column, update, close }: {
@@ -257,10 +341,13 @@ function TableSettings({ media, table, rename, column, update, close }: {
   const [name, setName] = useState(rename ? media.title : column?.title ?? '');
   const [kind, setKind] = useState<ColumnKind>(column?.kind ?? 'text');
   const [options, setOptions] = useState(column?.options?.join(', ') ?? '');
+  const [summary, setSummaryChoice] = useState<Summary | undefined>(column?.summary ?? undefined);
   const hasCells = !!column && table.rows.some(row => !!cellValue(row, column.id));
+  const canChange = !column || canReplaceColumn(table, column.id, kind);
+  const kinds = hasCells ? (column && isInput(column.kind) ? columnKinds.filter(isInput) : []) : columnKinds;
   const optionsList = hasOptions(kind) ? [...new Set(options.split(',').map(value => value.trim()).filter(Boolean))] : [];
   const valid = validLabel(name) && optionsList.length <= maxOptions && optionsList.every(validLabel) &&
-    (rename || kind !== 'select' || optionsList.length > 0) && (!hasCells || kind === column?.kind);
+    (rename || kind !== 'select' || optionsList.length > 0) && canChange;
   const save = () => {
     if (!valid) return;
     if (rename) {
@@ -270,13 +357,14 @@ function TableSettings({ media, table, rename, column, update, close }: {
     const next: Column = { id: column?.id ?? randomUUID(), title: name.trim(), kind,
       options: kind === 'status' && !optionsList.length
         ? [t('Do zrobienia', 'To do'), t('W toku', 'In progress'), t('Gotowe', 'Done')] : optionsList };
+    let replaced = false;
     const applied = update(table => {
-      if (!column) return table.columns.length < maxColumns ? { ...table, columns: [...table.columns, next] } : table;
-      const current = table.columns.find(item => item.id === column.id);
-      if (current?.kind !== kind && table.rows.some(row => !!cellValue(row, column.id))) return table;
-      return { ...table, columns: table.columns.map(item => item.id === column.id ? next : item) };
+      const result = column ? replaceColumn(table, next)
+        : table.columns.length < maxColumns ? { ...table, columns: [...table.columns, next] } : table;
+      replaced = result !== table;
+      return replaced && supportsSummary(kind) ? setSummary(result, next.id, summary) : result;
     });
-    if (applied) close();
+    if (applied && replaced) close();
   };
   const remove = () => {
     if (!column) return;
@@ -295,13 +383,17 @@ function TableSettings({ media, table, rename, column, update, close }: {
   </View>}>
     <Field autoFocus value={name} onChangeText={setName} placeholder={rename ? title : t('Nazwa kolumny', 'Column name')}
       maxLength={maxLabel * 2} />
-    {!rename && !hasCells && <View style={[styles.row, { flexWrap: 'wrap', gap: 4 }]}>
-      {columnKinds.map(type => <Button key={type} quiet active={kind === type} icon={kindIcons[type]} label={labels[type]} onPress={() => setKind(type)} />)}
+    {!rename && !!kinds.length && <View style={[styles.row, { flexWrap: 'wrap', gap: 4 }]}>
+      {kinds.map(type => <Button key={type} quiet active={kind === type} icon={kindIcons[type]} label={labels[type]} onPress={() => setKind(type)} />)}
     </View>}
+    {!rename && !canChange && kind === 'number' && <Txt muted>
+      {t('Wszystkie wpisy w tej kolumnie muszą być liczbami.', 'All entries in this column must be numbers.')}
+    </Txt>}
     {!rename && hasOptions(kind) && <Field value={options} onChangeText={setOptions}
       accessibilityLabel={t('Opcje oddzielone przecinkami', 'Comma-separated options')}
       placeholder={t('Opcje oddzielone przecinkami', 'Comma-separated options')}
       style={{ backgroundColor: c.wash }} maxLength={maxOptions * (maxLabel * 2 + 2)} />}
+    {!rename && supportsSummary(kind) && <SummarySettings summary={summary} change={setSummaryChoice} />}
   </Sheet>;
 }
 

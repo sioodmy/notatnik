@@ -1,7 +1,11 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use anyhow::{Result, ensure};
 use chrono::NaiveDate;
+use num_bigint::{BigInt, Sign};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_COLUMNS: usize = 32;
@@ -21,6 +25,7 @@ pub enum Kind {
     Date,
     Checkbox,
     Rating,
+    Number,
 }
 
 impl Kind {
@@ -28,9 +33,39 @@ impl Kind {
         matches!(self, Self::Select | Self::Status)
     }
 
+    pub fn is_text_or_number(self) -> bool {
+        matches!(self, Self::Text | Self::Number)
+    }
+
+    pub fn supports_summary(self) -> bool {
+        matches!(self, Self::Number | Self::Rating)
+    }
+
+    pub fn normalize_input(self, value: &str) -> Cow<'_, str> {
+        if self != Self::Number {
+            return Cow::Borrowed(value);
+        }
+        let value = value.trim();
+        if value.contains(',') {
+            Cow::Owned(value.replace(',', "."))
+        } else {
+            Cow::Borrowed(value)
+        }
+    }
+
     pub fn accepts(self, value: &str) -> bool {
         match self {
             Self::Checkbox => value == "true",
+            Self::Number => {
+                let digits =
+                    |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+                let unsigned = value.strip_prefix('-').unwrap_or(value);
+                value.len() <= MAX_CELL
+                    && unsigned.split_once('.').map_or_else(
+                        || digits(unsigned),
+                        |(integer, fraction)| digits(integer) && digits(fraction),
+                    )
+            }
             Self::Rating => matches!(
                 value,
                 "0.5" | "1" | "1.5" | "2" | "2.5" | "3" | "3.5" | "4" | "4.5" | "5"
@@ -65,6 +100,77 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Summary {
+    Sum,
+    Average,
+    Min,
+    Max,
+    Count,
+}
+
+impl Summary {
+    pub const ALL: [Self; 5] = [Self::Sum, Self::Average, Self::Min, Self::Max, Self::Count];
+
+    pub fn calculate<'a>(
+        self,
+        column: &Column,
+        rows: impl IntoIterator<Item = &'a Row>,
+    ) -> Option<String> {
+        if !column.kind.supports_summary() {
+            return None;
+        }
+        let values: Vec<_> = rows
+            .into_iter()
+            .filter_map(|row| row.cells.get(&column.id))
+            .filter(|value| column.kind.accepts(value))
+            .collect();
+        if self == Self::Count {
+            return Some(values.len().to_string());
+        }
+        let decimal_places =
+            |value: &str| value.split_once('.').map_or(0, |(_, digits)| digits.len());
+        let scale = values
+            .iter()
+            .map(|value| decimal_places(value))
+            .max()?
+            .max(if self == Self::Average { 2 } else { 0 });
+        // Scale the decimal strings before doing arithmetic to preserve their precision.
+        let scaled = values.iter().map(|value| {
+            let digits = value.replace('.', "") + &"0".repeat(scale - decimal_places(value));
+            BigInt::parse_bytes(digits.as_bytes(), 10).expect("validated decimal digits")
+        });
+        let result = match self {
+            Self::Sum => scaled.sum(),
+            Self::Average => {
+                let count = BigInt::from(values.len());
+                let total: BigInt = scaled.sum();
+                let half = &count / 2u8;
+                (if total.sign() == Sign::Minus {
+                    total - half
+                } else {
+                    total + half
+                }) / count
+            }
+            Self::Min => scaled.min()?,
+            Self::Max => scaled.max()?,
+            Self::Count => unreachable!(),
+        };
+        if scale == 0 {
+            return Some(result.to_string());
+        }
+        let sign = if result.sign() == Sign::Minus {
+            "-"
+        } else {
+            ""
+        };
+        let digits = format!("{:0>width$}", result.magnitude(), width = scale + 1);
+        let (whole, fraction) = digits.split_at(digits.len() - scale);
+        Some(format!("{sign}{whole}.{fraction}"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Column {
@@ -73,6 +179,8 @@ pub struct Column {
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
 }
 
 impl Column {
@@ -85,6 +193,7 @@ impl Column {
         valid_id(&self.id)
             && valid_label(&self.title)
             && (self.options.is_empty() || self.kind.has_options())
+            && (self.summary.is_none() || self.kind.supports_summary())
             && self.options.len() <= MAX_OPTIONS
             && self.options.iter().all(|label| valid_label(label))
             && self.options.iter().collect::<HashSet<_>>().len() == self.options.len()
@@ -136,6 +245,45 @@ impl Table {
                         .is_some_and(|kind| !value.is_empty() && kind.accepts(value))
                 })
         })
+    }
+
+    pub fn replace_column(&mut self, mut next: Column) -> bool {
+        let Some(column) = self.columns.iter_mut().find(|column| column.id == next.id) else {
+            return false;
+        };
+        if column.kind != next.kind {
+            let compatible = column.kind.is_text_or_number() && next.kind.is_text_or_number();
+            if !self
+                .rows
+                .iter()
+                .filter_map(|row| row.cells.get(&next.id))
+                .all(|value| compatible && next.accepts(&next.kind.normalize_input(value)))
+            {
+                return false;
+            }
+            if next.kind == Kind::Number {
+                for value in self
+                    .rows
+                    .iter_mut()
+                    .filter_map(|row| row.cells.get_mut(&next.id))
+                {
+                    *value = next.kind.normalize_input(value).into_owned();
+                }
+            }
+        }
+        next.summary = column.summary.filter(|_| next.kind.supports_summary());
+        *column = next;
+        true
+    }
+
+    pub fn set_summary(&mut self, id: &str, summary: Option<Summary>) {
+        if let Some(column) = self
+            .columns
+            .iter_mut()
+            .find(|column| column.id == id && column.kind.supports_summary())
+        {
+            column.summary = summary;
+        }
     }
 
     pub fn remove_column(&mut self, id: &str) {

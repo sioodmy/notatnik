@@ -1,7 +1,7 @@
 import { headingMarkup, headingPill, parseHeadingLink, type HeadingLink } from './headingLinks';
 
 export type PositionLink = {
-  kind: 'position'; noteId: string; line: number; anchor: string; label: string; preview?: boolean; subnote?: boolean;
+  kind: 'position'; noteId: string; line: number; anchor: string; label: string; preview?: boolean;
 };
 export type WebLink = { kind: 'web'; url: string; compact?: boolean };
 export type FeedLink = { kind: 'feed'; url: string; compact?: boolean };
@@ -144,8 +144,7 @@ export function linkMarkup(link: NoteLink) {
   if ('heading' in link) return headingMarkup(link);
   if (link.kind === 'web') return `@^<${link.compact ? 'web-chip' : 'web'}|${encode(link.url)}>`;
   if (link.kind === 'feed') return `@^<${link.compact ? 'feed-chip' : 'feed'}|${encode(link.url)}>`;
-  const kind = link.subnote ? 'subnote' : 'note';
-  return `@^<${kind}${link.preview ? '-card' : ''}|${link.noteId}|${link.line}|${encode(link.anchor)}|${encode(link.label)}>`;
+  return `@^<note${link.preview ? '-card' : ''}|${link.noteId}|${link.line}|${encode(link.anchor)}|${encode(link.label)}>`;
 }
 
 export function parseNoteLink(source: string): { link: NoteLink; length: number } | undefined {
@@ -170,22 +169,12 @@ export function parseNoteLink(source: string): { link: NoteLink; length: number 
       if (subnote && (!noteId || Number(line) !== 0)) return;
       if (label.trim() && !/[\r\n]/.test(label) && Number.isSafeInteger(Number(line))) {
         return { link: { kind: 'position', noteId, line: Number(line), anchor: decodeURIComponent(raw), label,
-          ...(kind.endsWith('-card') ? { preview: true } : {}), ...(subnote ? { subnote: true } : {}),
+          ...(kind.endsWith('-card') ? { preview: true } : {}),
         }, length };
       }
     }
   } catch {
     // Invalid escape sequences remain visible as text.
-  }
-}
-
-export function subnoteLine(body: string, id: string) {
-  if (!id || !body.includes(`subnote|${id}|`) && !body.includes(`subnote-card|${id}|`)) return;
-  for (const match of body.matchAll(/@\^<subnote(?:-card)?\|[^>]*>/g)) {
-    const parsed = parseNoteLink(match[0]);
-    if (parsed && 'kind' in parsed.link && parsed.link.kind === 'position' && parsed.link.noteId === id) {
-      return body.slice(0, match.index).split('\n').length;
-    }
   }
 }
 

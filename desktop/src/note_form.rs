@@ -8,17 +8,17 @@ use notatnik_core::note_table::{
 };
 
 #[derive(Clone)]
-struct Source {
+pub(crate) struct Source {
     note_id: String,
-    note_title: String,
-    table_id: String,
-    table_title: String,
-    local: bool,
+    pub(crate) note_title: String,
+    pub(crate) table_id: String,
+    pub(crate) table_title: String,
+    pub(crate) local: bool,
     text: std::sync::Arc<str>,
 }
 
 impl Source {
-    fn table(&self) -> Option<Table> {
+    pub(crate) fn table(&self) -> Option<Table> {
         Table::parse(&self.text)
     }
 }
@@ -61,7 +61,7 @@ pub struct ResponseForm {
 }
 
 impl Notebook {
-    fn form_sources(&self, cx: &Cx) -> Vec<Source> {
+    pub(crate) fn table_sources(&self, cx: &Cx) -> Vec<Source> {
         let Some(draft) = &self.draft else {
             return Vec::new();
         };
@@ -69,6 +69,9 @@ impl Notebook {
         let mut sources = Vec::new();
         let body = draft.body.read(cx).value_ref();
         let mut collect = |note: &Note, body: &str, media: &[Media], local| {
+            if !media.iter().any(|m| m.kind == "table") {
+                return;
+            }
             let markers: HashSet<_> = body
                 .lines()
                 .filter_map(rich_doc::media_id_from_line)
@@ -254,7 +257,7 @@ impl Notebook {
 
     fn select_form_table(&mut self, id: String, w: &mut Window, cx: &mut Cx) {
         let Some(source) = self
-            .form_sources(cx)
+            .table_sources(cx)
             .into_iter()
             .find(|source| source.table_id == id)
         else {
@@ -345,7 +348,7 @@ impl Notebook {
         let settings = self.form_settings.as_ref()?;
         let draft = self.draft.as_ref().filter(|draft| !draft.read_only)?;
         let c = self.colors();
-        let sources = self.form_sources(cx);
+        let sources = self.table_sources(cx);
         let source = sources
             .iter()
             .find(|source| settings.form.table.as_ref() == Some(&source.table_id));
@@ -797,7 +800,7 @@ impl Notebook {
                 .id(format!("form-{}", media.id))
                 .child(media.title.clone());
         };
-        let sources = self.form_sources(cx);
+        let sources = self.table_sources(cx);
         let source = sources
             .iter()
             .find(|source| form.table.as_ref() == Some(&source.table_id));
@@ -841,13 +844,17 @@ impl Notebook {
             |w, cx| {
                 let inputs = fields
                     .iter()
-                    .filter(|(_, column)| column.kind == Kind::Text)
+                    .filter(|(_, column)| matches!(column.kind, Kind::Text | Kind::Number))
                     .map(|(_, column)| {
                         (
                             column.id.clone(),
                             input(
                                 "",
-                                self.t("Wpisz odpowiedź", "Enter a response"),
+                                if column.kind == Kind::Number {
+                                    self.t("Wpisz liczbę", "Enter a number")
+                                } else {
+                                    self.t("Wpisz odpowiedź", "Enter a response")
+                                },
                                 false,
                                 w,
                                 cx,
@@ -1078,10 +1085,14 @@ impl Notebook {
                     Kind::Select | Kind::Status => {
                         self.t("Wybierz opcję", "Choose an option").into()
                     }
-                    Kind::Text => {
+                    Kind::Text | Kind::Number => {
                         let text = response.read(cx).inputs[&column.id].read(cx).value();
                         if text.is_empty() {
-                            self.t("Wpisz odpowiedź", "Enter a response").into()
+                            if column.kind == Kind::Number {
+                                self.t("Wpisz liczbę", "Enter a number").into()
+                            } else {
+                                self.t("Wpisz odpowiedź", "Enter a response").into()
+                            }
                         } else {
                             text.to_string()
                         }
@@ -1090,7 +1101,9 @@ impl Notebook {
                 .into_any_element();
         }
         match column.kind {
-            Kind::Text => Input::new(&response.read(cx).inputs[&column.id]).into_any_element(),
+            Kind::Text | Kind::Number => {
+                Input::new(&response.read(cx).inputs[&column.id]).into_any_element()
+            }
             Kind::Select | Kind::Status => div()
                 .bg(c.wash)
                 .rounded_md()
@@ -1159,7 +1172,7 @@ impl Notebook {
         let book_id = draft.original.book_id.clone();
         let source_note_id = (!draft.original.id.is_empty()).then(|| draft.original.id.clone());
         let Some(target) = self
-            .form_sources(cx)
+            .table_sources(cx)
             .into_iter()
             .find(|target| target.table_id == source.table_id)
         else {
@@ -1169,6 +1182,7 @@ impl Notebook {
             return;
         };
         let state = response.read(cx);
+        let mut invalid_number = None;
         let cells = form
             .fields
             .iter()
@@ -1189,9 +1203,24 @@ impl Notebook {
                             String::new()
                         }
                     });
-                (!value.trim().is_empty()).then(|| (column.id.clone(), value))
+                let value = column.kind.normalize_input(&value);
+                if column.kind == Kind::Number && !value.is_empty() && !column.kind.accepts(&value)
+                {
+                    invalid_number = Some(self.t(
+                        "Wpisz poprawną liczbę, np. -12,5.",
+                        "Enter a valid number, e.g. -12.5.",
+                    ));
+                }
+                (!value.trim().is_empty()).then(|| (column.id.clone(), value.into_owned()))
             })
             .collect();
+        if let Some(message) = invalid_number {
+            response.update(cx, |state, cx| {
+                state.message = Some((message, false));
+                cx.notify();
+            });
+            return;
+        }
         let row = Row {
             id: state
                 .response_id

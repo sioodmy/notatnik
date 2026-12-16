@@ -4728,6 +4728,7 @@ dependencies = [
  "if-addrs",
  "markup5ever_rcdom",
  "miniz_oxide 0.9.1",
+ "num-bigint",
  "pdf-extract",
  "png 0.18.1",
  "qrcode",

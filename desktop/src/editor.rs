@@ -1,7 +1,36 @@
 use super::*;
 use crate::rich_doc::{
-    Block, BlockKind, Mark, Run, hidden_blocks, parse_block_line, parse_inline_runs, project_runs,
+    Block, BlockKind, Mark, Run, enclosing_toggle_depth, hidden_blocks, parse_block_line,
+    parse_inline_runs, project_runs, toggle_parents,
 };
+
+fn widget_title(notebook: &Notebook, media: &Media) -> String {
+    let title = media.title.trim();
+    if !title.is_empty() {
+        return title.to_owned();
+    }
+    match media.kind.as_str() {
+        "kanban" => notebook.t("Tablica", "Board"),
+        "table" => notebook.t("Tabela", "Table"),
+        "form" => notebook.t("Formularz", "Form"),
+        "flashcards" => notebook.t("Fiszki", "Flashcards"),
+        "routine" => notebook.t("Rutyna", "Routine"),
+        "album" => notebook.t("Album", "Album"),
+        "sheet" => notebook.t("Kartka", "Sheet"),
+        "audio" => notebook.t("Nagranie", "Recording"),
+        _ => notebook.t("Widget", "Widget"),
+    }
+    .to_owned()
+}
+
+fn scope_offsets(depth: usize, parent: Option<usize>, step: f32) -> (f32, f32) {
+    let total = (depth.min(10) as f32) * step;
+    let Some(parent) = parent else {
+        return (0., total);
+    };
+    let lead = (parent.min(10) as f32) * step + 8.;
+    (lead, (total - lead).max(0.))
+}
 use crate::rich_editor::{RichEditor, RichEditorEvent, RichTextBlockElement};
 use gpui_component::{
     Sizable,
@@ -64,6 +93,7 @@ fn rich_text_from_runs_with_highlights(
                     highlights.push((cursor..end, base));
                 }
             }
+            Run::Query(q) => plain.push_str(&q.label("…", lang)),
             Run::Link(link) => {
                 plain.push_str(&link.pill());
                 highlights.push((
@@ -204,6 +234,9 @@ impl Notebook {
                     cx.notify();
                 }
                 RichEditorEvent::Suggestions => cx.notify(),
+                RichEditorEvent::OpenQuery(block, run, query) => {
+                    s.open_query(Some((*block, *run, query.clone())), w, cx);
+                }
                 RichEditorEvent::OpenLink(link) => s.follow_note_link(link, w, cx),
                 RichEditorEvent::OpenVariable(names) => {
                     if let Some(book_id) = s.draft.as_ref().map(|d| d.original.book_id.clone()) {
@@ -415,27 +448,44 @@ impl Notebook {
         let body = if full {
             body
         } else {
-            &body[..body.floor_char_boundary(4096.min(body.len()))]
+            let preview = &body[..body.floor_char_boundary(4096.min(body.len()))];
+            // Avoid exposing a partial encoded query at the card's text cutoff.
+            if body.len() > preview.len()
+                && let Some(start) = preview.rfind("@?{")
+                && !preview[start..].contains('}')
+            {
+                &preview[..start]
+            } else {
+                preview
+            }
         };
         let mut in_section = false;
+        let mut toggle_depths = Vec::new();
         for (n, line) in body
             .lines()
             .take(if full { usize::MAX } else { 12 })
             .enumerate()
         {
             let n = line_number.unwrap_or(n);
-            match parse_block_line(line) {
+            let parsed = parse_block_line(line);
+            let parent_depth = enclosing_toggle_depth(&mut toggle_depths, &parsed);
+            let (lead, pad) = scope_offsets(parsed.depth(), parent_depth, 24.);
+            match parsed {
                 Block::Media { id, .. } => {
                     if let Some(block) = media.iter().find(|b| b.id == id) {
                         lines = lines.child(
                             div()
                                 .id(("block-line", n))
-                                .when(in_section, |item| item.ml(px(14.)))
+                                .ml(px(lead + if in_section { 14. } else { 0. }))
+                                .when(parent_depth.is_some(), |item| {
+                                    item.border_l_1().border_color(c.line)
+                                })
+                                .pl(px(pad))
                                 .child(self.media_card(block, note, full, cx)),
                         );
                     }
                 }
-                Block::Text { kind, runs, depth } => {
+                Block::Text { kind, runs, .. } => {
                     let done = matches!(kind, BlockKind::Task { checked: true });
                     let heading = kind.heading_level();
                     let is_heading = heading.is_some();
@@ -443,8 +493,11 @@ impl Notebook {
                         .items_start()
                         .min_h(px(24.))
                         .gap_2()
-                        .pl(px((depth.min(10) * 24) as f32))
-                        .when(in_section && !is_heading, |item| item.ml(px(14.)))
+                        .ml(px(lead + if in_section && !is_heading { 14. } else { 0. }))
+                        .when(parent_depth.is_some(), |item| {
+                            item.border_l_1().border_color(c.line)
+                        })
+                        .pl(px(pad))
                         .when(!full, |item| item.text_color(c.ink.opacity(0.9)));
                     match kind {
                         BlockKind::Task { checked } => {
@@ -524,7 +577,9 @@ impl Notebook {
                         .get(&note.book_id)
                         .and_then(|view| view.notes.get(&note.id))
                         .and_then(|lines| lines.get(&n));
-                    let has_dates = runs.iter().any(|r| matches!(r, Run::Date(_)));
+                    let has_dates = runs
+                        .iter()
+                        .any(|r| matches!(r, Run::Date(_) | Run::Query(_)));
                     let line_body: AnyElement = if has_dates || annotations.is_some() {
                         // Build flat text + date pill ranges so time expressions anywhere on this
                         // line get highlighted in the date tag's color.
@@ -535,6 +590,7 @@ impl Notebook {
                             run_offsets.push(flat.len());
                             match run {
                                 Run::Text { text, .. } => flat.push_str(text),
+                                Run::Query(_) => flat.push('\u{fffc}'),
                                 Run::Link(link) => flat.push_str(&" ".repeat(link.pill().len())),
                                 Run::Date(tag) => {
                                     let s = flat.len();
@@ -625,6 +681,17 @@ impl Notebook {
                                         });
                                     }
                                 }
+                                Run::Query(q) => {
+                                    parts = flush_chunk(
+                                        parts,
+                                        &mut text_chunk,
+                                        &mut chunk_start,
+                                        &mut chunk_len,
+                                    );
+                                    parts = parts.child(
+                                        self.query_badge(q, self.saved_query_label(note, q)),
+                                    );
+                                }
                                 Run::Link(link) => {
                                     parts = flush_chunk(
                                         parts,
@@ -696,8 +763,16 @@ impl Notebook {
                     lines = lines.child(item.child(line_body));
                     if !full {
                         for (run, item) in runs.iter().enumerate() {
-                            if let Run::Link(NoteLink::Position(link)) = item && link.preview {
-                                lines = lines.child(self.note_preview_card(note, None, (n, run), link, cx));
+                            if let Run::Link(NoteLink::Position(link)) = item
+                                && link.preview
+                            {
+                                lines = lines.child(self.note_preview_card(
+                                    note,
+                                    None,
+                                    (n, run),
+                                    link,
+                                    cx,
+                                ));
                             }
                         }
                     }
@@ -1247,7 +1322,6 @@ impl Notebook {
                     )
                     .into_any_element()
             }
-
         }
     }
 
@@ -1495,6 +1569,7 @@ impl Notebook {
             (I::PenTool, "Canvas"),
             (I::Columns3, "Kanban"),
             (I::Table, self.t("Tabela", "Table")),
+            (I::Hash, self.t("Dane z tabeli", "Table data")),
             (I::Layers, self.t("Fiszki", "Flashcards")),
             (I::ListChecks, self.t("Rutyna", "Routine")),
             (I::ListChecks, self.t("Formularz", "Form")),
@@ -1519,9 +1594,10 @@ impl Notebook {
                             2 => s.open_sheet(None, w, cx),
                             3 => s.new_board(w, cx),
                             4 => s.new_table(w, cx),
-                            5 => s.new_flashcards(w, cx),
-                            6 => s.edit_draft_routine(None, w, cx),
-                            7 => s.new_form(w, cx),
+                            5 => s.open_query(None, w, cx),
+                            6 => s.new_flashcards(w, cx),
+                            7 => s.edit_draft_routine(None, w, cx),
+                            8 => s.new_form(w, cx),
                             _ => s.pick_file(Effect::AttachPdf, w, cx),
                         }
                         cx.notify();
@@ -1540,6 +1616,24 @@ impl Notebook {
             .child(motion::appear(menu, "insert-menu-entrance", 6.))
     }
 
+    fn move_widget_before(&mut self, id: &str, index: usize, window: &mut Window, cx: &mut Cx) {
+        let Some(body) = self.draft.as_ref().map(|draft| draft.body.clone()) else {
+            return;
+        };
+        body.update(cx, |editor, cx| {
+            editor.move_media_before(id, index, window, cx);
+        });
+    }
+
+    fn swap_widgets(&mut self, id: &str, other: &str, window: &mut Window, cx: &mut Cx) {
+        let Some(body) = self.draft.as_ref().map(|draft| draft.body.clone()) else {
+            return;
+        };
+        body.update(cx, |editor, cx| {
+            editor.swap_media(id, other, window, cx);
+        });
+    }
+
     pub fn editor(&self, draft: &Draft, w: &mut Window, cx: &mut Cx) -> Div {
         let c = self.colors();
         let note = &draft.original;
@@ -1547,26 +1641,16 @@ impl Notebook {
             .book(&note.book_id)
             .map_or("", |b| b.name.as_str())
             .to_owned();
-        let parent = self.subnote_parent(note);
-        let back_label = if let Some((parent, _)) = parent {
-            if parent.title.trim().is_empty() {
-                self.t("Notatka nadrzędna", "Parent note").to_owned()
-            } else {
-                parent.title.clone()
-            }
-        } else if name.is_empty() {
+        let back_label = if name.is_empty() {
             self.t("Wróć", "Back").to_owned()
         } else {
             name
         };
-        let creating_subnote = matches!(self.busy, Some(Effect::CreateSubnote(_)));
-        let frozen = draft.read_only || creating_subnote || self.busy == Some(Effect::Save);
+        let frozen = draft.read_only || self.busy == Some(Effect::Save);
         let has_changes = Self::draft_has_changes(draft, cx);
 
         let status_label =
-            if creating_subnote {
-                Some(self.t("Tworzenie podnotatki…", "Creating subnote…"))
-            } else if !note.id.is_empty() && self.book(&note.book_id).is_some_and(|b| b.connected) {
+            if !note.id.is_empty() && self.book(&note.book_id).is_some_and(|b| b.connected) {
                 Some(self.t("Autozapis", "Autosave"))
             } else if !note.id.is_empty() && !has_changes {
                 Some(self.t("Zapisano", "Saved"))
@@ -1584,16 +1668,7 @@ impl Notebook {
                         .gap(px(5.))
                         .child(icon(I::ChevronLeft).size(px(18.)))
                         .child(div().max_w(px(260.)).truncate().child(back_label)),
-                    {
-                        let parent = parent.map(|(note, line)| (note.id.clone(), line));
-                        move |s, w, cx| {
-                            if let Some((id, line)) = &parent {
-                                s.navigate_note_link(id, *line, w, cx);
-                            } else {
-                                s.finish(w, cx);
-                            }
-                        }
-                    },
+                    |s, w, cx| s.finish(w, cx),
                 )
                 .px(px(6.))
                 .text_size(px(15.))
@@ -1768,8 +1843,8 @@ impl Notebook {
             .iter()
             .filter(|media| media.kind == "table")
             .map(|media| {
-                let view = w.use_keyed_state(format!("table-view-{}", media.id), cx, |_, _| {
-                    crate::note_table::ViewState::default()
+                let view = w.use_keyed_state(format!("table-view-{}", media.id), cx, |_, cx| {
+                    crate::note_table::ViewState::new(cx)
                 });
                 (media.id.as_str(), view)
             })
@@ -1809,8 +1884,12 @@ impl Notebook {
                 }
                 match link {
                     NoteLink::Position(link) => {
-                        let card = self.note_preview_card(note, Some(draft), (block, run), link, cx);
-                        preview_cards.entry(block).or_default().push(card.into_any_element());
+                        let card =
+                            self.note_preview_card(note, Some(draft), (block, run), link, cx);
+                        preview_cards
+                            .entry(block)
+                            .or_default()
+                            .push(card.into_any_element());
                     }
                     NoteLink::Web { url, .. } => {
                         if let Some(source) = PreviewSource::for_url(url) {
@@ -1854,15 +1933,28 @@ impl Notebook {
                 .or_default()
                 .push(card.into_any_element());
         }
-        let visible_media = body_entity.read(cx).doc.blocks.iter().enumerate().filter_map(|(index, block)| {
-            if let Block::Media { id, .. } = block && hidden[index].is_none() {
-                Some(id.clone())
-            } else {
-                None
-            }
-        }).collect::<HashSet<_>>();
+        let visible_media = body_entity
+            .read(cx)
+            .doc
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| {
+                if let Block::Media { id, .. } = block
+                    && hidden[index].is_none()
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect::<HashSet<_>>();
         let mut data_widgets = HashMap::new();
-        for media in draft.media.iter().filter(|media| visible_media.contains(&media.id)) {
+        for media in draft
+            .media
+            .iter()
+            .filter(|media| visible_media.contains(&media.id))
+        {
             let widget = if let Some(view) = table_views.get(media.id.as_str()) {
                 self.table_widget(media, frozen, view, false, w, cx)
             } else if media.kind == "form" {
@@ -1897,20 +1989,30 @@ impl Notebook {
             media_by_id.entry(media.id.as_str()).or_insert(media);
         }
         let date = chrono::Local::now().date_naive();
+        let parents = toggle_parents(blocks);
         let mut doc_rows = col().w_full().gap(px(4.));
         let mut in_section = false;
         for (idx, block) in blocks.iter().enumerate() {
             if hidden[idx].is_some() {
                 continue;
             }
-            let indent = px((block.depth().min(10) * 26) as f32);
+            let parent_depth = parents[idx].map(|parent| blocks[parent].depth());
+            let (lead, pad) = scope_offsets(block.depth(), parent_depth, 26.);
             match block {
                 Block::Media { id, .. } => {
                     if let Some(&media) = media_by_id.get(id.as_str()) {
                         let selected = selection.head.block == idx;
+                        let media_id = id.clone();
+                        let swap_id = media_id.clone();
+                        let drag_title = widget_title(self, media);
+                        let move_tip = self.t("Przenieś widget", "Move widget");
                         doc_rows = doc_rows.child(
                             div()
-                                .pl(indent)
+                                .ml(px(lead + if in_section { 14. } else { 0. }))
+                                .when(parent_depth.is_some(), |item| {
+                                    item.border_l_1().border_color(c.line)
+                                })
+                                .pl(px(pad))
                                 .when(
                                     selected
                                         && matches!(
@@ -1929,8 +2031,24 @@ impl Notebook {
                                     },
                                 )
                                 .id(("editor-media", idx))
+                                .when(!frozen, |item| {
+                                    item.drag_over::<DraggedWidget>(move |style, drag, _, _| {
+                                        if drag.id == swap_id {
+                                            style
+                                        } else {
+                                            style.bg(c.red.opacity(0.08))
+                                        }
+                                    })
+                                    .on_drop(cx.listener(
+                                        move |s, drag: &DraggedWidget, window, cx| {
+                                            cx.stop_propagation();
+                                            if drag.id != media_id {
+                                                s.swap_widgets(&drag.id, &media_id, window, cx);
+                                            }
+                                        },
+                                    ))
+                                })
                                 .my_2()
-                                .when(in_section, |d| d.ml(px(14.)))
                                 .rounded_lg()
                                 .cursor_default()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1938,19 +2056,64 @@ impl Notebook {
                                 })
                                 .when(selected, |d| d.border_2().border_color(c.red))
                                 .child(
-                                    if let Some(scroll) = board_scrolls.get(media.id.as_str()) {
-                                        self.board_widget(draft, media, scroll, w, cx)
-                                    } else if let Some(widget) = data_widgets.remove(media.id.as_str()) {
-                                        widget
-                                    } else if let Some(view) =
-                                        flashcard_views.get(media.id.as_str())
-                                    {
-                                        self.flashcard_widget(media, frozen, view, cx)
-                                    } else if media.kind == "routine" {
-                                        self.note_routine_widget(media, note, true, cx)
-                                    } else {
-                                        self.media_card(media, note, true, cx)
-                                    },
+                                    row()
+                                        .w_full()
+                                        .items_start()
+                                        .gap_1()
+                                        .when(!frozen, |row| {
+                                            let dragged = DraggedWidget {
+                                                id: id.clone(),
+                                                title: drag_title.clone(),
+                                                colors: c,
+                                            };
+                                            row.child(
+                                                div()
+                                                    .id(("widget-grip", idx))
+                                                    .flex_none()
+                                                    .mt(px(8.))
+                                                    .w(px(22.))
+                                                    .h(px(28.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded_md()
+                                                    .cursor(CursorStyle::OpenHand)
+                                                    .text_color(c.dim)
+                                                    .hover(|grip| grip.bg(c.wash).text_color(c.ink))
+                                                    .tooltip(move |w, cx| {
+                                                        gpui_component::tooltip::Tooltip::new(
+                                                            move_tip,
+                                                        )
+                                                        .build(w, cx)
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_drag(dragged, |drag, _, _, cx| {
+                                                        cx.new(|_| drag.clone())
+                                                    })
+                                                    .child(icon(I::GripVertical).size(px(14.))),
+                                            )
+                                        })
+                                        .child(div().flex_1().min_w_0().child(
+                                            if let Some(scroll) =
+                                                board_scrolls.get(media.id.as_str())
+                                            {
+                                                self.board_widget(draft, media, scroll, w, cx)
+                                            } else if let Some(widget) =
+                                                data_widgets.remove(media.id.as_str())
+                                            {
+                                                widget
+                                            } else if let Some(view) =
+                                                flashcard_views.get(media.id.as_str())
+                                            {
+                                                self.flashcard_widget(media, frozen, view, cx)
+                                            } else if media.kind == "routine" {
+                                                self.note_routine_widget(media, note, true, cx)
+                                            } else {
+                                                self.media_card(media, note, true, cx)
+                                            },
+                                        )),
                                 ),
                         );
                     }
@@ -1958,16 +2121,28 @@ impl Notebook {
                 Block::Text { kind, .. } => {
                     let is_heading = kind.heading_level().is_some();
                     let mut block_row = row()
+                        .id(("editor-block", idx))
                         .w_full()
                         .items_start()
                         .gap_2()
+                        .when(!frozen, |row| {
+                            let insert_at = idx;
+                            row.drag_over::<DraggedWidget>(move |style, _, _, _| {
+                                style.border_t_2().border_color(c.red)
+                            })
+                            .on_drop(cx.listener(
+                                move |s, drag: &DraggedWidget, window, cx| {
+                                    cx.stop_propagation();
+                                    s.move_widget_before(&drag.id, insert_at, window, cx);
+                                },
+                            ))
+                        })
                         .when(is_heading && idx > 0, |r| r.mt_4())
-                        .pl(indent
-                            + if in_section && !is_heading {
-                                px(14.)
-                            } else {
-                                px(0.)
-                            });
+                        .ml(px(lead + if in_section && !is_heading { 14. } else { 0. }))
+                        .when(parent_depth.is_some(), |row| {
+                            row.border_l_1().border_color(c.line)
+                        })
+                        .pl(px(pad));
                     in_section |= is_heading;
 
                     match *kind {
@@ -2077,6 +2252,21 @@ impl Notebook {
             }
         }
 
+        if !frozen {
+            doc_rows = doc_rows.child(
+                div()
+                    .id("widget-drop-end")
+                    .w_full()
+                    .h(px(22.))
+                    .drag_over::<DraggedWidget>(move |style, _, _, _| {
+                        style.border_t_2().border_color(c.red)
+                    })
+                    .on_drop(cx.listener(|s, drag: &DraggedWidget, window, cx| {
+                        cx.stop_propagation();
+                        s.move_widget_before(&drag.id, usize::MAX, window, cx);
+                    })),
+            );
+        }
         let body_down = body_entity.clone();
         let body_right = body_entity.clone();
         let body_move = body_entity.clone();
@@ -2090,11 +2280,14 @@ impl Notebook {
             .min_h(px(340.))
             .pb(px(180.))
             .cursor(CursorStyle::IBeam)
-            .on_mouse_down(MouseButton::Right, cx.listener(move |s, event: &MouseDownEvent, w, cx| {
-                if !s.input_blocked() && s.card_date_target().is_none() {
-                    body_right.update(cx, |ed, cx| ed.handle_mouse_down(event, w, cx));
-                }
-            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, event: &MouseDownEvent, w, cx| {
+                    if !s.input_blocked() && s.card_date_target().is_none() {
+                        body_right.update(cx, |ed, cx| ed.handle_mouse_down(event, w, cx));
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, event: &MouseDownEvent, w, cx| {

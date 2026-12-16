@@ -16,6 +16,7 @@ pub struct History {
 
 impl Notebook {
     pub fn refresh_variables(&mut self, cx: &mut Cx) {
+        self.refresh_query_results(cx);
         let Some(draft) = &self.draft else { return };
         let original = &draft.original;
         let saved = self.note(&original.id).unwrap_or(original);
@@ -643,6 +644,8 @@ impl Notebook {
             .when(history.full, |d| d.size_full())
             .when(!history.full, |d| {
                 d.rounded(px(18.))
+                    .border_1()
+                    .border_color(c.line)
                     .shadow_xl()
                     .w(px(560.))
                     .max_w(relative(0.95))

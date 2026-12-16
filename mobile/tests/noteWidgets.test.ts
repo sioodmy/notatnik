@@ -1,4 +1,4 @@
-import { linkMarkup, parseNoteLink, positionLink, resolvePosition, subnoteLine } from '../src/noteLinks';
+import { linkMarkup, parseNoteLink, positionLink, resolvePosition } from '../src/noteLinks';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { headingChoices, resolveHeading } from '../src/headingChoices';
@@ -6,7 +6,7 @@ import { headingMarkup } from '../src/headingLinks';
 import { moveCard } from '../src/kanbanData';
 import { readDeck } from '../src/flashcardData';
 import type { Note } from '../src/model';
-import { applyNoteLink, applyVisibleEdit, hiddenBlocks, parseBlockLine, parseDocument, projectBlock, revealBlock, serializeBlock, serializeDocument, shiftBlockDepth, splitBlockOnEnter, toggleDisclosureStyle } from '../src/richText';
+import { applyNoteLink, applyVisibleEdit, hiddenBlocks, moveWidget, parseBlockLine, parseDocument, projectBlock, revealBlock, serializeBlock, serializeDocument, shiftBlockDepth, splitBlockOnEnter, swapWidgets, toggleDisclosure, toggleDisclosureStyle } from '../src/richText';
 import { readSocialPreview, socialPreviewSource } from '../src/socialPreviews';
 
 const draft: Note = {
@@ -14,17 +14,17 @@ const draft: Note = {
   body: '## Żółty plan\nPierwszy akapit.\n## Żółty plan\nDrugi akapit.', emoji: '', media: [], hidden: false,
 };
 
-test('note cards and subnotes round-trip through the same editor runs as pills', () => {
+test('cards round-trip and legacy subnote links become ordinary links', () => {
   const position = positionLink('two', 2, 'zadania', 'Łódź | 10%');
-  const child = { ...positionLink('three', 0, '', 'Szczegóły'), subnote: true };
-  for (const link of [position, { ...position, preview: true }, child, { ...child, preview: true }]) {
+  for (const link of [position, { ...position, preview: true }]) {
     const markup = linkMarkup(link);
     assert.deepEqual(parseNoteLink(markup)?.link, link);
     assert.equal(serializeDocument(parseDocument(`Zobacz ${markup}.\n`)), `Zobacz ${markup}.\n`);
   }
-  assert.equal(subnoteLine(`Plan\n${linkMarkup(position)}\n${linkMarkup({ ...child, preview: true })}`, 'three'), 3);
-  assert.equal(subnoteLine(linkMarkup(position), 'two'), undefined);
-  assert.equal(parseNoteLink('@^<subnote|three|1||Szczegóły>'), undefined);
+  for (const suffix of ['', '-card']) {
+    const body = `Zobacz @^<subnote${suffix}|three|0||Szczegóły>.`;
+    assert.equal(serializeDocument(parseDocument(body)), `Zobacz @^<note${suffix}|three|0||Szczegóły>.`);
+  }
 });
 
 test('heading suggestions search one notebook and preview matching headings in context', () => {
@@ -39,18 +39,40 @@ test('heading suggestions search one notebook and preview matching headings in c
   assert.equal(resolveHeading(found[0].link, draft, [privateOtherBook], 'pl'), undefined);
 });
 
-test('toggle headings and nested list blocks round-trip and reveal their ancestors', () => {
-  const body = '# Tytuł\n## [>] Sekcja\n### Szczegóły\n- [>] Lista\n\t!{attachment}\n- Obok\n## Następna';
+test('toggle headings keep an indented scope and let a line leave it', () => {
+  const body = '# Tytuł\n## Sekcja\n### Szczegóły\n- [>] Lista\n\t!{attachment}\n- Obok\n## Następna';
+  const adoptedBody = '# Tytuł\n## [>] Sekcja\n\t### Szczegóły\n\t- [>] Lista\n\t\t!{attachment}\n\t- Obok\n## Następna';
   const blocks = parseDocument(body);
-  assert.equal(serializeDocument(blocks), body);
-  const closed = new Set([blocks[1].id, blocks[3].id]);
-  assert.deepEqual(hiddenBlocks(blocks, closed), [undefined, undefined, blocks[1].id, blocks[1].id, blocks[1].id, blocks[1].id, undefined]);
-  assert.equal(revealBlock(blocks, closed, 4).size, 0);
-  const heading = blocks[2];
+  const adopted = toggleDisclosure(blocks, 1);
+  assert.equal(serializeDocument(adopted), adoptedBody);
+  const closed = new Set([adopted[1].id, adopted[3].id]);
+  assert.deepEqual(hiddenBlocks(adopted, closed), [undefined, undefined, adopted[1].id, adopted[1].id, adopted[1].id, adopted[1].id, undefined]);
+  assert.equal(revealBlock(adopted, closed, 4).size, 0);
+  assert.equal(serializeDocument(toggleDisclosure(adopted, 1)), body);
+  const heading = adopted[2];
   if (heading.type !== 'text') throw new Error('Expected H3');
-  assert.equal(serializeBlock(toggleDisclosureStyle(heading)), '### [>] Szczegóły');
-  const note = { ...draft, body };
+  assert.equal(serializeBlock(toggleDisclosureStyle(heading)), '\t### [>] Szczegóły');
+  const flat = parseDocument('## [>] Sekcja\nAkapit\n## Dalej');
+  assert.deepEqual(hiddenBlocks(flat, new Set([flat[0].id])), [undefined, undefined, undefined]);
+  const toggle = flat[0];
+  if (toggle.type !== 'text') throw new Error('Expected toggle');
+  const { blocks: split } = splitBlockOnEnter(toggle, 6, 'pl');
+  assert.equal(split[1].depth, 1);
+  assert.equal(serializeDocument(shiftBlockDepth([split[0], split[1], ...flat.slice(1)], 1, true)),
+    '## [>] Sekcja\n\nAkapit\n## Dalej');
+  const note = { ...draft, body: adoptedBody };
   assert.deepEqual(headingChoices(note, [], undefined, 'sekcja', -1, 'Bez tytułu', 'pl').map(choice => choice.level), [2]);
+});
+
+test('widgets can be dropped into a new place or swapped', () => {
+  const blocks = parseDocument('Akapit\n!{one}\nDalej\n!{two}');
+  const moved = moveWidget(blocks, 'one', 0);
+  assert.equal(serializeDocument(moved), '!{one}\nAkapit\nDalej\n!{two}');
+  assert.equal(moveWidget(moved, 'one', 0), moved);
+  assert.equal(serializeDocument(swapWidgets(moved, 'one', 'two')), '!{two}\nAkapit\nDalej\n!{one}');
+  const nested = parseDocument('## [>] Sekcja\n\t!{one}\nPoza');
+  assert.equal(serializeDocument(moveWidget(nested, 'one', 2)), '## [>] Sekcja\n!{one}\nPoza');
+  assert.equal(serializeDocument(swapWidgets(parseDocument('!{one}\n\t!{two}'), 'one', 'two')), '!{two}\n\t!{one}');
 });
 
 test('Enter in a toggle list creates a child and outdent keeps its siblings in the list', () => {

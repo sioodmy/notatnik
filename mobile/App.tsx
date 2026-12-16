@@ -315,7 +315,7 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
     {searching && <Search data={data} book={calendar || home ? undefined : book} anchor={anchor}
       open={(note, line) => { dismissSearch(); open(note, line); }} close={dismissSearch} />}
     {session && editingBook && (!session.original?.hidden || editingBook.unlocked) && <Editor key={session.draft.id ?? "new"} savedVariables={data.variables?.[editingBook.id]} remote={notes.find(n=>n.conflictOf===session.draft.id && n.revision===session.original?.revision) ?? notes.find(n=>n.id===session.draft.id)} acknowledge={acknowledge} session={session} book={editingBook} notes={notes} otherBytes={before} change={draft => change({ ...session, draft })}
-      mutate={mutate} showStory={showStory} openSubnote={note => edit({ draft: note, original: note, focusTitle: true })} close={(createdId, target) => {
+      mutate={mutate} showStory={showStory} close={(createdId, target) => {
         const note = target && notes.find(n => n.id === target.noteId);
         if (note && target) { open(note, target.line + 1, undefined, ('chip' in target ? target.chip.start : undefined)); return; }
         edit(undefined);

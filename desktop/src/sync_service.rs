@@ -24,6 +24,9 @@ use zeroize::Zeroizing;
 
 const PROTOCOL: &[u8] = b"sputnik/desktop-ipc/v1";
 const ENDPOINT: &str = "sync-endpoint.v1";
+/// Bump when command or media schema changes so an older running service is
+/// replaced instead of rejecting new data.
+const IPC_VERSION: u32 = 2;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_TIMEOUT: Duration = Duration::from_secs(90);
@@ -146,6 +149,7 @@ impl Link {
 
 #[derive(Serialize, Deserialize)]
 enum Session {
+    Version,
     Desktop,
     Stop,
 }
@@ -163,31 +167,38 @@ fn handle_client(
     events: &mpsc::Sender<Event>,
 ) -> Result<()> {
     let mut link = authenticate(stream, key, true)?;
-    // Bound the initial read even for an authenticated client.
-    link.0.get_ref().set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let request = link.receive::<Session>()?.context("Missing session type")?;
-    link.0.get_ref().set_read_timeout(None)?;
-    match request {
-        Session::Desktop => {
-            let Ok(_session) = session.try_lock() else {
-                return link.send(&Err::<(), _>("Sputnik jest już otwarty."));
-            };
-            let result = (|| {
-                link.send(&Ok::<_, String>(()))?;
-                while let Some(command) = link.receive()? {
-                    let (reply, result) = mpsc::sync_channel(1);
-                    events.send(Event::Command(command, reply))?;
-                    link.send(&result.recv()?)?;
-                }
-                Ok(())
-            })();
-            // Enqueue the reset before another desktop session can submit commands.
-            let _ = events.send(Event::Closed);
-            result
-        }
-        Session::Stop => {
-            events.send(Event::Stop(link))?;
-            Ok(())
+    loop {
+        // Bound each handshake read even for an authenticated client.
+        link.0.get_ref().set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        let Some(request) = link.receive::<Session>()? else {
+            return Ok(());
+        };
+        match request {
+            Session::Version => {
+                link.send(&Ok::<u32, String>(IPC_VERSION))?;
+            }
+            Session::Desktop => {
+                link.0.get_ref().set_read_timeout(None)?;
+                let Ok(_session) = session.try_lock() else {
+                    return link.send(&Err::<(), _>("Sputnik jest już otwarty."));
+                };
+                let result = (|| {
+                    link.send(&Ok::<_, String>(()))?;
+                    while let Some(command) = link.receive()? {
+                        let (reply, result) = mpsc::sync_channel(1);
+                        events.send(Event::Command(command, reply))?;
+                        link.send(&result.recv()?)?;
+                    }
+                    Ok(())
+                })();
+                // Enqueue the reset before another desktop session can submit commands.
+                let _ = events.send(Event::Closed);
+                return result;
+            }
+            Session::Stop => {
+                events.send(Event::Stop(link))?;
+                return Ok(());
+            }
         }
     }
 }
@@ -292,19 +303,53 @@ fn start_daemon() -> Result<()> {
     Ok(())
 }
 
-fn connect_or_start(dir: &Path) -> Result<Link> {
-    if let Ok(link) = Link::connect(dir) {
-        return Ok(link);
+enum Connect {
+    Ready(Link),
+    Incompatible,
+    Unavailable,
+}
+
+fn connect_checked(dir: &Path) -> Connect {
+    let Ok(mut link) = Link::connect(dir) else {
+        return Connect::Unavailable;
+    };
+    match link.request::<u32>(&Session::Version) {
+        Ok(Ok(version)) if version == IPC_VERSION => Connect::Ready(link),
+        _ => Connect::Incompatible,
     }
-    start_daemon()?;
+}
+
+fn connect_or_start(dir: &Path) -> Result<Link> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let mut started = false;
+    let mut replaced = false;
     loop {
-        match Link::connect(dir) {
-            Ok(link) => return Ok(link),
-            Err(error) if Instant::now() >= deadline => {
-                return Err(error).context("Nie można połączyć się z procesem synchronizacji");
+        match connect_checked(dir) {
+            Connect::Ready(link) => return Ok(link),
+            Connect::Incompatible if !replaced => {
+                // An older build can leave its service running with the same
+                // endpoint protocol but an outdated command/table schema.
+                replaced = true;
+                stop(dir)?;
+                start_daemon()?;
+                started = true;
             }
-            Err(_) => thread::sleep(Duration::from_millis(100)),
+            Connect::Incompatible => {
+                if Instant::now() >= deadline {
+                    bail!("Proces synchronizacji ma niezgodną wersję");
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Connect::Unavailable => {
+                if !started {
+                    start_daemon()?;
+                    started = true;
+                }
+                if Instant::now() >= deadline {
+                    bail!("Nie można połączyć się z procesem synchronizacji");
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }
@@ -370,5 +415,48 @@ pub fn run(arg: Option<&OsStr>) -> Result<()> {
         None | Some("--sync-daemon") => serve(&dir),
         Some("--stop") => stop(&dir),
         _ => bail!("Usage: sputnik-sync [--stop]"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_handshake_rejects_a_legacy_service() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let key = [7u8; 32];
+        publish_endpoint(dir.path(), listener.local_addr()?.port(), &key)?;
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut link = authenticate(stream, &key, true).unwrap();
+            // A legacy service only knows Desktop/Stop and closes on Version.
+            let _ = link.receive::<serde_json::Value>();
+        });
+        assert!(matches!(connect_checked(dir.path()), Connect::Incompatible));
+        server.join().expect("legacy server panicked");
+        Ok(())
+    }
+
+    #[test]
+    fn version_handshake_accepts_current_service_and_stop_works() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().to_owned();
+        let server = thread::spawn(move || serve(&path));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match connect_checked(dir.path()) {
+                Connect::Ready(link) => {
+                    drop(link);
+                    break;
+                }
+                _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                _ => bail!("service did not start"),
+            }
+        }
+        stop(dir.path())?;
+        server.join().expect("service thread panicked")?;
+        Ok(())
     }
 }

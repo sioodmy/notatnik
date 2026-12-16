@@ -1,3 +1,5 @@
+import { parseQuery, queryMarkup, queryResult, type TableQuery } from './tableQuery';
+import type { TableSource } from './formData';
 import { linkMarkup, linkPill, parseNoteLink, webLink, type NoteLink } from './noteLinks';
 import { socialPreviewSource } from './socialPreviews';
 import { maskVariableSyntax } from './variables';
@@ -15,6 +17,7 @@ export type Marks = {
 
 export type InlineRun =
   | { type: 'text'; text: string; marks: Marks }
+  | { type: 'query'; query: TableQuery; display?: string }
   | { type: 'date'; tag: Tag }
   | { type: 'link'; link: NoteLink };
 
@@ -43,7 +46,8 @@ export type RichBlock = TextBlock | MediaDocBlock;
 export type VisibleSpan = {
   start: number;
   end: number;
-  type: 'text' | 'date' | 'link';
+  type: 'text' | 'date' | 'link' | 'query';
+  query?: TableQuery;
   text: string;
   marks?: Marks;
   tag?: Tag;
@@ -181,6 +185,15 @@ function parseInlineInner(input: string, active: Marks): InlineRun[] {
   const syntax = maskVariableSyntax(input);
   let i = 0;
   while (i < input.length) {
+    if (syntax.startsWith('@?{', i)) {
+      const parsed = parseQuery(input.slice(i));
+      if (parsed) {
+        flush();
+        out.push({ type: 'query', query: parsed.query });
+        i += parsed.length;
+        continue;
+      }
+    }
     if (syntax[i] === '@' && (syntax[i + 1] === '<' || syntax[i + 1] === '^')) {
       const parsed = parseNoteLink(input.slice(i));
       if (parsed) {
@@ -282,7 +295,7 @@ export function serializeInlineRuns(runs: InlineRun[]): string {
   for (const run of normalized) {
     if (run.type !== 'text') {
       closeUntil(new Set());
-      out += run.type === 'date' ? tagText(run.tag) : linkMarkup(run.link);
+      out += run.type === 'query' ? queryMarkup(run.query) : run.type === 'date' ? tagText(run.tag) : linkMarkup(run.link);
       continue;
     }
     const desired = new Set<Mark>();
@@ -359,23 +372,63 @@ export function headingLevel(block: RichBlock): number | undefined {
   return block.type === 'text' && block.kind === 'heading' ? block.level ?? 2 : undefined;
 }
 
+// A toggle owns the following run of blocks indented deeper than it.
+export function toggleParents(blocks: RichBlock[]): Array<number | undefined> {
+  const stack: { index: number; depth: number }[] = [];
+  return blocks.map((block, index) => {
+    const depth = block.depth ?? 0;
+    while (stack.length > 0 && stack[stack.length - 1].depth >= depth) stack.pop();
+    const parent = stack.length ? stack[stack.length - 1].index : undefined;
+    if (block.type === 'text' && block.disclosure) stack.push({ index, depth });
+    return parent;
+  });
+}
+
 // A child points to the outermost closed block that hides it.
 export function hiddenBlocks(blocks: RichBlock[], closed: ReadonlySet<string>) {
-  let parent: { id: string; depth: number; level?: number } | undefined;
-  return blocks.map(block => {
-    const depth = block.depth ?? 0;
-    const level = headingLevel(block);
-    if (parent) {
-      const within = depth > parent.depth
-        || (depth === parent.depth && parent.level !== undefined && (level === undefined || level > parent.level));
-      if (!within) parent = undefined;
+  const parents = toggleParents(blocks);
+  return parents.map(start => {
+    let owner = start;
+    let outermost: string | undefined;
+    while (owner !== undefined) {
+      const parent = blocks[owner];
+      if (parent?.type === 'text' && parent.disclosure && closed.has(parent.id)) outermost = parent.id;
+      owner = parents[owner];
     }
-    const hiddenBy = parent?.id;
-    if (!parent && block.type === 'text' && block.disclosure && closed.has(block.id)) {
-      parent = { id: block.id, depth, level };
-    }
-    return hiddenBy;
+    return outermost;
   });
+}
+
+function headingSectionEnd(blocks: RichBlock[], index: number): number {
+  const parent = blocks[index];
+  const depth = parent?.depth ?? 0;
+  const level = parent ? headingLevel(parent) : undefined;
+  if (level === undefined) return index + 1;
+  let end = index + 1;
+  while (end < blocks.length) {
+    const block = blocks[end];
+    const blockDepth = block.depth ?? 0;
+    if (blockDepth > depth) {
+      end += 1;
+      continue;
+    }
+    const next = headingLevel(block);
+    if (blockDepth < depth || (next !== undefined && next <= level)) break;
+    end += 1;
+  }
+  return end;
+}
+
+function indentedChildEnd(blocks: RichBlock[], index: number): number {
+  const depth = blocks[index]?.depth ?? 0;
+  let end = index + 1;
+  while (end < blocks.length && (blocks[end].depth ?? 0) > depth) end += 1;
+  return end;
+}
+
+function withDepth(block: RichBlock, depth: number): RichBlock {
+  const next = depth > 0 ? depth : undefined;
+  return block.depth === next ? block : { ...block, depth: next };
 }
 
 export function revealBlock(blocks: RichBlock[], closed: ReadonlySet<string>, index: number): ReadonlySet<string> {
@@ -410,6 +463,22 @@ export function formatDatePill(tag: Tag, language: 'pl' | 'en'): string {
   return `\u00A0${label}${rhythm}\u00A0`;
 }
 
+// The native text input and its selection must use the same visible result.
+// Only the query itself is serialized, so refreshing a result never dirties a note.
+export function resolveQueries(block: RichBlock, sources: TableSource[], language: 'pl' | 'en'): RichBlock {
+  if (block.type !== 'text' || !block.runs.some(run => run.type === 'query')) return block;
+  let changed = false;
+  const runs = block.runs.map(run => {
+    if (run.type !== 'query') return run;
+    const source = sources.find(s => s.media.id === run.query.table);
+    const display = queryResult(run.query, source?.table, language)?.label ?? (language === 'pl' ? 'Brak danych' : 'Unavailable');
+    if (run.display === display) return run;
+    changed = true;
+    return { ...run, display };
+  });
+  return changed ? { ...block, runs } : block;
+}
+
 export function projectBlock(runs: InlineRun[], language: 'pl' | 'en'): {
   text: string;
   spans: VisibleSpan[];
@@ -423,6 +492,10 @@ export function projectBlock(runs: InlineRun[], language: 'pl' | 'en'): {
       const pill = formatDatePill(run.tag, language);
       text += pill;
       spans.push({ start, end: text.length, type: 'date', text: pill, tag: run.tag, runIndex: i });
+    } else if (run.type === 'query') {
+      const pill = run.display ?? '▦';
+      text += pill;
+      spans.push({ start, end: text.length, type: 'query', text: pill, query: run.query, runIndex: i });
     } else if (run.type === 'link') {
       const pill = linkPill(run.link);
       text += pill;
@@ -436,7 +509,7 @@ export function projectBlock(runs: InlineRun[], language: 'pl' | 'en'): {
 }
 
 export function withoutLinkLabels(projection: ReturnType<typeof projectBlock>) {
-  return projection.spans.map(span => span.type === 'link' ? ' '.repeat(span.text.length) : span.text).join('');
+  return projection.spans.map(span => span.type === 'link' || span.type === 'query' ? ' '.repeat(span.text.length) : span.text).join('');
 }
 
 export function marksAtSelection(
@@ -833,13 +906,68 @@ export function toggleDisclosureStyle(block: TextBlock): TextBlock {
   };
 }
 
+export function toggleDisclosure(blocks: RichBlock[], index: number): RichBlock[] {
+  const block = blocks[index];
+  if (block?.type !== 'text') return blocks;
+  const opening = block.kind === 'heading' && !block.disclosure;
+  const closing = block.kind === 'heading' && !!block.disclosure;
+  let next = blocks;
+  if (opening) {
+    const end = headingSectionEnd(blocks, index);
+    if (end > index + 1) {
+      next = blocks.map((item, itemIndex) => itemIndex > index && itemIndex < end
+        ? { ...item, depth: (item.depth ?? 0) + 1 }
+        : item);
+    }
+  } else if (closing) {
+    const end = indentedChildEnd(blocks, index);
+    if (end > index + 1) {
+      next = blocks.map((item, itemIndex) => itemIndex > index && itemIndex < end
+        ? withDepth(item, (item.depth ?? 0) - 1)
+        : item);
+    }
+  }
+  if (next === blocks) next = blocks.slice();
+  const current = next[index];
+  if (current?.type !== 'text') return blocks;
+  next[index] = toggleDisclosureStyle(current);
+  return next;
+}
+
+export function moveWidget(blocks: RichBlock[], mediaId: string, before: number): RichBlock[] {
+  const from = blocks.findIndex(block => block.type === 'media' && block.mediaId === mediaId);
+  if (from < 0) return blocks;
+  const index = Math.max(0, Math.min(before, blocks.length));
+  const landing = blocks[index]?.depth ?? 0;
+  if (from === index || (from + 1 === index && (blocks[from].depth ?? 0) === landing)) return blocks;
+  const next = blocks.slice();
+  const [block] = next.splice(from, 1);
+  const insertAt = index > from ? index - 1 : index;
+  const depth = next[insertAt]?.depth ?? 0;
+  next.splice(insertAt, 0, (block.depth ?? 0) === depth ? block : { ...block, depth: depth || undefined });
+  return next;
+}
+
+export function swapWidgets(blocks: RichBlock[], mediaId: string, otherId: string): RichBlock[] {
+  if (!mediaId || mediaId === otherId) return blocks;
+  const from = blocks.findIndex(block => block.type === 'media' && block.mediaId === mediaId);
+  const to = blocks.findIndex(block => block.type === 'media' && block.mediaId === otherId);
+  if (from < 0 || to < 0) return blocks;
+  const next = blocks.slice();
+  const left = next[from];
+  const right = next[to];
+  next[from] = { ...right, depth: left.depth };
+  next[to] = { ...left, depth: right.depth };
+  return next;
+}
+
 export function shiftBlockDepth(blocks: RichBlock[], index: number, outdent: boolean, replacement = blocks[index]): RichBlock[] {
   const block = blocks[index];
   if (!block) return blocks;
   const depth = block.depth ?? 0;
   const previous = blocks[index - 1];
   const canIndent = previous && ((previous.depth ?? 0) > depth
-    || ((previous.depth ?? 0) === depth && previous.type === 'text' && previous.kind === 'bullet' && previous.disclosure));
+    || ((previous.depth ?? 0) === depth && previous.type === 'text' && !!previous.disclosure));
   if (outdent ? depth === 0 : !canIndent) return blocks;
 
   let end = index + 1;
@@ -919,7 +1047,7 @@ export function splitBlockOnEnter(
     type: 'text',
     kind: nextKind,
     checked: nextKind === 'task' ? false : undefined,
-    depth: (block.depth ?? 0) + (block.disclosure && block.kind === 'bullet' ? 1 : 0) || undefined,
+    depth: (block.depth ?? 0) + (block.disclosure ? 1 : 0) || undefined,
     runs: rightRuns,
   };
   return { blocks: [leftBlock, rightBlock], focusIndex: 1, caretOffset: 0 };

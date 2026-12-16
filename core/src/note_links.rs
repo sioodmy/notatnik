@@ -2,12 +2,6 @@ use crate::feed::normalize_feed_url;
 use crate::note_widgets::{HeadingLink, decode_label, encode_label};
 use url::Url;
 
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct SubnoteDraft {
-    pub id: crate::model::Id,
-    pub title: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoteLink {
     Heading(HeadingLink),
@@ -24,7 +18,6 @@ pub struct PositionLink {
     pub anchor: String,
     pub label: String,
     pub preview: bool,
-    pub subnote: bool,
 }
 
 impl PositionLink {
@@ -35,7 +28,6 @@ impl PositionLink {
             anchor: anchor(raw),
             label: short_label(label),
             preview: false,
-            subnote: false,
         }
     }
 
@@ -169,6 +161,7 @@ impl NoteLink {
                 let line = fields.next()?.parse().ok()?;
                 let anchor = decode_label(fields.next()?)?;
                 let label = decode_label(fields.next()?)?;
+                // Read legacy child references as ordinary note links.
                 let subnote = kind.starts_with("subnote");
                 if label.trim().is_empty()
                     || label.contains(['\n', '\r'])
@@ -182,7 +175,6 @@ impl NoteLink {
                     anchor,
                     label,
                     preview: kind.ends_with("-card"),
-                    subnote,
                 })
             }
             _ => return None,
@@ -202,12 +194,7 @@ impl NoteLink {
                 format!("@^<{kind}|{}>", encode_label(url.as_str()))
             }
             Self::Position(link) => {
-                let kind = match (link.subnote, link.preview) {
-                    (false, false) => "note",
-                    (false, true) => "note-card",
-                    (true, false) => "subnote",
-                    (true, true) => "subnote-card",
-                };
+                let kind = if link.preview { "note-card" } else { "note" };
                 format!(
                     "@^<{kind}|{}|{}|{}|{}>",
                     link.note_id,
@@ -263,32 +250,19 @@ impl NoteLink {
     }
 }
 
-/// Return the source line of the relationship, using the same one-based lines
-/// as position links. The marker on the parent is the source of truth.
-pub fn subnote_line(body: &str, id: &str) -> Option<usize> {
-    if id.is_empty() {
-        return None;
-    }
-    let pill = format!("@^<subnote|{id}|");
-    let card = format!("@^<subnote-card|{id}|");
-    if !body.contains(&pill) && !body.contains(&card) {
-        return None;
-    }
-    for (index, line) in body.lines().enumerate() {
-        for marker in [&pill, &card] {
-            if line.match_indices(marker).any(|(start, _)| {
-                matches!(NoteLink::from_prefix(&line[start..]), Some((NoteLink::Position(link), _)) if link.subnote)
-            }) {
-                return Some(index + 1);
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_subnote_links_open_and_serialize_as_ordinary_links() {
+        for (legacy, current) in [("subnote", "note"), ("subnote-card", "note-card")] {
+            let source = format!("@^<{legacy}|other|0||Rozdział>");
+            let (link, length) = NoteLink::from_prefix(&source).unwrap();
+            assert_eq!(length, source.len());
+            assert_eq!(link.markup(), format!("@^<{current}|other|0||Rozdział>"));
+        }
+    }
 
     #[test]
     fn position_markup_round_trips_and_tracks_a_moved_line() {

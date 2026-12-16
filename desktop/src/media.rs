@@ -32,6 +32,7 @@ fn styled_transcript_text(
             Run::Text { text, .. } => {
                 plain.push_str(&text);
             }
+            Run::Query(_) => plain.push('\u{fffc}'),
             Run::Link(link) => plain.push_str(&link.pill()),
             Run::Date(tag) => {
                 plain.push('\u{00A0}');

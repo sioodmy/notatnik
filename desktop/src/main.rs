@@ -24,6 +24,7 @@ mod pdf_viewer;
 mod proofreading;
 mod rich_doc;
 mod rich_editor;
+mod scroll;
 mod search_list;
 mod sheet;
 mod social_preview;
@@ -31,6 +32,7 @@ mod store;
 mod themes;
 mod transcript;
 mod ui;
+mod table_query;
 mod variable_picker;
 mod variable_ui;
 mod whisper;
@@ -153,6 +155,7 @@ enum Panel {
     Share,
     Join,
     Date,
+    TableQuery,
     VariablePicker,
     Variables,
     Album,
@@ -193,7 +196,6 @@ struct Notebook {
     focus: FocusHandle,
     db: Snapshot,
     note_indices: HashMap<String, usize>,
-    subnote_parent_cache: std::cell::RefCell<Option<note_links::CachedParent>>,
     preview_theme: Option<&'static str>,
     selected: Option<String>,
     collapsed: bool,
@@ -256,6 +258,7 @@ struct Notebook {
     whisper_state: whisper::WhisperState,
     mic_mode: MicUiMode,
     variable_history: Option<variable_ui::History>,
+    table_query: Option<table_query::Setup>,
     variable_picker: Option<variable_picker::Picker>,
     variable_jump: Option<(String, usize, usize)>,
     note_link_jump: Option<(String, usize)>,
@@ -425,6 +428,7 @@ impl Notebook {
             whisper_state: whisper::WhisperState::Idle,
             mic_mode: MicUiMode::Idle,
             variable_history: None,
+            table_query: None,
             variable_picker: None,
             variable_jump: None,
             note_link_jump: None,
@@ -450,7 +454,6 @@ impl Notebook {
             secret: input("", "", true, w, cx),
             db: Snapshot::default(),
             note_indices: HashMap::new(),
-            subnote_parent_cache: Default::default(),
             preview_theme: None,
             selected: None,
             collapsed: false,
@@ -583,7 +586,7 @@ impl Notebook {
             }
             // A concurrent lock invalidates the snapshot, but a committed public
             // edit must still close its draft so a new note isn't created twice.
-            if matches!(effect, Effect::Save | Effect::CreateSubnote(_))
+            if effect == Effect::Save
                 && result.is_ok()
                 && self.draft.as_ref().is_some_and(|d| !d.original.hidden)
             {
@@ -658,11 +661,6 @@ impl Notebook {
                     self.cursor = 0;
                 }
                 self.close_after_save = false;
-                if matches!(effect, Effect::CreateSubnote(_))
-                    && let Some(draft) = &self.draft
-                {
-                    draft.body.update(cx, |editor, cx| editor.focus(w, cx));
-                }
                 self.message = Some(format!(
                     "{}: {error}",
                     self.t("Nie udało się wykonać operacji", "Operation failed")
@@ -886,11 +884,6 @@ impl Notebook {
                         return;
                     }
                 }
-                if let Effect::CreateSubnote(id) = effect
-                    && let Some(note) = self.note(&id.to_string()).cloned()
-                {
-                    self.edit(note, Some(0), w, cx);
-                }
                 if let Some(note) = recovered {
                     self.edit(*note, None, w, cx);
                     if let Some(d) = &mut self.draft {
@@ -1111,7 +1104,7 @@ impl Notebook {
         if self.link_search.is_some() {
             self.dismiss(w, cx);
         }
-        let saving = matches!(self.busy, Some(Effect::Save | Effect::CreateSubnote(_)))
+        let saving = self.busy == Some(Effect::Save)
             && !(self.returning_draft.is_some() && self.finish_after_live);
         // The lock job owns recovery of private drafts, even if the editor is already closed.
         if (self.finish_after_live
@@ -1156,7 +1149,7 @@ impl Notebook {
         self.refresh_image_library();
         self.db.variables.clear();
         self.variable_history = None;
-        if self.panel == Panel::VariablePicker {
+        if matches!(self.panel, Panel::VariablePicker | Panel::TableQuery) {
             self.dismiss(w, cx);
         }
         self.variable_jump = None;
@@ -1203,7 +1196,6 @@ impl Notebook {
     }
 
     fn index_note_ids(&mut self) {
-        self.subnote_parent_cache.get_mut().take();
         self.note_indices.clear();
         for (index, note) in self.db.notes.iter().enumerate() {
             self.note_indices.entry(note.id.clone()).or_insert(index);
@@ -1422,6 +1414,7 @@ impl Notebook {
             {
                 self.close_pdf_search(w, cx);
             }
+            (Panel::TableQuery, _) if self.query_key(key, ctrl, w, cx) => {}
             (_, "escape") => self.dismiss(w, cx),
             (Panel::VariablePicker, "tab") if self.tab_variable_picker(w, cx) => {}
             (Panel::VariablePicker, "enter") => self.confirm_variable_picker(w, cx),
@@ -1555,6 +1548,8 @@ fn main() -> anyhow::Result<()> {
         .with_assets(gpui_kit_assets::AllAssets)
         .run(|cx| {
             gpui_component::init(cx);
+            cx.set_global(scroll::Scrolling::load());
+            note_table::init(cx);
             ensure_ui_font_has_bold(cx);
             let _ = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
                 sheet::HANDWRITING_FONT_BYTES,

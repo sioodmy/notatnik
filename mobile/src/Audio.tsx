@@ -88,7 +88,7 @@ function buildDisplayPieces(text: string, language: 'pl' | 'en'): DisplayPiece[]
   return parseInlineRuns(text).map(run =>
     run.type === 'date'
       ? { kind: 'date', text: formatDatePill(run.tag, language) }
-      : { kind: 'text', text: run.type === 'link' ? linkLabel(run.link) : run.text },
+      : { kind: 'text', text: run.type === 'link' ? linkLabel(run.link) : run.type === 'query' ? '▦' : run.text },
   );
 }
 

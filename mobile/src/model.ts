@@ -56,7 +56,6 @@ export type Draft = {
   media: Media[];
 };
 export type Note = Draft & { id: string; revision: string; modified: number; lastMediaUse?: number; conflictOf?: string | null; inbox?: boolean; hidden: boolean };
-export type SubnoteDraft = { id: string; title: string };
 export type Hit = { id: string; line: number; text: string };
 export type Occurrence = Hit & { date: string; column: number; length: number; startTime?: string; endTime?: string; timeLabel?: string };
 export type RoutineItem = { id: string; label: string; since: string; archivedOn?: string };
@@ -89,7 +88,7 @@ export type Command =
   | { op: 'import'; json: string }
   | { op: 'createBook'; name: string; color: string }
   | { op: 'renameBook'; name: string; color: string; bookId: string }
-  | { op: 'saveNote'; base?: Pick<Draft,'title'|'emoji'|'body'|'media'>; wasHidden?: boolean; bookId: string; title: string; body: string; emoji: string; media: Media[]; id?: string; revision?: string; subnote?: SubnoteDraft }
+  | { op: 'saveNote'; base?: Pick<Draft,'title'|'emoji'|'body'|'media'>; wasHidden?: boolean; bookId: string; title: string; body: string; emoji: string; media: Media[]; id?: string; revision?: string }
   | { op: 'resolveConflict'; id: string; revision: string; originalRevision: string; keepVariant: boolean }
   | { op: 'deleteNote'; id: string; revision: string }
   | { op: 'move'; id: string; direction: 1 | -1 }
@@ -138,11 +137,10 @@ export function redact(snapshot: Snapshot): Snapshot {
   };
 }
 
-export function saveCommand({ id, revision, title, emoji, body, media, bookId }: Draft, original?: Note, subnote?: SubnoteDraft): Command {
+export function saveCommand({ id, revision, title, emoji, body, media, bookId }: Draft, original?: Note): Command {
   return {
     op: 'saveNote', bookId, title, emoji, body, media,
     ...(id ? { id, revision } : {}),
-    ...(subnote ? { subnote } : {}),
     ...(id && original ? {base:{title:original.title,emoji:original.emoji,body:original.body,media:original.media},wasHidden:original.hidden} : {}),
   };
 }

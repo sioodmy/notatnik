@@ -1,9 +1,10 @@
 //! SymPy math runner, RaTeX (KaTeX-grade pure-Rust TeX) SVG formula layout engine,
 //! plot SVG generator, and HiDPI resvg/tiny-skia rasterizer.
 
+use crate::{Colors, pdf_viewer::PagePalette};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gpui::RenderImage;
+use gpui::{RenderImage, Rgba};
 use image::{Frame, RgbaImage};
 use ratex_layout::{LayoutOptions, layout as ratex_layout_ast, to_display_list};
 use ratex_parser::parse as ratex_parse;
@@ -23,7 +24,7 @@ pub const HANDWRITING_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/Han
 
 /// Current math formula card render version. Bump whenever typography/layout changes so
 /// existing saved sheets automatically refresh stale cards on recalc.
-pub const MATH_RENDER_VERSION: u32 = 5;
+pub const MATH_RENDER_VERSION: u32 = 6;
 
 pub const STARTER_EXAMPLES: &[(&str, &str)] = &[
     ("R = 4 kOhm", "R = 4 kOhm"),
@@ -182,13 +183,19 @@ pub fn pixmap_to_render_image(pixmap: &tiny_skia::Pixmap) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(img)]))
 }
 
+fn parse_svg(svg_bytes: &[u8]) -> Option<usvg::Tree> {
+    let opts = usvg::Options {
+        fontdb: shared_fontdb(),
+        ..Default::default()
+    };
+    usvg::Tree::from_data(svg_bytes, &opts).ok()
+}
+
 pub fn rasterize_svg_to_pixmap(
     svg_bytes: &[u8],
     scale: f32,
 ) -> Option<(tiny_skia::Pixmap, f32, f32)> {
-    let mut opts = usvg::Options::default();
-    opts.fontdb = shared_fontdb();
-    let tree = usvg::Tree::from_data(svg_bytes, &opts).ok()?;
+    let tree = parse_svg(svg_bytes)?;
     let size = tree.size();
     let log_w = size.width().max(1.0);
     let log_h = size.height().max(1.0);
@@ -214,13 +221,30 @@ pub fn rasterize_svg_to_render_image(
     Some((pixmap_to_render_image(&pixmap), log_w, log_h))
 }
 
-pub fn decode_data_url_to_render_image(data_url: &str) -> Option<(Arc<RenderImage>, f32, f32)> {
+fn decode_data_url(data_url: &str) -> Option<(&str, Vec<u8>)> {
     let (header, payload) = data_url.split_once(',')?;
     let bytes = if header.contains(";base64") {
         STANDARD.decode(payload.as_bytes()).ok()?
     } else {
         payload.as_bytes().to_vec()
     };
+    Some((header, bytes))
+}
+
+pub fn svg_data_url_size(data_url: &str) -> Option<(f32, f32)> {
+    let (header, bytes) = decode_data_url(data_url)?;
+    if !header.starts_with("data:image/svg+xml") {
+        return None;
+    }
+    let size = parse_svg(&bytes)?.size();
+    Some((size.width(), size.height()))
+}
+
+pub fn decode_data_url_to_render_image(
+    data_url: &str,
+    pdf_palette: Option<PagePalette>,
+) -> Option<(Arc<RenderImage>, f32, f32)> {
+    let (header, bytes) = decode_data_url(data_url)?;
     if header.starts_with("data:image/svg+xml") {
         // Rasterize SVG cards at 3.5x so formulas remain razor-sharp on HiDPI displays
         // and when scaled up via OCR or canvas zoom.
@@ -231,7 +255,10 @@ pub fn decode_data_url_to_render_image(data_url: &str) -> Option<(Arc<RenderImag
     let w = rgba.width() as f32;
     let h = rgba.height() as f32;
     for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
+        let [r, g, b] = pdf_palette.map_or([px[0], px[1], px[2]], |palette| {
+            palette.map_pixel([px[0], px[1], px[2]])
+        });
+        px[..3].copy_from_slice(&[b, g, r]);
     }
     Some((Arc::new(RenderImage::new([Frame::new(rgba)])), w, h))
 }
@@ -525,10 +552,21 @@ fn fmt_tick(t: f64) -> String {
     }
 }
 
-fn build_plot_svg(plot: &PlotData) -> (f32, f32, String) {
-    const PLOT_COLORS: &[&str] = &[
-        "#484f86", "#2c6693", "#3b7a54", "#7a4e96", "#366879", "#4c5664",
-    ];
+fn build_plot_svg(plot: &PlotData, colors: Colors) -> (f32, f32, String) {
+    let series_colors = [
+        colors.red,
+        gpui::rgb(0x2c6693),
+        gpui::rgb(0x3b7a54),
+        gpui::rgb(0x7a4e96),
+        gpui::rgb(0x366879),
+        gpui::rgb(0xa65229),
+    ]
+    .map(|color| {
+        let color = super::contrasting_ink(color, colors, 3.0);
+        color_hex(color)
+    });
+    let dim = color_hex(colors.dim);
+    let line = color_hex(colors.line);
     let fallback_series;
     let series: &[PlotSeries] = if !plot.series.is_empty() {
         &plot.series
@@ -554,7 +592,7 @@ fn build_plot_svg(plot: &PlotData) -> (f32, f32, String) {
     for t in nice_ticks(xmin, xmax, 4) {
         let px = map_x(t);
         grid.push_str(&format!(
-            "<line x1=\"{px:.1}\" y1=\"{y0}\" x2=\"{px:.1}\" y2=\"{:.1}\" stroke=\"#ebe6df\" stroke-width=\"1\"/>\
+            "<line x1=\"{px:.1}\" y1=\"{y0}\" x2=\"{px:.1}\" y2=\"{:.1}\" stroke=\"{line}\" stroke-width=\"1\"/>\
              <text x=\"{px:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>",
             y0 + h,
             y0 + h + 17.0,
@@ -564,7 +602,7 @@ fn build_plot_svg(plot: &PlotData) -> (f32, f32, String) {
     for t in nice_ticks(ymin, ymax, 4) {
         let py = map_y(t);
         grid.push_str(&format!(
-            "<line x1=\"{x0}\" y1=\"{py:.1}\" x2=\"{:.1}\" y2=\"{py:.1}\" stroke=\"#ebe6df\" stroke-width=\"1\"/>\
+            "<line x1=\"{x0}\" y1=\"{py:.1}\" x2=\"{:.1}\" y2=\"{py:.1}\" stroke=\"{line}\" stroke-width=\"1\"/>\
              <text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
             x0 + w,
             x0 - 8.0,
@@ -577,14 +615,14 @@ fn build_plot_svg(plot: &PlotData) -> (f32, f32, String) {
     if ymin <= 0.0 && ymax >= 0.0 {
         let ay = map_y(0.0);
         axes.push_str(&format!(
-            "<line x1=\"{x0}\" y1=\"{ay:.1}\" x2=\"{:.1}\" y2=\"{ay:.1}\" stroke=\"#b8b0a7\" stroke-width=\"1.25\"/>",
+            "<line x1=\"{x0}\" y1=\"{ay:.1}\" x2=\"{:.1}\" y2=\"{ay:.1}\" stroke=\"{dim}\" stroke-width=\"1.25\"/>",
             x0 + w
         ));
     }
     if xmin <= 0.0 && xmax >= 0.0 {
         let ax = map_x(0.0);
         axes.push_str(&format!(
-            "<line x1=\"{ax:.1}\" y1=\"{y0}\" x2=\"{ax:.1}\" y2=\"{:.1}\" stroke=\"#b8b0a7\" stroke-width=\"1.25\"/>",
+            "<line x1=\"{ax:.1}\" y1=\"{y0}\" x2=\"{ax:.1}\" y2=\"{:.1}\" stroke=\"{dim}\" stroke-width=\"1.25\"/>",
             y0 + h
         ));
     }
@@ -604,7 +642,7 @@ fn build_plot_svg(plot: &PlotData) -> (f32, f32, String) {
             d.push_str(&format!("{}{px:.2} {py:.2}", if jump { "M" } else { "L" }));
             prev = Some(*p);
         }
-        let col = PLOT_COLORS[idx % PLOT_COLORS.len()];
+        let col = &series_colors[idx % series_colors.len()];
         paths.push_str(&format!(
             "<path d=\"{d}\" fill=\"none\" stroke=\"{col}\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
         ));
@@ -617,10 +655,10 @@ fn build_plot_svg(plot: &PlotData) -> (f32, f32, String) {
         let mut lx = x0;
         let ly = y0 + h + 38.0;
         for (idx, s) in series.iter().enumerate() {
-            let col = PLOT_COLORS[idx % PLOT_COLORS.len()];
+            let col = &series_colors[idx % series_colors.len()];
             let lbl: String = s.label.chars().take(18).collect();
             legend.push_str(&format!(
-                "<g transform=\"translate({lx:.1},{ly:.1})\"><rect y=\"-4\" width=\"14\" height=\"3\" rx=\"1.5\" fill=\"{col}\"/><text x=\"20\" y=\"1\" font-size=\"11.5\" fill=\"#4f4944\">{}</text></g>",
+                "<g transform=\"translate({lx:.1},{ly:.1})\"><rect y=\"-4\" width=\"14\" height=\"3\" rx=\"1.5\" fill=\"{col}\"/><text x=\"20\" y=\"1\" font-size=\"11.5\" fill=\"{dim}\">{}</text></g>",
                 escape_xml(&lbl)
             ));
             lx += (lbl.chars().count() as f64 * 7.2 + 34.0).max(76.0);
@@ -632,8 +670,8 @@ fn build_plot_svg(plot: &PlotData) -> (f32, f32, String) {
     let clip_id = "plot-clip";
     let markup = format!(
         "<defs><clipPath id=\"{clip_id}\"><rect x=\"{x0}\" y=\"{y0}\" width=\"{w}\" height=\"{h}\"/></clipPath></defs>\
-         <g font-family=\"{SANS_FONT}\" font-size=\"11\" fill=\"#6b645d\">\
-           <rect x=\"{x0}\" y=\"{y0}\" width=\"{w}\" height=\"{h}\" rx=\"4\" fill=\"#ffffff\" stroke=\"#e4ddd5\"/>\
+         <g font-family=\"{SANS_FONT}\" font-size=\"11\" fill=\"{dim}\">\
+           <rect x=\"{x0}\" y=\"{y0}\" width=\"{w}\" height=\"{h}\" rx=\"4\" fill=\"none\" stroke=\"{line}\"/>\
            {grid}{axes}\
            <g clip-path=\"url(#{clip_id})\">{paths}</g>\
            {legend}\
@@ -642,20 +680,30 @@ fn build_plot_svg(plot: &PlotData) -> (f32, f32, String) {
     (total_w, total_h, markup)
 }
 
-fn wrap_card_svg(width: f32, height: f32, content: &str, bg: &str, border: &str) -> String {
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.1}\" height=\"{height:.1}\" viewBox=\"0 0 {width:.1} {height:.1}\">\
-           <rect x=\"0.75\" y=\"0.75\" width=\"{:.1}\" height=\"{:.1}\" rx=\"12\" fill=\"{bg}\" stroke=\"{border}\" stroke-width=\"1.1\"/>\
-           {content}\
-         </svg>",
-        (width - 1.5).max(1.0),
-        (height - 1.5).max(1.0)
-    )
+fn wrap_formula_svg(width: f32, height: f32, content: &str) -> (String, f32, f32) {
+    let display_width = width * 0.82;
+    let display_height = height * 0.82;
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{display_width:.1}\" height=\"{display_height:.1}\" viewBox=\"0 0 {width:.1} {height:.1}\">{content}</svg>"
+    );
+    (svg, display_width, display_height)
 }
 
-pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, f32, f32) {
-    let pad_x = 18.0f32;
-    let pad_y = 13.0f32;
+fn color_hex(color: Rgba) -> String {
+    format!("#{:06x}", u32::from(color) >> 8)
+}
+
+pub fn build_formula_card_svg(
+    source: &str,
+    value: &MathEvalResult,
+    colors: Colors,
+) -> (String, f32, f32) {
+    let pad_x = 6.0f32;
+    let pad_y = 4.0f32;
+    let ink = color_hex(colors.ink);
+    let dim = color_hex(super::contrasting_ink(colors.dim, colors, 4.5));
+    let accent = color_hex(super::contrasting_ink(colors.red, colors, 4.5));
+    let line = color_hex(colors.line);
     let max_content_w = 640.0f32;
 
     if let Some(err) = value.error.as_deref().filter(|s| !s.is_empty()) {
@@ -680,7 +728,7 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
         for (i, line) in src_lines.iter().enumerate() {
             let y = pad_y + 14.0 + i as f32 * 18.0;
             body.push_str(&format!(
-                "<text x=\"{pad_x}\" y=\"{y:.1}\" font-family=\"{MONO_FONT}\" font-size=\"13\" fill=\"#6e655e\">{}</text>",
+                "<text x=\"{pad_x}\" y=\"{y:.1}\" font-family=\"{MONO_FONT}\" font-size=\"13\" fill=\"{dim}\">{}</text>",
                 escape_xml(line)
             ));
         }
@@ -688,7 +736,7 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
         for (i, line) in err_lines.iter().enumerate() {
             let y = err_top + 14.0 + i as f32 * 18.0;
             body.push_str(&format!(
-                "<text x=\"{pad_x}\" y=\"{y:.1}\" font-family=\"{SANS_FONT}\" font-size=\"13.5\" font-weight=\"500\" fill=\"#853e67\">{}</text>",
+                "<text x=\"{pad_x}\" y=\"{y:.1}\" font-family=\"{SANS_FONT}\" font-size=\"13.5\" font-weight=\"500\" fill=\"{accent}\">{}</text>",
                 escape_xml(line)
             ));
         }
@@ -699,14 +747,10 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
             .max()
             .unwrap_or(16);
         let width = (max_chars as f32 * 8.2 + pad_x * 2.0)
-            .clamp(220.0, 676.0)
+            .clamp(52.0, 676.0)
             .ceil();
         let height = (err_top + err_lines.len() as f32 * 18.0 + pad_y).ceil();
-        return (
-            wrap_card_svg(width, height, &body, "#f8f1f7", "#e6d3e2"),
-            width,
-            height,
-        );
+        return wrap_formula_svg(width, height, &body);
     }
 
     if let Some(plot) = &value.plot {
@@ -714,8 +758,8 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
             .input_latex
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|tex| render_tex_box(tex, max_content_w, 16.0, "#5c554e"));
-        let (gw, gh, graph_markup) = build_plot_svg(plot);
+            .map(|tex| render_tex_box(tex, max_content_w, 16.0, &dim));
+        let (gw, gh, graph_markup) = build_plot_svg(plot, colors);
         let header_h = header.as_ref().map_or(0.0, |h| h.height + 10.0);
         let width = (gw.max(header.as_ref().map_or(0.0, |h| h.width)) + pad_x * 2.0).ceil();
         let height = (pad_y + header_h + gh + pad_y).ceil();
@@ -728,14 +772,10 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
         }
         body.push_str(&format!(
             "<g transform=\"translate({:.1},{:.1})\">{graph_markup}</g>",
-            pad_x - 6.0,
+            pad_x,
             pad_y + header_h
         ));
-        return (
-            wrap_card_svg(width, height, &body, "#faf7f2", "#e6dfd7"),
-            width,
-            height,
-        );
+        return wrap_formula_svg(width, height, &body);
     }
 
     let input_tex = value.input_latex.as_deref().unwrap_or("");
@@ -747,18 +787,14 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
     let secondary_font = 15.5f32;
 
     if value.is_definition.unwrap_or(false) && !input_tex.is_empty() {
-        let def = render_tex_box(input_tex, max_content_w, main_font, "#23201e");
-        let width = (def.width + pad_x * 2.0).max(110.0).ceil();
+        let def = render_tex_box(input_tex, max_content_w, main_font, &ink);
+        let width = (def.width + pad_x * 2.0).max(24.0).ceil();
         let height = (def.height + pad_y * 2.0).ceil();
         let body = format!(
             "<g transform=\"translate({pad_x},{pad_y:.1})\">{}</g>",
             def.svg
         );
-        return (
-            wrap_card_svg(width, height, &body, "#f7f8fa", "#dde3ea"),
-            width,
-            height,
-        );
+        return wrap_formula_svg(width, height, &body);
     }
 
     let rel_op = if result_tex.contains('=')
@@ -769,11 +805,11 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
     } else {
         "="
     };
-    let colored_op = format!(r"\textcolor{{#484f86}}{{{rel_op}}}");
+    let colored_op = format!(r"\textcolor{{{accent}}}{{{rel_op}}}");
     let approx_suffix = if approx_tex.is_empty() {
         String::new()
     } else {
-        format!(r"\;\textcolor{{#8c8178}}{{\approx}}\;\textcolor{{#585049}}{{{approx_tex}}}")
+        format!(r"\;\textcolor{{{dim}}}{{\approx}}\;\textcolor{{{dim}}}{{{approx_tex}}}")
     };
     let inline_full = if input_tex.is_empty() {
         format!("{result_tex}{approx_suffix}")
@@ -791,10 +827,10 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
     let mut extra_secondary = if polar_tex.is_empty() {
         String::new()
     } else {
-        format!(r"\textcolor{{#8c8178}}{{\equiv}}\;\textcolor{{#585049}}{{{polar_tex}}}")
+        format!(r"\textcolor{{{dim}}}{{\equiv}}\;\textcolor{{{dim}}}{{{polar_tex}}}")
     };
 
-    let try_full_raw = render_tex_box_raw(&inline_full, main_font, "#23201e", true);
+    let try_full_raw = render_tex_box_raw(&inline_full, main_font, &ink, true);
     if try_full_raw.width <= max_content_w {
         rows.push(RowLayout {
             b: try_full_raw,
@@ -807,7 +843,7 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
         } else {
             format!(r"{input_tex}\;{colored_op}\;{result_tex}")
         };
-        let try_core = render_tex_box_raw(&inline_core, main_font, "#23201e", true);
+        let try_core = render_tex_box_raw(&inline_core, main_font, &ink, true);
         if try_core.width <= max_content_w {
             rows.push(RowLayout {
                 b: try_core,
@@ -817,7 +853,7 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
         } else {
             if !input_tex.is_empty() {
                 rows.push(RowLayout {
-                    b: render_tex_box(input_tex, max_content_w, secondary_font, "#615a53"),
+                    b: render_tex_box(input_tex, max_content_w, secondary_font, &dim),
                     secondary: false,
                     divider_after: true,
                 });
@@ -827,7 +863,7 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
                     &format!(r"{colored_op}\;{result_tex}"),
                     max_content_w,
                     main_font,
-                    "#23201e",
+                    &ink,
                 ),
                 secondary: false,
                 divider_after: false,
@@ -836,12 +872,12 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
         let mut parts = Vec::new();
         if !approx_tex.is_empty() {
             parts.push(format!(
-                r"\textcolor{{#8c8178}}{{\approx}}\;\textcolor{{#585049}}{{{approx_tex}}}"
+                r"\textcolor{{{dim}}}{{\approx}}\;\textcolor{{{dim}}}{{{approx_tex}}}"
             ));
         }
         if !polar_tex.is_empty() {
             parts.push(format!(
-                r"\textcolor{{#8c8178}}{{\equiv}}\;\textcolor{{#585049}}{{{polar_tex}}}"
+                r"\textcolor{{{dim}}}{{\equiv}}\;\textcolor{{{dim}}}{{{polar_tex}}}"
             ));
         }
         extra_secondary = parts.join(r"\qquad ");
@@ -849,13 +885,13 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
 
     if !extra_secondary.is_empty() {
         rows.push(RowLayout {
-            b: render_tex_box(&extra_secondary, max_content_w, secondary_font, "#544d47"),
+            b: render_tex_box(&extra_secondary, max_content_w, secondary_font, &dim),
             secondary: true,
             divider_after: false,
         });
     }
 
-    let content_w = rows.iter().map(|r| r.b.width).fold(100.0f32, f32::max);
+    let content_w = rows.iter().map(|r| r.b.width).fold(24.0f32, f32::max);
     let width = (content_w + pad_x * 2.0)
         .min(max_content_w + pad_x * 2.0)
         .ceil();
@@ -873,22 +909,19 @@ pub fn build_formula_card_svg(source: &str, value: &MathEvalResult) -> (String, 
         if row.divider_after {
             cursor_y += 7.0;
             fragments.push_str(&format!(
-                "<line x1=\"{pad_x}\" y1=\"{cursor_y:.1}\" x2=\"{:.1}\" y2=\"{cursor_y:.1}\" stroke=\"#e9e2da\" stroke-width=\"1\"/>",
+                "<line x1=\"{pad_x}\" y1=\"{cursor_y:.1}\" x2=\"{:.1}\" y2=\"{cursor_y:.1}\" stroke=\"{line}\" stroke-width=\"1\"/>",
                 width - pad_x
             ));
             cursor_y += 2.0;
         }
     }
     let height = (cursor_y + pad_y).ceil();
-    (
-        wrap_card_svg(width, height, &fragments, "#faf7f2", "#e6dfd7"),
-        width,
-        height,
-    )
+    wrap_formula_svg(width, height, &fragments)
 }
 
 pub fn formula_card_data_url(source: &str, value: &MathEvalResult) -> (String, f32, f32) {
-    let (svg, w, h) = build_formula_card_svg(source, value);
+    let (svg, w, h) =
+        build_formula_card_svg(source, value, crate::themes::selected("light").1.into());
     let data_url = format!(
         "data:image/svg+xml;base64,{}",
         STANDARD.encode(svg.as_bytes())
@@ -915,6 +948,7 @@ mod tests {
 
     #[test]
     fn renders_ratex_math_cards_and_plot_to_render_image() {
+        let colors = crate::themes::selected("dark").1.into();
         let samples = [
             (
                 "y^2 + 4 - y = 0",
@@ -972,19 +1006,25 @@ mod tests {
         ];
 
         for (src, res) in &samples {
-            let (svg, w, h) = build_formula_card_svg(src, res);
+            let (svg, w, h) = build_formula_card_svg(src, res, colors);
             // Must contain embedded KaTeX vector paths, not fallback <text>
             assert!(
                 svg.contains("<path"),
                 "expected RaTeX vector glyph paths for `{src}`"
             );
             assert!(
-                w > 90.0 && h > 36.0,
+                w > 20.0 && h > 12.0,
                 "unexpected size ({w}x{h}) for `{src}`"
             );
-            let (img, iw, ih) = rasterize_svg_to_render_image(svg.as_bytes(), 3.0).unwrap();
+            let (pixmap, iw, ih) = rasterize_svg_to_pixmap(svg.as_bytes(), 3.0).unwrap();
             assert!(iw >= w - 1.0 && ih >= h - 1.0);
-            assert!(img.size(0).width.0 > 0 && img.size(0).height.0 > 0);
+            assert_eq!(pixmap.pixel(0, 0).unwrap().alpha(), 0);
+            assert!(
+                pixmap
+                    .pixels()
+                    .iter()
+                    .any(|pixel| pixel.red() > 200 && pixel.alpha() == 255)
+            );
         }
 
         if let Ok(dump_path) = std::env::var("NOTATNIK_DUMP_MATH_PREVIEW") {
@@ -992,7 +1032,7 @@ mod tests {
             let mut y = 16.0f32;
             let mut max_w = 0.0f32;
             for (src, res) in &samples {
-                let (svg, w, h) = build_formula_card_svg(src, res);
+                let (svg, w, h) = build_formula_card_svg(src, res, colors);
                 let body = extract_svg_inner(&svg);
                 inner.push_str(&format!("<g transform=\"translate(16,{y:.1})\">{body}</g>"));
                 y += h + 16.0;
@@ -1021,8 +1061,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let (psvg, pw, ph) = build_formula_card_svg("plot sin(x)", &plot_res);
-        assert!(pw > 400.0 && ph > 200.0);
+        let (psvg, pw, ph) = build_formula_card_svg("plot sin(x)", &plot_res, colors);
+        assert!(pw > 350.0 && ph > 180.0);
         assert!(rasterize_svg_to_render_image(psvg.as_bytes(), 2.0).is_some());
     }
 }

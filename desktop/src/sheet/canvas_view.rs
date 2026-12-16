@@ -12,8 +12,9 @@ use super::markers::{
     marker_scope_index, outdent_marker, parse_hex_rgb, sorted_marker_boundaries, update_marker,
 };
 use super::math_render::{
-    MATH_RENDER_VERSION, MathEvalResult, decode_data_url_to_render_image, formula_card_data_url,
-    run_math_engine_scoped, supports_ocr_tex,
+    MATH_RENDER_VERSION, MathEvalResult, build_formula_card_svg, decode_data_url_to_render_image,
+    formula_card_data_url, rasterize_svg_to_render_image, run_math_engine_scoped, supports_ocr_tex,
+    svg_data_url_size,
 };
 use super::model::{
     EraserMode, FontKind, NibKind, PAGE_HEIGHT, PaperStyle, PointF, RectF, SHEET_WIDTH, SceneFile,
@@ -29,8 +30,8 @@ use super::pdf_drawer::{
     NotePdfRef, PdfDrawerState, PdfWorkReq, PdfWorkRes, decode_note_pdf, parse_pdf_bytes,
     start_pdf_worker,
 };
-use super::tablet::{TabletMonitor, TabletSample};
-use crate::store;
+use super::tablet::{StylusAction, StylusBindings, TabletMonitor, TabletSample};
+use crate::{Colors, pdf_viewer::PagePalette, store};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
@@ -64,6 +65,7 @@ pub enum DockMenu {
     Eraser,
     Shapes,
     Add,
+    Stylus,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -248,6 +250,7 @@ struct OcrReveal {
 }
 
 pub struct CanvasEditor {
+    colors: Colors,
     pub focus_handle: FocusHandle,
     pub read_only: bool,
     pub byte_limit: usize,
@@ -269,6 +272,9 @@ pub struct CanvasEditor {
     pub tool: ToolKind,
     pub last_shape: ShapeKind,
     pub dock_menu: Option<DockMenu>,
+    pub stylus_bindings: StylusBindings,
+    pub stylus_detected: Option<bool>,
+    stylus_drag_button: Option<MouseButton>,
     pub nib: NibKind,
     pub pen_color: String,
     pub pen_width: f32,
@@ -336,20 +342,51 @@ impl Focusable for CanvasEditor {
 #[derive(Default)]
 struct SheetImages(HashMap<String, Option<Arc<RenderImage>>>);
 
+fn stored_math(el: &SheetElement) -> Option<(&str, MathEvalResult)> {
+    let custom = el.custom_data.as_ref()?;
+    let source = custom
+        .get("renderedSource")
+        .and_then(|v| v.as_str())
+        .or_else(|| el.formula());
+    if let Some(source) = source
+        && let Some(signature) = custom.get("signature").and_then(|v| v.as_str())
+        && let Ok(value) = serde_json::from_str(signature)
+    {
+        return Some((source, value));
+    }
+    let latex = custom.get("ocr")?.get("sourceLatex")?.as_str()?;
+    el.formula().is_none().then_some((
+        latex,
+        MathEvalResult {
+            input_latex: Some(latex.to_owned()),
+            is_definition: Some(true),
+            ..Default::default()
+        },
+    ))
+}
+
 impl SheetImages {
-    fn prepare(&mut self, scene: &SheetScene) {
-        for id in scene
-            .elements
-            .iter()
-            .filter(|element| !element.is_deleted)
-            .filter_map(|element| element.file_id.as_ref())
-        {
+    fn prepare(&mut self, scene: &SheetScene, colors: Colors) {
+        let palette = PagePalette::new(colors);
+        for element in scene.elements.iter().filter(|el| !el.is_deleted) {
+            let Some(id) = &element.file_id else { continue };
             if !self.0.contains_key(id)
                 && let Some(file) = scene.files.get(id)
             {
-                let image =
-                    decode_data_url_to_render_image(&file.data_url).map(|(image, _, _)| image);
-                self.0.insert(id.clone(), image);
+                let math = stored_math(element).and_then(|(source, value)| {
+                    let (svg, _, _) = build_formula_card_svg(source, &value, colors);
+                    rasterize_svg_to_render_image(svg.as_bytes(), 3.5)
+                });
+                let pdf = element
+                    .custom_data
+                    .as_ref()
+                    .and_then(|data| data.get("pdfCrop"))
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let image = math.or_else(|| {
+                    decode_data_url_to_render_image(&file.data_url, pdf.then_some(palette))
+                });
+                self.0.insert(id.clone(), image.map(|(image, _, _)| image));
             }
         }
     }
@@ -360,10 +397,11 @@ pub(super) struct PreparedSheet {
     marker_tree: MarkerTree,
     image_cache: SheetImages,
     signature: u64,
+    colors: Colors,
 }
 
 impl PreparedSheet {
-    pub fn from_attachment(title: &str, data: Option<&str>) -> Self {
+    pub fn from_attachment(title: &str, data: Option<&str>, colors: Colors) -> Self {
         let mut scene: SheetScene = data
             .and_then(|data| STANDARD.decode(data.as_bytes()).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -371,13 +409,57 @@ impl PreparedSheet {
         scene.elements.retain(|element| !element.is_deleted);
         let marker_tree = build_marker_tree(&scene.markers);
         let signature = scene_signature(title, &scene);
+        for el in &mut scene.elements {
+            if el
+                .custom_data
+                .as_ref()
+                .and_then(|c| c.get("renderVersion"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                >= u64::from(MATH_RENDER_VERSION)
+            {
+                continue;
+            }
+            if let Some((source, value)) = stored_math(el) {
+                let (data_url, width, height) = formula_card_data_url(source, &value);
+                let custom = el.custom_data.as_mut().expect("stored math has metadata");
+                let scale = custom
+                    .get("cardScale")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0) as f32;
+                let (scale_x, scale_y) = el
+                    .file_id
+                    .as_ref()
+                    .and_then(|id| scene.files.get(id))
+                    .and_then(|file| svg_data_url_size(&file.data_url))
+                    .map_or((scale, scale), |(old_width, old_height)| {
+                        (el.width / old_width, el.height / old_height)
+                    });
+                custom["renderVersion"] = json!(MATH_RENDER_VERSION);
+                el.width = (width * scale_x).round().max(1.0);
+                el.height = (height * scale_y).round().max(1.0);
+                let file_id = Uuid::new_v4().simple().to_string();
+                scene.files.insert(
+                    file_id.clone(),
+                    SceneFile {
+                        id: file_id.clone(),
+                        data_url,
+                        mime_type: "image/svg+xml".into(),
+                        created: now_millis(),
+                    },
+                );
+                el.file_id = Some(file_id);
+                el.version += 1;
+            }
+        }
         let mut image_cache = SheetImages::default();
-        image_cache.prepare(&scene);
+        image_cache.prepare(&scene, colors);
         Self {
             scene,
             marker_tree,
             image_cache,
             signature,
+            colors,
         }
     }
 }
@@ -440,6 +522,7 @@ impl CanvasEditor {
             marker_tree,
             image_cache,
             signature,
+            colors,
         } = prepared;
         let start_y = focus_marker_id
             .as_deref()
@@ -525,6 +608,7 @@ impl CanvasEditor {
         let flash_marker = focus_marker_id.map(|id| (id, Instant::now()));
 
         let mut this = Self {
+            colors,
             focus_handle,
             read_only,
             byte_limit: byte_limit.max(64 * 1024),
@@ -546,6 +630,9 @@ impl CanvasEditor {
             },
             last_shape: ShapeKind::Rectangle,
             dock_menu: None,
+            stylus_bindings: StylusBindings::load(),
+            stylus_detected: None,
+            stylus_drag_button: None,
             nib: NibKind::Pen,
             pen_color: "#262423".into(),
             pen_width: 2.0,
@@ -576,7 +663,7 @@ impl CanvasEditor {
                 input: quick_jump_input,
                 cursor: 0,
             },
-            pdf: PdfDrawerState::new(note_pdfs),
+            pdf: PdfDrawerState::new(note_pdfs, PagePalette::new(colors)),
             pdf_tx,
             pdf_page_input,
             ocr: OcrClient::new(),
@@ -594,6 +681,7 @@ impl CanvasEditor {
             stroke_epoch: Instant::now(),
         };
         let _ = TabletMonitor::global();
+        cx.observe_global::<Colors>(|_, cx| cx.notify()).detach();
         if !this.read_only
             && this.scene.elements.iter().any(|el| {
                 !el.is_deleted
@@ -610,6 +698,35 @@ impl CanvasEditor {
             this.schedule_math_recalc(cx);
         }
         this
+    }
+
+    pub fn bind_stylus_button(
+        &mut self,
+        secondary: bool,
+        action: StylusAction,
+        cx: &mut Context<Self>,
+    ) {
+        let mut bindings = self.stylus_bindings;
+        if secondary {
+            bindings.secondary = action;
+        } else {
+            bindings.primary = action;
+        }
+        match bindings.save() {
+            Ok(()) => self.stylus_bindings = bindings,
+            Err(error) => self.set_notice(format!("Nie zapisano ustawień rysika. {error}"), cx),
+        }
+        cx.notify();
+    }
+
+    fn stylus_tool(&self, sample: TabletSample) -> Option<ToolKind> {
+        if sample.is_eraser {
+            Some(ToolKind::Eraser)
+        } else {
+            self.stylus_bindings
+                .action(sample)
+                .and_then(StylusAction::tool)
+        }
     }
 
     fn stroke_time_ms(&self) -> f64 {
@@ -1767,7 +1884,13 @@ impl CanvasEditor {
                             meta["sourceFormula"] = json!(item.formula);
                         }
                         if latex_only {
-                            el.custom_data = Some(json!({"ocr": meta}));
+                            el.custom_data = Some(json!({
+                                "ocr": meta,
+                                "renderedSource": item.formula,
+                                "renderVersion": MATH_RENDER_VERSION,
+                                "signature": sig,
+                                "cardScale": card_scale,
+                            }));
                             transcribed = true;
                         } else {
                             el.custom_data = Some(json!({
@@ -1923,6 +2046,7 @@ impl CanvasEditor {
                     bytes: bytes.clone(),
                     page_index,
                     target_w: tw,
+                    palette: self.pdf.palette,
                 });
             }
         }
@@ -1971,9 +2095,10 @@ impl CanvasEditor {
                 doc_id,
                 page_index,
                 target_w,
+                palette,
                 result,
             } => {
-                if doc_id != self.pdf.doc_id {
+                if doc_id != self.pdf.doc_id || palette != self.pdf.palette {
                     return;
                 }
                 self.pdf.pending.remove(&(page_index, target_w));
@@ -2005,8 +2130,9 @@ impl CanvasEditor {
                     Ok((bytes, mime, px_w, px_h)) => {
                         let natural_w = (px_w as f32 / 2.2).max(40.0);
                         let natural_h = (px_h as f32 / 2.2).max(24.0);
-                        let placed_y =
+                        let (placed_y, element) =
                             self.insert_raster_image_bytes(&bytes, mime, natural_w, natural_h);
+                        element.custom_data = Some(json!({"pdfCrop": true}));
                         self.pdf.selection = None;
                         if self.pdf.auto_collapse {
                             self.pdf.open = false;
@@ -2118,7 +2244,7 @@ impl CanvasEditor {
         mime: &str,
         natural_w: f32,
         natural_h: f32,
-    ) -> f32 {
+    ) -> (f32, &mut SheetElement) {
         let view_top = (-self.scroll_y).max(0.0);
         let stage_h = f32::from(self.last_stage_bounds.size.height).max(400.0) / self.zoom;
         let view_bot = view_top + stage_h;
@@ -2160,7 +2286,10 @@ impl CanvasEditor {
         self.scene.elements.push(el);
         self.selected_ids = HashSet::from([id]);
         self.tool = ToolKind::Select;
-        place_y
+        (
+            place_y,
+            self.scene.elements.last_mut().expect("inserted image"),
+        )
     }
 
     pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
@@ -2418,6 +2547,13 @@ impl CanvasEditor {
         cx: &mut Context<Self>,
     ) {
         cx.emit(SheetEvent::Activity);
+        let tablet = TabletMonitor::global().sample();
+        let barrel_action = self.stylus_bindings.action(tablet);
+        if self.dock_menu == Some(DockMenu::Stylus) && barrel_action.is_some() {
+            self.stylus_detected = Some(tablet.barrel_secondary);
+            cx.notify();
+            return;
+        }
         self.dock_menu = None;
         if self.editing_marker_id.is_some() {
             self.commit_rename_marker(w, cx);
@@ -2443,10 +2579,43 @@ impl CanvasEditor {
             return;
         }
 
-        // Middle mouse button OR Space held OR Hand tool -> Pan
-        if e.button == MouseButton::Middle
-            || (e.button == MouseButton::Left && (self.space_held || self.tool == ToolKind::Hand))
-        {
+        let stylus_tool = self.stylus_tool(tablet);
+        if self.stylus_drag_button.is_some() {
+            return;
+        }
+        if stylus_tool.is_some() && self.interaction.is_some() {
+            self.handle_stage_mouse_up(w, cx);
+        }
+        self.hover_tablet = tablet;
+        let tool = if self.space_held && e.button == MouseButton::Left {
+            ToolKind::Hand
+        } else if let Some(tool) = stylus_tool {
+            tool
+        } else if barrel_action.is_some() && e.button != MouseButton::Left {
+            return;
+        } else {
+            match e.button {
+                MouseButton::Middle => ToolKind::Hand,
+                MouseButton::Right if matches!(self.tool, ToolKind::Pen | ToolKind::Eraser) => {
+                    ToolKind::Eraser
+                }
+                MouseButton::Navigate(direction) if !self.read_only => {
+                    match direction {
+                        NavigationDirection::Back => self.undo(cx),
+                        NavigationDirection::Forward => self.redo(cx),
+                    }
+                    return;
+                }
+                MouseButton::Left => self.tool,
+                _ => return,
+            }
+        };
+
+        if self.read_only && tool != ToolKind::Hand {
+            return;
+        }
+        self.stylus_drag_button = stylus_tool.map(|_| e.button);
+        if tool == ToolKind::Hand {
             self.interaction = Some(DragInteraction::Pan {
                 start_win: e.position,
                 start_sx: self.scroll_x,
@@ -2455,60 +2624,13 @@ impl CanvasEditor {
             cx.notify();
             return;
         }
-
-        if self.read_only {
-            return;
-        }
-
         let scene_pt = self.viewport().window_to_scene(e.position);
-
-        // Wacom ExpressKeys / side barrel buttons mapped to Back/Forward -> Undo/Redo
-        if e.button == MouseButton::Navigate(NavigationDirection::Back) {
-            self.undo(cx);
-            return;
-        }
-        if e.button == MouseButton::Navigate(NavigationDirection::Forward) {
-            self.redo(cx);
-            return;
-        }
-
-        // Right mouse button (or Wacom stylus barrel button) quick-eraser while drawing
-        if e.button == MouseButton::Right && matches!(self.tool, ToolKind::Pen | ToolKind::Eraser) {
-            self.start_erase(scene_pt, w, cx);
-            return;
-        }
-
-        if e.button != MouseButton::Left {
-            return;
-        }
-
         self.focus_handle.focus(w, cx);
-
-        let tablet = TabletMonitor::global().sample();
-
-        // Wacom upper barrel button -> instant Pan from any tool (just like Krita / Xournal++)
-        if tablet.barrel_secondary {
-            self.interaction = Some(DragInteraction::Pan {
-                start_win: e.position,
-                start_sx: self.scroll_x,
-                start_sy: self.scroll_y,
-            });
-            cx.notify();
-            return;
-        }
-
-        // Flipped Wacom stylus eraser end OR lower barrel button -> instant Erase in Pen tool
-        if (tablet.is_eraser || tablet.barrel_primary)
-            && matches!(self.tool, ToolKind::Pen | ToolKind::Eraser)
-        {
-            self.start_erase(scene_pt, w, cx);
-            return;
-        }
 
         // Double click in Select edits existing Math card or Text element.
         // Intentionally disabled in Pen tool so rapid handwriting taps (dotting i, crossing t)
         // with a Wacom stylus never accidentally hijack the pen into an inline editor!
-        if e.click_count >= 2 && self.tool == ToolKind::Select {
+        if e.button == MouseButton::Left && e.click_count >= 2 && tool == ToolKind::Select {
             if let Some(hit) = self
                 .scene
                 .elements
@@ -2528,7 +2650,7 @@ impl CanvasEditor {
             }
         }
 
-        match self.tool {
+        match tool {
             ToolKind::Pin => {
                 self.add_marker_at(
                     None,
@@ -2743,15 +2865,19 @@ impl CanvasEditor {
     ) {
         cx.emit(SheetEvent::Activity);
         let scene_pt = self.viewport().window_to_scene(e.position);
-        self.hover_scene = Some(scene_pt);
         let tablet = TabletMonitor::global().sample();
+        let previous_tool = self.stylus_tool(self.hover_tablet);
+        self.hover_scene = Some(scene_pt);
         self.hover_tablet = tablet;
 
         let Some(mut inter) = self.interaction.take() else {
-            if matches!(
-                self.tool,
-                ToolKind::Eraser | ToolKind::MagicLasso | ToolKind::Pen
-            ) {
+            let tool = self.stylus_tool(tablet);
+            if previous_tool != tool
+                || matches!(
+                    tool.unwrap_or(self.tool),
+                    ToolKind::Eraser | ToolKind::MagicLasso | ToolKind::Pen
+                )
+            {
                 cx.notify();
             }
             return;
@@ -2761,14 +2887,15 @@ impl CanvasEditor {
         // the compositor dropped the button-release event, commit the stroke cleanly instead
         // of leaving a stuck ink ribbon following the hovering cursor.
         if e.pressed_button.is_none()
-            && matches!(
-                inter,
-                DragInteraction::DrawStroke { .. }
-                    | DragInteraction::Erase { .. }
-                    | DragInteraction::Lasso { .. }
-                    | DragInteraction::DrawShape { .. }
-                    | DragInteraction::Pan { .. }
-            )
+            && (self.stylus_drag_button.is_some()
+                || matches!(
+                    inter,
+                    DragInteraction::DrawStroke { .. }
+                        | DragInteraction::Erase { .. }
+                        | DragInteraction::Lasso { .. }
+                        | DragInteraction::DrawShape { .. }
+                        | DragInteraction::Pan { .. }
+                ))
         {
             self.interaction = Some(inter);
             self.handle_stage_mouse_up(w, cx);
@@ -3031,7 +3158,24 @@ impl CanvasEditor {
         cx.notify();
     }
 
+    fn handle_stage_button_up(
+        &mut self,
+        event: &MouseUpEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover_tablet = TabletMonitor::global().sample();
+        if self.stylus_drag_button.map_or(
+            !matches!(event.button, MouseButton::Navigate(_)),
+            |button| button == event.button,
+        ) {
+            self.handle_stage_mouse_up(w, cx);
+        }
+        cx.notify();
+    }
+
     pub fn handle_stage_mouse_up(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.stylus_drag_button = None;
         let Some(inter) = self.interaction.take() else {
             return;
         };
@@ -3830,7 +3974,20 @@ impl CanvasEditor {
     pub fn render_canvas_stage(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let entity = cx.entity().clone();
 
-        self.image_cache.prepare(&self.scene);
+        let colors = crate::themes::active(cx);
+        if self.colors != colors {
+            self.colors = colors;
+            self.image_cache.0.clear();
+            let palette = PagePalette::new(colors);
+            if self.pdf.palette != palette {
+                self.pdf.palette = palette;
+                self.pdf.page_cache.clear();
+                self.pdf.pending.clear();
+                self.pdf.error = None;
+                self.request_pdf_visible_pages(w);
+            }
+        }
+        self.image_cache.prepare(&self.scene, self.colors);
 
         if self.ocr_reveal.as_ref().is_some_and(|reveal| {
             cx.reduce_motion()
@@ -3871,7 +4028,7 @@ impl CanvasEditor {
         {
             CursorStyle::ClosedHand
         } else {
-            match self.tool {
+            match self.stylus_tool(self.hover_tablet).unwrap_or(self.tool) {
                 ToolKind::Hand => CursorStyle::OpenHand,
                 ToolKind::Text | ToolKind::Math => CursorStyle::IBeam,
                 ToolKind::Pin | ToolKind::Shape(_) => CursorStyle::Crosshair,
@@ -3880,64 +4037,32 @@ impl CanvasEditor {
             }
         };
 
-        div()
+        let mut stage = div()
             .id("sheet-stage-canvas")
             .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .bg(rgb(0xeeece9))
-            .cursor(cursor)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, e: &MouseDownEvent, w, cx| s.handle_stage_mouse_down(e, w, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|s, e: &MouseDownEvent, w, cx| s.handle_stage_mouse_down(e, w, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|s, e: &MouseDownEvent, w, cx| s.handle_stage_mouse_down(e, w, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Back),
-                cx.listener(|s, e: &MouseDownEvent, w, cx| s.handle_stage_mouse_down(e, w, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Forward),
-                cx.listener(|s, e: &MouseDownEvent, w, cx| s.handle_stage_mouse_down(e, w, cx)),
-            )
-            .on_mouse_move(
-                cx.listener(|s, e: &MouseMoveEvent, w, cx| s.handle_stage_mouse_move(e, w, cx)),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _: &MouseUpEvent, w, cx| s.handle_stage_mouse_up(w, cx)),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|s, _: &MouseUpEvent, w, cx| s.handle_stage_mouse_up(w, cx)),
-            )
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(|s, _: &MouseUpEvent, w, cx| s.handle_stage_mouse_up(w, cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|s, _: &MouseUpEvent, w, cx| s.handle_stage_mouse_up(w, cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Right,
-                cx.listener(|s, _: &MouseUpEvent, w, cx| s.handle_stage_mouse_up(w, cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Middle,
-                cx.listener(|s, _: &MouseUpEvent, w, cx| s.handle_stage_mouse_up(w, cx)),
-            )
+            .bg(self.colors.wash)
+            .cursor(cursor);
+        for button in [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::Navigate(NavigationDirection::Back),
+            MouseButton::Navigate(NavigationDirection::Forward),
+        ] {
+            stage = stage
+                .on_mouse_down(button, cx.listener(Self::handle_stage_mouse_down))
+                .on_mouse_up(button, cx.listener(Self::handle_stage_button_up))
+                .on_mouse_up_out(button, cx.listener(Self::handle_stage_button_up));
+        }
+        stage
+            .on_mouse_move(cx.listener(Self::handle_stage_mouse_move))
             .on_mouse_exit(cx.listener(|s, _, _, cx| {
                 s.hover_scene = None;
+                s.hover_tablet = TabletSample::default();
                 cx.notify();
             }))
             .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| s.handle_stage_scroll(e, cx)))
@@ -4015,12 +4140,12 @@ impl CanvasEditor {
                     size(px(paper_w + 2.0), px(paper_vis_h + 2.0)),
                 ),
                 corner_radii: Corners::all(px(2.0)),
-                background: rgba(0x3a322712).into(),
+                background: self.colors.line.into(),
                 border_widths: Edges::default(),
                 border_color: transparent_black(),
                 border_style: BorderStyle::Solid,
             });
-            window.paint_quad(fill(paper_rect, rgb(0xfffefa)));
+            window.paint_quad(fill(paper_rect, self.colors.paper));
 
             let clip_paper = vp.paper_clip();
             window.with_content_mask(Some(ContentMask { bounds: clip_paper }), |window| {
@@ -4088,8 +4213,10 @@ impl CanvasEditor {
                     }) => Some(hit_ids),
                     _ => None,
                 };
-                let lasso_hits: Option<&Vec<String>> = match &self.interaction {
-                    Some(DragInteraction::Lasso { captured, .. }) => Some(captured),
+                let lasso_hits: Option<HashSet<&str>> = match &self.interaction {
+                    Some(DragInteraction::Lasso { captured, .. }) => {
+                        Some(captured.iter().map(String::as_str).collect())
+                    }
                     _ => None,
                 };
 
@@ -4107,7 +4234,9 @@ impl CanvasEditor {
                         continue;
                     }
                     let dimmed = erase_hits.is_some_and(|set| set.contains(&el.id));
-                    let lassoed = lasso_hits.is_some_and(|list| list.contains(&el.id));
+                    let lassoed = lasso_hits
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(el.id.as_str()));
                     self.paint_element(el, &vp, dimmed, lassoed, window, cx);
                 }
 
@@ -4127,29 +4256,25 @@ impl CanvasEditor {
             if let Some(hp) = self.hover_scene {
                 let win_p = vp.scene_to_window(hp);
                 let tablet = self.hover_tablet;
-                let stylus_eraser = tablet.is_eraser || tablet.barrel_primary;
-                if self.tool == ToolKind::Eraser
-                    || (self.tool == ToolKind::Pen && stylus_eraser)
+                let stylus_tool = self.stylus_tool(tablet);
+                let hover_tool = stylus_tool.unwrap_or(self.tool);
+                if (hover_tool == ToolKind::Eraser && self.interaction.is_none())
                     || matches!(self.interaction, Some(DragInteraction::Erase { .. }))
                 {
                     let r = self.eraser_size;
                     let mut pb = PathBuilder::stroke(px(1.5));
                     add_circle_path(&mut pb, win_p, r);
                     if let Ok(path) = pb.build() {
-                        let ring_col = if stylus_eraser {
-                            rgba(0x484f86c8)
+                        let ring_col = if stylus_tool == Some(ToolKind::Eraser) {
+                            self.colors.red.opacity(0.784)
                         } else {
-                            rgba(0x504842b0)
+                            self.colors.ink.opacity(0.69)
                         };
                         window.paint_path(path, ring_col);
                     }
-                } else if self.tool == ToolKind::Pen && self.interaction.is_none() {
+                } else if hover_tool == ToolKind::Pen && self.interaction.is_none() {
                     let nib_r = (self.active_ink_width() * vp.zoom * 0.5).clamp(2.2, 22.0);
-                    let (r, g, b) =
-                        parse_hex_color(self.active_ink_color()).unwrap_or((0x26, 0x24, 0x23));
-                    let col = rgba(
-                        (u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | 0xa8,
-                    );
+                    let col = self.canvas_ink(self.active_ink_color(), 4.5).opacity(0.66);
                     let mut pb = PathBuilder::stroke(px(1.15));
                     add_circle_path(&mut pb, win_p, nib_r);
                     if let Ok(path) = pb.build() {
@@ -4165,13 +4290,13 @@ impl CanvasEditor {
                             border_style: BorderStyle::Solid,
                         });
                     }
-                } else if self.tool == ToolKind::MagicLasso && self.interaction.is_none() {
+                } else if hover_tool == ToolKind::MagicLasso && self.interaction.is_none() {
                     window.paint_quad(PaintQuad {
                         bounds: Bounds::centered_at(win_p, size(px(7.0), px(7.0))),
                         corner_radii: Corners::all(px(3.5)),
-                        background: rgba(0x484f86d0).into(),
+                        background: self.colors.red.opacity(0.816).into(),
                         border_widths: Edges::all(px(1.2)),
-                        border_color: rgb(0xfffefa).into(),
+                        border_color: self.colors.paper.into(),
                         border_style: BorderStyle::Solid,
                     });
                 }
@@ -4244,7 +4369,7 @@ impl CanvasEditor {
                                     point(px(px_x), px(py)),
                                     size(px(dot_r * 2.0), px(dot_r * 2.0)),
                                 ),
-                                rgb(0xcfc7bc),
+                                self.colors.dim.opacity(0.52),
                             ));
                             sx += step;
                         }
@@ -4260,9 +4385,9 @@ impl CanvasEditor {
                 while sx <= SHEET_WIDTH {
                     let px_x = left_x + sx * vp.zoom;
                     let col = if (sx as i32) % 100 == 0 {
-                        rgb(0xe3dcd3)
+                        self.colors.line
                     } else {
-                        rgb(0xf1ece5)
+                        self.colors.line.opacity(0.55)
                     };
                     window.paint_quad(fill(
                         Bounds::new(point(px(px_x), px(top_y)), size(px(1.0), px(vis_h))),
@@ -4275,9 +4400,9 @@ impl CanvasEditor {
                     if sy >= 0.0 {
                         let py = vp.paper_origin_y() + sy * vp.zoom;
                         let col = if (sy.round() as i32) % 100 == 0 {
-                            rgb(0xe3dcd3)
+                            self.colors.line
                         } else {
-                            rgb(0xf1ece5)
+                            self.colors.line.opacity(0.55)
                         };
                         window.paint_quad(fill(
                             Bounds::new(
@@ -4300,7 +4425,7 @@ impl CanvasEditor {
                             point(px(left_x), px(py)),
                             size(px(right_x - left_x), px(1.0)),
                         ),
-                        rgb(0xece6de),
+                        self.colors.line,
                     ));
                     sy += step;
                 }
@@ -4309,7 +4434,7 @@ impl CanvasEditor {
                 let vis_h = (f32::from(bounds.bottom()) - top_y).max(0.0);
                 window.paint_quad(fill(
                     Bounds::new(point(px(margin_x), px(top_y)), size(px(1.0), px(vis_h))),
-                    rgb(0xdbe1ef),
+                    self.colors.red.opacity(0.30),
                 ));
             }
         }
@@ -4323,7 +4448,7 @@ impl CanvasEditor {
             pb.move_to(point(px(left_x + 14.0), px(py)));
             pb.line_to(point(px(right_x - 14.0), px(py)));
             if let Ok(path) = pb.build() {
-                window.paint_path(path, rgb(0xdcd4ca));
+                window.paint_path(path, self.colors.line);
             }
             let lbl: SharedString = format!("Strona {}", p + 1).into();
             let font = Font {
@@ -4337,7 +4462,7 @@ impl CanvasEditor {
                 &[TextRun {
                     len: lbl.len(),
                     font,
-                    color: rgb(0xa0968c).into(),
+                    color: self.colors.dim.into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -4356,6 +4481,14 @@ impl CanvasEditor {
         }
     }
 
+    pub(super) fn canvas_ink(&self, hex: &str, minimum: f32) -> Rgba {
+        if hex == "#262423" {
+            return self.colors.ink;
+        }
+        let color = rgb(parse_hex_rgb(hex));
+        super::contrasting_ink(color, self.colors, minimum)
+    }
+
     fn paint_element(
         &self,
         el: &SheetElement,
@@ -4370,14 +4503,25 @@ impl CanvasEditor {
         } else {
             (el.opacity / 100.0).clamp(0.05, 1.0)
         };
-        let (sr, sg, sb) = parse_hex_color(&el.stroke_color).unwrap_or((38, 36, 35));
-        let stroke_col: Hsla = Rgba {
-            r: sr as f32 / 255.0,
-            g: sg as f32 / 255.0,
-            b: sb as f32 / 255.0,
-            a: opacity,
-        }
-        .into();
+        let contrast = if el.is_highlighter() { 1.8 } else { 4.5 };
+        let stroke_col: Hsla = self
+            .canvas_ink(&el.stroke_color, contrast)
+            .opacity(opacity)
+            .into();
+
+        let fill = parse_hex_color(&el.background_color).map(|(r, g, b)| {
+            let alpha = if Hsla::from(self.colors.paper).l < 0.5 {
+                opacity * 0.24
+            } else {
+                opacity
+            };
+            Rgba {
+                r: f32::from(r) / 255.0,
+                g: f32::from(g) / 255.0,
+                b: f32::from(b) / 255.0,
+                a: alpha,
+            }
+        });
 
         match el.kind.as_str() {
             "freedraw" => {
@@ -4396,7 +4540,7 @@ impl CanvasEditor {
                     let mut glow = PathBuilder::stroke(px(5.0 * vp.zoom));
                     glow.add_polygon(&win_pts, true);
                     if let Ok(path) = glow.build() {
-                        window.paint_path(path, rgba(0x484f863a));
+                        window.paint_path(path, self.colors.red.opacity(0.227));
                     }
                 }
 
@@ -4421,14 +4565,7 @@ impl CanvasEditor {
                     .min(f32::from(wb.size.height))
                     .min(16.0 * vp.zoom))
                     * 0.14;
-                if let Some((fr, fg, fb)) = parse_hex_color(&el.background_color) {
-                    let fill_col: Hsla = Rgba {
-                        r: fr as f32 / 255.0,
-                        g: fg as f32 / 255.0,
-                        b: fb as f32 / 255.0,
-                        a: opacity,
-                    }
-                    .into();
+                if let Some(fill_col) = fill {
                     window.paint_quad(PaintQuad {
                         bounds: wb,
                         corner_radii: Corners::all(px(r)),
@@ -4449,14 +4586,7 @@ impl CanvasEditor {
                 let tl = vp.scene_to_window(PointF::new(b.left, b.top));
                 let br = vp.scene_to_window(PointF::new(b.right, b.bottom));
                 let wb = Bounds::from_corners(tl, br);
-                if let Some((fr, fg, fb)) = parse_hex_color(&el.background_color) {
-                    let fill_col: Hsla = Rgba {
-                        r: fr as f32 / 255.0,
-                        g: fg as f32 / 255.0,
-                        b: fb as f32 / 255.0,
-                        a: opacity,
-                    }
-                    .into();
+                if let Some(fill_col) = fill {
                     let mut fp = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
                         fill_rule: FillRule::NonZero,
                     }));
@@ -4479,14 +4609,7 @@ impl CanvasEditor {
                     vp.scene_to_window(PointF::new(b.cx(), b.bottom)),
                     vp.scene_to_window(PointF::new(b.left, b.cy())),
                 ];
-                if let Some((fr, fg, fb)) = parse_hex_color(&el.background_color) {
-                    let fill_col: Hsla = Rgba {
-                        r: fr as f32 / 255.0,
-                        g: fg as f32 / 255.0,
-                        b: fb as f32 / 255.0,
-                        a: opacity,
-                    }
-                    .into();
+                if let Some(fill_col) = fill {
                     let mut fp = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
                         fill_rule: FillRule::NonZero,
                     }));
@@ -4639,14 +4762,15 @@ impl CanvasEditor {
                     .into_iter()
                     .map(|p| vp.scene_to_window(PointF::new(p[0], p[1])))
                     .collect();
-                let (r, g, b) = parse_hex_color(color).unwrap_or((38, 36, 35));
-                let col: Hsla = Rgba {
-                    r: r as f32 / 255.0,
-                    g: g as f32 / 255.0,
-                    b: b as f32 / 255.0,
-                    a: (*opacity / 100.0).clamp(0.05, 1.0),
-                }
-                .into();
+                let contrast = if *nib == NibKind::Highlighter {
+                    1.8
+                } else {
+                    4.5
+                };
+                let col: Hsla = self
+                    .canvas_ink(color, contrast)
+                    .opacity((*opacity / 100.0).clamp(0.05, 1.0))
+                    .into();
                 let mut pb = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
                     fill_rule: FillRule::NonZero,
                 }));
@@ -4666,7 +4790,7 @@ impl CanvasEditor {
                             }));
                         fill_pb.add_polygon(&win_pts, true);
                         if let Ok(path) = fill_pb.build() {
-                            window.paint_path(path, rgba(0x484f8614));
+                            window.paint_path(path, self.colors.red.opacity(0.078));
                         }
                     }
                     let mut pb = PathBuilder::stroke(px(1.5));
@@ -4678,15 +4802,15 @@ impl CanvasEditor {
                         pb.line_to(win_pts[0]);
                     }
                     if let Ok(path) = pb.build() {
-                        window.paint_path(path, rgba(0x484f86d8));
+                        window.paint_path(path, self.colors.red.opacity(0.847));
                     }
                     if let Some(&tip) = win_pts.last() {
                         window.paint_quad(PaintQuad {
                             bounds: Bounds::centered_at(tip, size(px(8.0), px(8.0))),
                             corner_radii: Corners::all(px(4.0)),
-                            background: rgb(0x484f86).into(),
+                            background: self.colors.red.into(),
                             border_widths: Edges::all(px(1.5)),
-                            border_color: rgb(0xfffefa).into(),
+                            border_color: self.colors.paper.into(),
                             border_style: BorderStyle::Solid,
                         });
                     }
@@ -4717,7 +4841,7 @@ impl CanvasEditor {
                         pb.line_to(point(win_pts[0].x + px(0.2), win_pts[0].y));
                     }
                     if let Ok(path) = pb.build() {
-                        window.paint_path(path, rgba(0xfffefad8));
+                        window.paint_path(path, self.colors.paper.opacity(0.85));
                     }
                 }
             }
@@ -4765,14 +4889,10 @@ impl CanvasEditor {
                 preview.stroke_width = self.pen_width;
                 preview.stroke_style = self.shape_style;
                 // Render preview cleanly
-                let (sr, sg, sb) = parse_hex_color(&preview.stroke_color).unwrap_or((38, 36, 35));
-                let col: Hsla = Rgba {
-                    r: sr as f32 / 255.0,
-                    g: sg as f32 / 255.0,
-                    b: sb as f32 / 255.0,
-                    a: 0.78,
-                }
-                .into();
+                let col: Hsla = self
+                    .canvas_ink(&preview.stroke_color, 4.5)
+                    .opacity(0.78)
+                    .into();
                 match kind {
                     ShapeKind::Line | ShapeKind::Arrow => {
                         let a = vp.scene_to_window(*start);
@@ -4828,9 +4948,9 @@ impl CanvasEditor {
                 window.paint_quad(PaintQuad {
                     bounds: mb,
                     corner_radii: Corners::all(px(3.0)),
-                    background: rgba(0x484f8614).into(),
+                    background: self.colors.red.opacity(0.078).into(),
                     border_widths: Edges::all(px(1.2)),
-                    border_color: rgba(0x484f86aa).into(),
+                    border_color: self.colors.red.opacity(0.667).into(),
                     border_style: BorderStyle::Solid,
                 });
             }
@@ -4842,7 +4962,7 @@ impl CanvasEditor {
                             point(x, vp.stage_bounds.top()),
                             size(px(1.0), vp.stage_bounds.size.height),
                         ),
-                        rgba(0x484f8666),
+                        self.colors.red.opacity(0.4),
                     ));
                 }
                 if let Some(sy) = snap_y {
@@ -4852,7 +4972,7 @@ impl CanvasEditor {
                             point(vp.stage_bounds.left(), y),
                             size(vp.stage_bounds.size.width, px(1.0)),
                         ),
-                        rgba(0x484f8666),
+                        self.colors.red.opacity(0.4),
                     ));
                 }
             }
@@ -4875,16 +4995,16 @@ impl CanvasEditor {
             corner_radii: Corners::all(px(4.0)),
             background: transparent_black().into(),
             border_widths: Edges::all(px(1.5)),
-            border_color: rgba(0x484f86b8).into(),
+            border_color: self.colors.red.opacity(0.722).into(),
             border_style: BorderStyle::Solid,
         });
         for hp in handle_points(sb) {
             window.paint_quad(PaintQuad {
                 bounds: Bounds::centered_at(hp, size(px(8.0), px(8.0))),
                 corner_radii: Corners::all(px(4.0)),
-                background: rgb(0xffffff).into(),
+                background: self.colors.paper.into(),
                 border_widths: Edges::all(px(1.5)),
-                border_color: rgb(0x484f86).into(),
+                border_color: self.colors.red.into(),
                 border_style: BorderStyle::Solid,
             });
         }
@@ -5181,6 +5301,50 @@ mod tests {
         el.id = id.into();
         el.custom_data = Some(json!({ "formula": expr }));
         el
+    }
+
+    #[::core::prelude::v1::test]
+    fn upgrades_saved_math_without_evaluating_it_again() {
+        let value = MathEvalResult {
+            input_latex: Some("2 + 2".into()),
+            latex: Some("4".into()),
+            ..Default::default()
+        };
+        let mut el = formula_el("math", 50.0, 100.0, "2 + 2");
+        el.width = 180.0;
+        el.height = 75.0;
+        el.file_id = Some("old".into());
+        el.custom_data = Some(json!({
+            "formula": "2 + 2",
+            "renderVersion": 5,
+            "signature": serde_json::to_string(&value).unwrap(),
+        }));
+        let old_file = SceneFile {
+            id: "old".into(),
+            data_url: "data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"50\"/>".into(),
+            mime_type: "image/svg+xml".into(),
+            created: 0,
+        };
+        let scene = SheetScene {
+            elements: vec![el],
+            files: HashMap::from([(old_file.id.clone(), old_file)]),
+            ..Default::default()
+        };
+        let encoded = STANDARD.encode(serde_json::to_vec(&scene).unwrap());
+        let colors = crate::themes::selected("violet").1.into();
+        let upgraded = PreparedSheet::from_attachment("Test", Some(&encoded), colors);
+        let el = &upgraded.scene.elements[0];
+        let (_, width, height) = formula_card_data_url("2 + 2", &value);
+        assert_eq!((el.x, el.y), (50.0, 100.0));
+        assert_eq!(
+            (el.width, el.height),
+            ((width * 1.5).round(), (height * 1.5).round())
+        );
+        assert_eq!(
+            el.custom_data.as_ref().unwrap()["renderVersion"],
+            MATH_RENDER_VERSION
+        );
+        assert!(upgraded.image_cache.0[el.file_id.as_ref().unwrap()].is_some());
     }
 
     #[::core::prelude::v1::test]

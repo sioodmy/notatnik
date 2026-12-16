@@ -4,18 +4,50 @@ Natywna aplikacja Rust/GPUI. Nie wymaga przeglądarki, konta ani połączenia
 sieciowego do pracy lokalnej. `desktop/` jest samodzielnym pakietem; potrzebuje
 sąsiedniego katalogu `core/`.
 
-## Uruchomienie
+## Instalacja i uruchomienie
 
-Użyj aktualnego stabilnego Rust. Na Windows wybierz toolchain MSVC, Visual
-Studio Build Tools z C++ i Windows SDK (w tym `fxc.exe`). Na Linuksie potrzebne
-są sterownik graficzny z obsługą Vulkan, Wayland lub X11, fontconfig, xkbcommon,
-ALSA oraz portal plików XDG. Listę pakietów dla Ubuntu zawiera
-[workflow](../.github/workflows/desktop.yml).
+Na Linuksie z Nix uruchom `nix run .` z katalogu repozytorium lub zainstaluj
+paczkę przez `nix profile install .`. Paczka zawiera aplikację, demona
+`sputnik-sync`, interpreter Pythona i skrypty Kartki oraz OCR. Flake obsługuje
+Linux x86_64 i aarch64.
 
-Do obliczeń matematycznych i lokalnego OCR pisma odręcznego kartka korzysta
-opcjonalnie z Pythona z pakietem SymPy (`sheet/requirements.txt`). W `nix-shell`
-ta zależność jest dostępna od razu. Możesz wskazać interpreter przez
+Na NixOS zaimportuj `notatnik.nixosModules.default` z tego flake'a
+i ustaw `programs.sputnik.enable = true`. Włącza to usługę systemd użytkownika,
+która rusza przy logowaniu. Przy instalacji przez profil Nix tę samą usługę
+można włączyć na koncie poleceniem:
+
+```sh
+systemctl --user enable --now ~/.nix-profile/lib/systemd/user/sputnik-sync.service
+```
+
+Windows x64: uruchom `sputnik-desktop-setup.exe` z wydania desktopowego.
+Instalator Inno Setup działa na koncie użytkownika, dodaje skrót w menu Start,
+uruchamia demona przy logowaniu i zatrzymuje go przed aktualizacją lub
+odinstalowaniem. Odinstalowanie pozostawia bibliotekę użytkownika. Do
+opcjonalnych funkcji Kartki na Windows zainstaluj Pythona i pakiety z
+`sheet/requirements.txt`. Interpreter można wskazać przez
 `NOTATNIK_SHEET_PYTHON`.
+
+Dostępne jest też archiwum linuksowe z CI. Rozpakuj je w całości i uruchom
+`sputnik-desktop`. Aplikacja uruchamia demona przy pierwszym otwarciu także
+bez skonfigurowanego autostartu. Demon nasłuchuje dla udostępnionych
+notatników i cyklicznie synchronizuje połączone notatniki po zamknięciu okna.
+Polecenie `sputnik-sync --stop` zatrzymuje ręcznie uruchomiony proces.
+
+Dane lokalne pozostają w `$XDG_DATA_HOME/notatnik` (domyślnie
+`~/.local/share/notatnik`) lub `%LOCALAPPDATA%\Notatnik\data`. Do przenoszenia
+używaj kopii JSON w Ustawieniach. Zwykłe notatki w kopii można odczytać bez
+hasła, a sejf pozostaje zaszyfrowany. Import dodaje oddzielne notatniki
+i przywraca preferencje.
+
+## Budowanie lokalne
+
+Na Linuksie użyj `nix develop` z katalogu repozytorium. Poza Nix aplikacja
+wymaga sterownika z obsługą Vulkan, Wayland lub X11, fontconfig, xkbcommon,
+ALSA oraz portalu plików XDG. Listę pakietów dla Ubuntu zawiera
+[workflow](../.github/workflows/desktop.yml). Na Windows wybierz stabilny
+toolchain MSVC i Visual Studio Build Tools z C++ i Windows SDK, w tym
+`fxc.exe`. Workflow zawiera też kroki złożenia i sprawdzenia instalatora.
 
 W katalogu `desktop/`:
 
@@ -23,13 +55,6 @@ W katalogu `desktop/`:
 cargo check --locked --all-targets -j 2
 cargo run --locked --release -j 2
 ```
-
-Wydanie z CI zawiera edytor kartki w podkatalogu `sheet/`. Rozpakuj całe archiwum i uruchom `sputnik-desktop` (Linux) lub
-`sputnik-desktop.exe` (Windows). Dane lokalne trafiają do katalogu danych
-użytkownika: `$XDG_DATA_HOME/notatnik` (domyślnie `~/.local/share/notatnik`)
-lub `%LOCALAPPDATA%\Notatnik\data`. Do przenoszenia używaj kopii JSON w
-Ustawieniach. Zwykłe notatki w kopii można odczytać bez hasła; sejf pozostaje
-zaszyfrowany. Import dodaje oddzielne notatniki i przywraca preferencje.
 
 ## Praca z notatkami
 
@@ -172,11 +197,10 @@ wersja Sputnika z obsługą tego rodzaju załącznika na obu urządzeniach.
    wyłącznie zaufanej osobie. Kod zapewnia dostęp do **całego notatnika**,
    ale nie zawiera hasła do sejfu. Nie publikuj go i usuń z historii schowka.
 4. Na drugim urządzeniu wybierz „Dołącz z kodem” i wklej kod. Sputnik
-   zostanie pobrany przez bezpośrednie szyfrowane połączenie. Obie aplikacje
-   muszą działać w czasie wymiany. W razie problemu sprawdź adres, łączność
-   i zezwolenie zapory dla wybranego portu wyłącznie w zaufanej sieci.
+   zostanie pobrany przez bezpośrednie szyfrowane połączenie. Na komputerze
+   wystarczy działający demon. W razie problemu sprawdź adres, łączność
+   i zezwolenie zapory dla `sputnik-sync` na wybranym porcie w zaufanej sieci.
 5. „Synchronizuj” na drugim urządzeniu pobiera i wysyła zmiany. U wystawcy
-   ponawia nasłuch. Aplikacja kolejno synchronizuje połączone notatniki podczas
-   pracy na liście i odświeża dane lokalne co 15 sekund bez zastępowania
-   otwartego szkicu. „Odłącz” zachowuje lokalną kopię. U wystawcy unieważnia
+   ponawia nasłuch. Demon synchronizuje połączone notatniki także w tle,
+   a otwarte okno okresowo odświeża dane bez zastępowania otwartego szkicu. „Odłącz” zachowuje lokalną kopię. U wystawcy unieważnia
    oba kody, ale nie usuwa wcześniej przekazanych kopii.

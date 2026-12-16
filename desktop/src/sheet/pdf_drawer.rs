@@ -1,6 +1,7 @@
 //! Pure-Rust `hayro` PDF exercise drawer with rectangular snip cropping onto the sheet canvas.
 
 use super::model::{PointF, RectF};
+use crate::pdf_viewer::PagePalette;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Bounds, Pixels, RenderImage};
 use hayro::{
@@ -38,6 +39,7 @@ pub enum PdfWorkReq {
         bytes: Arc<Vec<u8>>,
         page_index: u32,
         target_w: u32,
+        palette: PagePalette,
     },
     CropRegion {
         doc_id: u64,
@@ -53,6 +55,7 @@ pub enum PdfWorkRes {
         doc_id: u64,
         page_index: u32,
         target_w: u32,
+        palette: PagePalette,
         result: Result<Arc<RenderImage>, String>,
     },
     Crop {
@@ -82,6 +85,7 @@ pub struct PdfDrawerState {
     pub drag_start: PointF,
     pub drag_shift: bool,
     pub cropping: bool,
+    pub palette: PagePalette,
     pub page_cache: HashMap<(u32, u32), Arc<RenderImage>>,
     pub pending: HashSet<(u32, u32)>,
     pub error: Option<String>,
@@ -89,7 +93,7 @@ pub struct PdfDrawerState {
 }
 
 impl PdfDrawerState {
-    pub fn new(note_pdfs: Vec<NotePdfRef>) -> Self {
+    pub fn new(note_pdfs: Vec<NotePdfRef>, palette: PagePalette) -> Self {
         Self {
             open: false,
             width: 400.0,
@@ -110,6 +114,7 @@ impl PdfDrawerState {
             drag_start: PointF::new(0.0, 0.0),
             drag_shift: false,
             cropping: false,
+            palette,
             page_cache: HashMap::new(),
             pending: HashSet::new(),
             error: None,
@@ -191,6 +196,7 @@ fn hayro_render_page_bgra(
     pdf_bytes: Arc<Vec<u8>>,
     page_index: u32,
     target_w: u32,
+    palette: PagePalette,
 ) -> Result<Arc<RenderImage>, String> {
     let res = catch_unwind(AssertUnwindSafe(
         move || -> Result<Arc<RenderImage>, String> {
@@ -221,10 +227,8 @@ fn hayro_render_page_bgra(
             let src = pixmap.data_as_u8_slice();
             let mut bgra = Vec::with_capacity(src.len());
             for px in src.chunks_exact(4) {
-                bgra.push(px[2]);
-                bgra.push(px[1]);
-                bgra.push(px[0]);
-                bgra.push(255);
+                let [r, g, b] = palette.map_pixel([px[0], px[1], px[2]]);
+                bgra.extend_from_slice(&[b, g, r, 255]);
             }
             let img = RgbaImage::from_raw(w, h, bgra).unwrap_or_else(|| RgbaImage::new(1, 1));
             Ok(Arc::new(RenderImage::new([Frame::new(img)])))
@@ -350,11 +354,13 @@ pub fn start_pdf_worker() -> (
                         bytes,
                         page_index,
                         target_w,
+                        palette,
                     } => PdfWorkRes::Page {
                         doc_id,
                         page_index,
                         target_w,
-                        result: hayro_render_page_bgra(bytes, page_index, target_w),
+                        palette,
+                        result: hayro_render_page_bgra(bytes, page_index, target_w, palette),
                     },
                     PdfWorkReq::CropRegion {
                         doc_id,

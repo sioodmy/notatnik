@@ -1,11 +1,11 @@
 import { linkLabel } from './noteLinks';
 import { formatDate, parseTag, type Tag } from './dates';
-import { parseInlineRuns } from './richText';
+import { parseBlockLine } from './richText';
 
 export type Range = { start: number; end: number };
 export const caret = (start: number): Range => ({ start, end: start });
 export const taskPattern = /^- \[([ xX])\](?: |$)/;
-export const mediaPattern = /^!\{([a-zA-Z0-9_-]+)\}$/;
+export const mediaPattern = /^\t*!\{([a-zA-Z0-9_-]+)\}$/;
 export const prefixPattern = /^(?:## |- \[[ xX]\](?: |$)|- )/;
 
 export function polishCountForm(count: number, one: string, few: string, many: string) {
@@ -17,8 +17,8 @@ export function polishCountForm(count: number, one: string, few: string, many: s
 
 export function toggleTask(body: string, index: number) {
   const lines = body.split('\n');
-  if (!taskPattern.test(lines[index])) return body;
-  lines[index] = lines[index].replace(taskPattern, (all, mark) => all.replace(`[${mark}]`, mark === ' ' ? '[x]' : '[ ]'));
+  if (!lines[index] || !taskPattern.test(lines[index].trimStart())) return body;
+  lines[index] = lines[index].replace(/^\t*- \[([ xX])\](?: |$)/, (all, mark) => all.replace(`[${mark}]`, mark === ' ' ? '[x]' : '[ ]'));
   return lines.join('\n');
 }
 
@@ -55,11 +55,10 @@ export function spans(line: string): Span[] {
 }
 
 export function snippet(line: string, language: 'pl' | 'en', agenda = false) {
-  if (mediaPattern.test(line)) return '';
-  const text = line.replace(/^(?:#{1,3} |- \[[ xX]\](?: |$)|- )/, '');
-  const task = taskPattern.exec(line);
-  const prefix = task ? (task[1] === ' ' ? '○ ' : '✓ ') : '';
-  const parts = parseInlineRuns(text).map(run => {
+  const block = parseBlockLine(line, 'snippet');
+  if (block.type === 'media') return '';
+  const prefix = block.kind === 'task' ? (block.checked ? '✓ ' : '○ ') : '';
+  const parts = block.runs.map(run => {
     if (run.type === 'text') return run.text;
     if (run.type === 'link') return linkLabel(run.link);
     const { tag } = run;

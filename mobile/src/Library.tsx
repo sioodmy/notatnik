@@ -1,12 +1,13 @@
-import { useState } from 'react';
-import { Alert, Image, Pressable, View } from 'react-native';
+import { useMemo, useState } from 'react';
+import { Alert, Image, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { pickBackup, shareBackup } from './files';
 import { execute } from './native';
 import type { Book, Mutate, Note, Settings, Snapshot } from './model';
 import { Paragraph } from './NoteView';
 import { mediaPattern } from './text';
 import { ThemeGallery } from './ThemeGallery';
-import { Action, Button, Field, Group, Icon, Row, Segments, Sheet, Txt, styles, useUI } from './ui';
+import { Action, Button, Field, Group, Icon, Row, Segments, Sheet, Txt, styles, useUI, type IconName } from './ui';
 
 export type Panel =
   | { kind: 'library' | 'settings' | 'join' | 'create' | 'destination' }
@@ -14,21 +15,103 @@ export type Panel =
   | { kind: 'unlock'; bookId: string; protect?: Note }
   | { kind: 'note'; id: string };
 
-export function Library({ data, bookId, select, navigate, close }: {
-  data: Snapshot; bookId?: string; select: (id?: string) => void; navigate: (panel: Panel) => void; close: () => void;
+function useNoteCounts(notes: Note[]) {
+  return useMemo(() => {
+    const counts = new Map<string, number>();
+    let total = 0;
+    for (const note of notes) {
+      if (note.inbox) continue;
+      counts.set(note.bookId, (counts.get(note.bookId) ?? 0) + 1);
+      total++;
+    }
+    return { counts, total };
+  }, [notes]);
+}
+
+export type LibraryMode = 'today' | 'notes' | 'calendar' | 'inbox';
+
+export function LibrarySidebar({ data, width, bookId, mode, today, calendar, select, navigate, blocked }: {
+  data: Snapshot;
+  width: number;
+  bookId?: string;
+  mode: LibraryMode;
+  today: () => void;
+  calendar: () => void;
+  select: (id?: string) => void;
+  navigate: (panel: Panel) => void;
+  blocked: boolean;
 }) {
   const { c, t } = useUI();
-  const counts = new Map<string, number>();
-  data.notes.forEach(note => counts.set(note.bookId, (counts.get(note.bookId) ?? 0) + 1));
+  const { counts, total } = useNoteCounts(data.notes);
+  return <SafeAreaView edges={['top', 'bottom']} style={[sidebarStyles.sidebar, { width, backgroundColor: c.wash, borderColor: c.line }]}
+    pointerEvents={blocked ? 'none' : 'auto'} accessibilityElementsHidden={blocked}
+    importantForAccessibility={blocked ? 'no-hide-descendants' : 'auto'}>
+    <View style={[styles.row, sidebarStyles.brand]}>
+      <Image source={require('../assets/icon.png')} accessibilityIgnoresInvertColors style={sidebarStyles.logo} />
+      <Txt style={styles.heading}>Sputnik</Txt>
+    </View>
+    <ScrollView style={styles.grow} contentContainerStyle={sidebarStyles.items}>
+      <SidebarItem icon="home-outline" label={t('Dzisiaj', 'Today')} selected={mode === 'today'} onPress={today} />
+      <SidebarItem icon="albums-outline" label={t('Wszystkie', 'All notes')} count={total}
+        selected={mode === 'notes' && !bookId} onPress={() => select()} />
+      <SidebarItem icon="calendar-clear-outline" label={t('Kalendarz', 'Calendar')} selected={mode === 'calendar'} onPress={calendar} />
+      <View style={[styles.row, sidebarStyles.group]}>
+        <Txt muted accessibilityRole="header" style={[styles.grow, sidebarStyles.groupLabel]}>{t('Notatniki', 'Notebooks')}</Txt>
+        <Action icon="add" label={t('Nowy notatnik', 'New notebook')} color={c.accent} size={20}
+          onPress={() => navigate({ kind: 'create' })} />
+      </View>
+      {data.books.map(book => <SidebarItem key={book.id} icon="book" color={book.color} label={book.name}
+        count={counts.get(book.id) ?? 0} selected={(mode === 'notes' || mode === 'inbox') && book.id === bookId}
+        onPress={() => select(book.id)} />)}
+    </ScrollView>
+    <View style={[sidebarStyles.footer, { borderColor: c.line }]}>
+      <SidebarItem icon="qr-code-outline" label={t('Dołącz do notatnika', 'Join notebook')} onPress={() => navigate({ kind: 'join' })} />
+      <SidebarItem icon="settings-outline" label={t('Ustawienia', 'Settings')} onPress={() => navigate({ kind: 'settings' })} />
+    </View>
+  </SafeAreaView>;
+}
+
+function SidebarItem({ icon, label, count, color, selected, onPress }: {
+  icon: IconName; label: string; count?: number; color?: string; selected?: boolean; onPress: () => void;
+}) {
+  const { c } = useUI();
+  return <Pressable accessibilityRole="button" accessibilityState={{ selected }} onPress={onPress}
+    style={({ pressed }) => [styles.row, sidebarStyles.item, { backgroundColor: selected || pressed ? c.tint : undefined }]}>
+    <Icon name={icon} size={18} color={color ?? (selected ? c.accent : c.dim)} />
+    <Txt numberOfLines={1} style={[styles.grow, { fontSize: 15, fontWeight: selected ? '600' : '500', color: selected ? c.accent : c.ink }]}>{label}</Txt>
+    {count !== undefined && <Txt muted style={sidebarStyles.count}>{count}</Txt>}
+  </Pressable>;
+}
+
+const sidebarStyles = StyleSheet.create({
+  sidebar: { borderRightWidth: StyleSheet.hairlineWidth },
+  brand: { minHeight: 62, paddingHorizontal: 20, gap: 10 },
+  logo: { width: 30, height: 30, borderRadius: 8 },
+  items: { paddingHorizontal: 10, paddingVertical: 8, gap: 2 },
+  item: { minHeight: 44, paddingHorizontal: 10, gap: 9, borderRadius: 10 },
+  group: { marginTop: 10, paddingLeft: 10, gap: 0 },
+  groupLabel: { fontSize: 12, fontWeight: '600', letterSpacing: 0.5, textTransform: 'uppercase' },
+  count: { fontSize: 12, fontVariant: ['tabular-nums'] },
+  footer: { paddingHorizontal: 10, paddingVertical: 6, borderTopWidth: StyleSheet.hairlineWidth },
+});
+
+export function Library({ data, bookId, onToday, today, select, navigate, close }: {
+  data: Snapshot; bookId?: string; onToday: boolean; today: () => void; select: (id?: string) => void; navigate: (panel: Panel) => void; close: () => void;
+}) {
+  const { c, t } = useUI();
+  const { counts, total } = useNoteCounts(data.notes);
   return <Sheet title="Sputnik" close={close}>
     <View style={[styles.row, { gap: 12, marginBottom: 8 }]}>
       <Image source={require('../assets/icon.png')} accessibilityIgnoresInvertColors
         style={{ width: 40, height: 40, borderRadius: 10 }} />
       <Txt muted>{t('Biblioteka', 'Library')}</Txt>
     </View>
-    <View style={{ paddingHorizontal: 10, borderRadius: 10, backgroundColor: !bookId ? c.wash : undefined }}>
+    <View style={{ paddingHorizontal: 10, borderRadius: 10, backgroundColor: onToday ? c.wash : undefined }}>
+      <Row icon="home-outline" label={t('Dzisiaj', 'Today')} color={onToday ? c.accent : c.dim} onPress={today} />
+    </View>
+    <View style={{ paddingHorizontal: 10, borderRadius: 10, backgroundColor: !onToday && !bookId ? c.wash : undefined }}>
       <Row icon="albums-outline" label={t('Wszystkie', 'All notes')} onPress={() => select()}
-        end={<Txt muted style={styles.small}>{data.notes.length}</Txt>} color={!bookId ? c.accent : c.dim} />
+        end={<Txt muted style={styles.small}>{total}</Txt>} color={!onToday && !bookId ? c.accent : c.dim} />
     </View>
     <Group title={t('Notatniki', 'Notebooks')}>
       {data.books.map(book => <View key={book.id} style={[styles.row, { gap: 0, paddingHorizontal: 10, borderRadius: 10,

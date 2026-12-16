@@ -1,5 +1,10 @@
 import { BoardPreview } from './Kanban';
 import { readBoard } from './kanbanData';
+import { NoteTable } from './NoteTable';
+import { Flashcards } from './Flashcards';
+import { readRoutine } from './routineData';
+import { RoutineCard } from './RoutineWidget';
+import { today } from './dates';
 import { randomUUID } from 'expo-crypto';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { File } from 'expo-file-system';
@@ -12,7 +17,7 @@ import { removeCached } from './files';
 import { mediaBytes, type Attachment, type AudioPolicy, type Media, type Note } from './model';
 import { execute } from './native';
 import { polishCountForm } from './text';
-import { Action, Button, Field, Icon, Reveal, Sheet, Txt, styles, useBack, useUI } from './ui';
+import { Action, Button, Field, Icon, Reveal, Row, Sheet, Txt, styles, useBack, useUI } from './ui';
 
 const previewSource = (file: Attachment) => file.preview ? {uri: `data:image/jpeg;base64,${file.preview}`} : source(file);
 const source = (file: Attachment) => ({ uri: `data:${file.mime};base64,${file.data}` });
@@ -35,7 +40,7 @@ export function MediaBlock({ block, compact, showStory, note, writable, onConver
   note?: Note;
   writable?: boolean;
   onBoard?: () => void;
-  onConvertAudioToText?: () => void;
+  onConvertAudioToText?: (plain?: boolean) => void;
   onSetAudioPolicy?: (policy: AudioPolicy | null) => void;
 }) {
   const { t, c, sleepDays } = useUI();
@@ -51,6 +56,16 @@ export function MediaBlock({ block, compact, showStory, note, writable, onConver
     return <TranscriptBlock block={block} compact={compact} />;
   }
   if (block.kind === 'kanban') return <BoardPreview board={readBoard(block)} compact={compact} open={onBoard ?? (() => {})} />;
+  if (block.kind === 'flashcards') return <Flashcards media={block} compact={compact} open={onBoard} />;
+  if (block.kind === 'form') return onBoard ? <Row icon="clipboard-outline" label={block.title}
+    detail={t('Formularz', 'Form')} onPress={onBoard} /> : <Txt>{block.title}</Txt>;
+  if (block.kind === 'table') return <NoteTable media={block} compact open={onBoard} />;
+  if (block.kind === 'routine') {
+    const routine = readRoutine(block);
+    return routine ? <Pressable onPress={onBoard} accessibilityRole="button">
+      <RoutineCard routine={routine} day={today()} compact />
+    </Pressable> : null;
+  }
   if (!block.files.length) return null;
   const cover = block.files[0];
   const title = block.title || t('Album', 'Album');
@@ -238,14 +253,14 @@ export function Story({ album, start, close }: { album: Media; start: number; cl
       <Action icon="close" label={t('Zamknij', 'Close')} color="#fff" onPress={close} />
     </View>
     <View style={styles.grow} {...pan.panHandlers} onLayout={e => { width.current = e.nativeEvent.layout.width; }}>
-      <Reveal key={index} style={{ flex: 1, pointerEvents: 'none' }}>
+      <View key={index} style={{ flex: 1, pointerEvents: 'none' }}>
         <Image source={photo} onLoad={() => setLoaded(index)} onError={() => setFailed(index)}
-          resizeMode="contain" style={{ width: '100%', height: '100%' }} />
+          fadeDuration={0} resizeMode="contain" style={{ width: '100%', height: '100%' }} />
         {loaded !== index && <View style={[StyleSheet.absoluteFill, styles.center]}>
           {failed === index ? <Txt style={{ color: '#fff' }}>{t('Nie można odczytać tego zdjęcia', 'Could not open this photo')}</Txt>
             : <ActivityIndicator color="#fff" />}
         </View>}
-      </Reveal>
+      </View>
     </View>
     <View style={[styles.row, styles.center, { gap: 20 }]}>
       <Action icon="chevron-back" disabled={!index} color="#fff" label={t('Poprzednie', 'Previous')} onPress={() => move(-1)} />

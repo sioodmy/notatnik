@@ -4,13 +4,21 @@ mod audio;
 mod dates;
 mod editor;
 mod emoji;
+mod feed;
+mod flashcards;
 mod heading_links;
 mod image_search;
+mod home;
+#[path = "../../assets/sputnik/sputnik.rs"]
+#[allow(dead_code)]
+mod sputnik_asset;
 mod kanban;
 mod media;
 mod motion;
 mod note_links;
 mod note_search;
+mod note_table;
+mod note_form;
 mod panels;
 mod pdf_viewer;
 mod proofreading;
@@ -134,6 +142,9 @@ enum Panel {
     None,
     Search,
     NoteSearch,
+    Routine,
+    QuickDestination,
+    FileQuick,
     Create,
     Rename,
     Settings,
@@ -158,16 +169,6 @@ enum MicUiMode {
     Idle,
     Picker,
     Recording,
-    Dictating,
-    FinishingDictation,
-}
-
-struct Dictation {
-    id: u64,
-    token: std::sync::Arc<()>,
-    language: String,
-    inserted: bool,
-    finish_note: bool,
 }
 
 struct Draft {
@@ -191,10 +192,13 @@ struct PairingCode {
 struct Notebook {
     focus: FocusHandle,
     db: Snapshot,
+    note_indices: HashMap<String, usize>,
+    subnote_parent_cache: std::cell::RefCell<Option<note_links::CachedParent>>,
     preview_theme: Option<&'static str>,
     selected: Option<String>,
     collapsed: bool,
     agenda: bool,
+    home: home::Home,
     date: NaiveDate,
     events: Vec<Hit>,
     calendar_id: u64,
@@ -224,7 +228,7 @@ struct Notebook {
     task_pulse: Option<(String, usize, Instant)>,
     rows: Vec<usize>,
     book_counts: HashMap<String, usize>,
-    search_scroll: ScrollHandle,
+    link_results: ListState,
     note_search: Option<note_search::NoteSearch>,
     image_search: image_search::ImageSearch,
     search_list: search_list::SearchList,
@@ -247,10 +251,10 @@ struct Notebook {
     pdf_render: mpsc::Sender<pdf_viewer::RenderJob>,
     pdf_viewer: Option<pdf_viewer::PdfViewer>,
     pdf_seq: u64,
+    feed: feed::FeedStore,
     whisper: whisper::WhisperHandle,
     whisper_state: whisper::WhisperState,
     mic_mode: MicUiMode,
-    dictation_seq: u64,
     variable_history: Option<variable_ui::History>,
     variable_picker: Option<variable_picker::Picker>,
     variable_jump: Option<(String, usize, usize)>,
@@ -258,7 +262,11 @@ struct Notebook {
     link_search: Option<note_links::LinkSearch>,
     insert_open: bool,
     board: Option<kanban::Session>,
-    dictation: Option<Dictation>,
+    table_edit: Option<note_table::Session>,
+    full_table: Option<note_table::FullTable>,
+    form_settings: Option<note_form::Settings>,
+    form_pending: Option<Entity<note_form::ResponseForm>>,
+    flashcard_edit: Option<flashcards::Session>,
     expanded_transcripts: HashSet<(String, String)>,
     transcribing_media: HashSet<(String, String)>,
     lazy_queued_media: HashSet<(String, String)>,
@@ -274,7 +282,6 @@ struct Notebook {
     last_input: Instant,
     last_sync: Instant,
     last_poll: Instant,
-    sync_index: usize,
     close_after_save: bool,
     sheet: Option<sheet::Session>,
     sheet_morph: Option<sheet::Morph>,
@@ -331,7 +338,7 @@ impl Notebook {
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(ev) = whisper_events.recv().await {
                 if this
-                    .update_in(cx, |s, w, cx| s.receive_whisper_event(ev, w, cx))
+                    .update_in(cx, |s, _, cx| s.receive_whisper_event(ev, cx))
                     .is_err()
                 {
                     break;
@@ -367,7 +374,7 @@ impl Notebook {
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |w, cx| {
             weak.update(cx, |s, cx| {
-                if s.busy.is_some() {
+                if s.busy.is_some() || !s.home.checks_pending.is_empty() {
                     return false;
                 }
                 if s.sheet.is_some() {
@@ -413,11 +420,10 @@ impl Notebook {
             pdf_render,
             pdf_viewer: None,
             pdf_seq: 0,
+            feed: feed::FeedStore::new(),
             whisper,
             whisper_state: whisper::WhisperState::Idle,
             mic_mode: MicUiMode::Idle,
-            dictation_seq: 0,
-            dictation: None,
             variable_history: None,
             variable_picker: None,
             variable_jump: None,
@@ -425,6 +431,11 @@ impl Notebook {
             link_search: None,
             insert_open: false,
             board: None,
+            table_edit: None,
+            full_table: None,
+            form_settings: None,
+            form_pending: None,
+            flashcard_edit: None,
             expanded_transcripts: HashSet::new(),
             transcribing_media: HashSet::new(),
             lazy_queued_media: HashSet::new(),
@@ -438,10 +449,13 @@ impl Notebook {
             form: input("", "", false, w, cx),
             secret: input("", "", true, w, cx),
             db: Snapshot::default(),
+            note_indices: HashMap::new(),
+            subnote_parent_cache: Default::default(),
             preview_theme: None,
             selected: None,
             collapsed: false,
             agenda: false,
+            home: home::Home::new(w, cx),
             date: Local::now().date_naive(),
             events: vec![],
             calendar_id: 0,
@@ -467,7 +481,7 @@ impl Notebook {
             task_pulse: None,
             rows: Vec::new(),
             book_counts: HashMap::new(),
-            search_scroll: ScrollHandle::new(),
+            link_results: ListState::new(0, ListAlignment::Top, px(120.)),
             note_search: None,
             image_search: Default::default(),
             search_list: Default::default(),
@@ -491,13 +505,13 @@ impl Notebook {
             last_input: Instant::now(),
             last_sync: Instant::now(),
             last_poll: Instant::now(),
-            sync_index: 0,
             addresses: vec![],
             close_after_save: false,
             sheet: None,
             sheet_morph: None,
             sheet_card_bounds: HashMap::new(),
         };
+        this.observe_quick_field(w, cx);
         this.start_image_search(cx);
         this.command(Effect::Refresh, json!({"op":"snapshot"}), cx);
         this
@@ -518,7 +532,7 @@ impl Notebook {
         self.book(self.selected.as_deref()?)
     }
     fn note(&self, id: &str) -> Option<&Note> {
-        self.db.notes.iter().find(|n| n.id == id)
+        self.note_indices.get(id).map(|&index| &self.db.notes[index])
     }
     fn writable(&self, id: &str) -> bool {
         self.book(id).is_some_and(|b| !b.read_only)
@@ -541,6 +555,8 @@ impl Notebook {
             self.message = None;
         }
         if self.worker.send((self.epoch, effect, job)).is_err() {
+            if let Effect::RoutineCheck(id) = effect { self.home.checks_pending.remove(&id); }
+            if effect == Effect::SubmitForm { self.form_pending = None; }
             self.busy = None;
             self.message = Some(
                 self.t(
@@ -567,7 +583,7 @@ impl Notebook {
             }
             // A concurrent lock invalidates the snapshot, but a committed public
             // edit must still close its draft so a new note isn't created twice.
-            if effect == Effect::Save
+            if matches!(effect, Effect::Save | Effect::CreateSubnote(_))
                 && result.is_ok()
                 && self.draft.as_ref().is_some_and(|d| !d.original.hidden)
             {
@@ -579,9 +595,11 @@ impl Notebook {
         }
         if matches!(effect, Effect::Search(i) if i != self.search_id || self.panel != Panel::Search)
             || matches!(effect, Effect::Calendar(i) if i != self.calendar_id)
+            || matches!(effect, Effect::Upcoming(i) if i != self.home.upcoming_id)
         {
             return;
         }
+        if let Effect::RoutineCheck(id) = effect { self.home.checks_pending.remove(&id); }
         if effect == Effect::BackgroundSync {
             self.live_sync_failed = result.is_err();
             self.live_sync_pending = false;
@@ -604,6 +622,18 @@ impl Notebook {
         }
         if matches!(effect, Effect::Search(_)) {
             self.search_pending = false;
+        }
+        if matches!(effect, Effect::Upcoming(_)) {
+            self.home.upcoming_pending = false;
+            self.home.upcoming_error = result.is_err();
+            if let Ok(Reply::Hits(hits)) = result {
+                self.home.upcoming = hits;
+            }
+            cx.notify();
+            return;
+        }
+        if effect == Effect::SubmitForm {
+            self.finish_form_submission(result.is_ok(), w, cx);
         }
         match result {
             Err(error) => {
@@ -628,6 +658,11 @@ impl Notebook {
                     self.cursor = 0;
                 }
                 self.close_after_save = false;
+                if matches!(effect, Effect::CreateSubnote(_))
+                    && let Some(draft) = &self.draft
+                {
+                    draft.body.update(cx, |editor, cx| editor.focus(w, cx));
+                }
                 self.message = Some(format!(
                     "{}: {error}",
                     self.t("Nie udało się wykonać operacji", "Operation failed")
@@ -638,7 +673,7 @@ impl Notebook {
                     self.matches = hits;
                     self.cursor = 0;
                     self.scroll_link_preview();
-                    self.search_scroll.set_offset(point(px(0.), px(0.)));
+                    self.link_results.reset(self.matches.len());
                 }
                 _ => self.events = hits,
             },
@@ -756,9 +791,7 @@ impl Notebook {
                 if effect == Effect::Settings {
                     self.preview_theme = None;
                 }
-                if first {
-                    self.selected = db.books.first().map(|b| b.id.clone());
-                }
+
                 let variant = db.created_id.clone();
                 if let Some(id) = db.created_id.take()
                     && db.books.iter().any(|b| b.id == id)
@@ -766,6 +799,23 @@ impl Notebook {
                     self.select(Some(id));
                 }
                 self.db = db;
+                self.index_note_ids();
+                if first || effect == Effect::Settings {
+                    self.update_quick_placeholder(w, cx);
+                }
+                if effect == Effect::CaptureQuick {
+                    self.quick_saved(w, cx);
+                }
+                if matches!(effect, Effect::HomeEdit | Effect::FileQuick) {
+                    self.dismiss(w, cx);
+                    if effect == Effect::FileQuick {
+                        self.message = Some(self.t("Przeniesiono do notatki.", "Moved to note.").into());
+                    }
+                }
+                if matches!(effect, Effect::RoutineCheck(_) | Effect::HomeEdit) {
+                    cx.notify();
+                    return;
+                }
                 if let Some(d) = self.draft.as_ref() {
                     let lang = self.db.settings.language.clone();
                     d.body.update(cx, |ed, _| ed.set_language(&lang));
@@ -790,6 +840,7 @@ impl Notebook {
                         | Effect::LiveSave
                         | Effect::SetTranscript
                         | Effect::AudioAction
+                        | Effect::SubmitForm
                 ) {
                     self.refresh_editor(effect, variant, w, cx);
                     if effect == Effect::LiveSave && std::mem::take(&mut self.finish_after_live) {
@@ -835,6 +886,11 @@ impl Notebook {
                         return;
                     }
                 }
+                if let Effect::CreateSubnote(id) = effect
+                    && let Some(note) = self.note(&id.to_string()).cloned()
+                {
+                    self.edit(note, Some(0), w, cx);
+                }
                 if let Some(note) = recovered {
                     self.edit(*note, None, w, cx);
                     if let Some(d) = &mut self.draft {
@@ -865,8 +921,10 @@ impl Notebook {
                     self.finish_note_link_jump(w, cx);
                 }
                 self.calendar(cx);
+                if self.home.active { self.refresh_upcoming(cx); }
                 self.enqueue_lazy_transcriptions();
                 self.update_conflict(cx);
+                self.sync_note_feeds(cx);
             }
         }
         cx.notify();
@@ -958,7 +1016,7 @@ impl Notebook {
         if d.emoji != remote.emoji {
             d.emoji = remote.emoji.clone();
         }
-        if d.body.read(cx).value_ref() != remote.body {
+        if d.body.read(cx).value_ref() != remote.body.as_ref() {
             d.body
                 .update(cx, |ed, cx| ed.set_from_markdown(&remote.body, cx));
         }
@@ -971,6 +1029,9 @@ impl Notebook {
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.sheet.is_some() {
             return;
+        }
+        if self.home.active && self.home.day != Local::now().date_naive() {
+            self.refresh_upcoming(cx);
         }
         if self.last_input.elapsed().as_secs() >= 300 {
             self.lock(w, cx);
@@ -1033,24 +1094,10 @@ impl Notebook {
                 cx,
             );
         }
-        if w.is_window_active()
-            && self.last_sync.elapsed().as_secs() >= 60
-            && self.busy.is_none()
-            && self.draft.is_none()
-            && self.panel == Panel::None
-        {
-            let books: Vec<_> = self.db.books.iter().filter(|b| b.connected).collect();
-            if !books.is_empty() {
-                let id = &books[self.sync_index % books.len()].id;
-                self.sync_index += 1;
-                self.command(Effect::BackgroundSync, json!({"op":"sync","bookId":id}), cx);
-            }
-            self.last_sync = Instant::now();
-        }
     }
 
     fn lock(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.cancel_dictation(cx);
+        self.stop_quick_recording();
         self.sound(audio::Action::Stop);
         if matches!(self.panel, Panel::Unlock | Panel::Share)
             || (self.panel == Panel::Join && !self.choosing_qr)
@@ -1064,7 +1111,7 @@ impl Notebook {
         if self.link_search.is_some() {
             self.dismiss(w, cx);
         }
-        let saving = self.busy == Some(Effect::Save)
+        let saving = matches!(self.busy, Some(Effect::Save | Effect::CreateSubnote(_)))
             && !(self.returning_draft.is_some() && self.finish_after_live);
         // The lock job owns recovery of private drafts, even if the editor is already closed.
         if (self.finish_after_live
@@ -1079,6 +1126,10 @@ impl Notebook {
         let private = self.draft.as_ref().is_some_and(|d| d.original.hidden);
         let draft = if private {
             self.board = None;
+            self.table_edit = None;
+            self.full_table = None;
+            self.form_settings = None;
+            self.flashcard_edit = None;
             self.emoji_picker.close();
             let note = self.changed(cx);
             self.draft = None;
@@ -1092,11 +1143,16 @@ impl Notebook {
         self.finish_after_live = false;
         self.live_sync_pending = false;
         self.epoch += 1;
+        self.form_pending = None;
         self.busy = None;
         if self.preview_theme.take().is_some() {
             themes::apply(&self.db.settings.theme, w, cx);
         }
         self.db.notes.retain(|n| !n.hidden);
+        self.index_note_ids();
+        self.db.inbox.retain(|n| !n.hidden);
+        self.home.upcoming.clear();
+        self.home.checks_pending.clear();
         self.refresh_image_library();
         self.db.variables.clear();
         self.variable_history = None;
@@ -1117,6 +1173,7 @@ impl Notebook {
         self.task_pulse = None;
         self.mic_mode = MicUiMode::Idle;
         self.pdf_viewer = None;
+        self.feed.clear_memory();
         self.expanded_transcripts.clear();
         self.transcribing_media.clear();
         self.lazy_queued_media.clear();
@@ -1145,6 +1202,14 @@ impl Notebook {
         }
     }
 
+    fn index_note_ids(&mut self) {
+        self.subnote_parent_cache.get_mut().take();
+        self.note_indices.clear();
+        for (index, note) in self.db.notes.iter().enumerate() {
+            self.note_indices.entry(note.id.clone()).or_insert(index);
+        }
+    }
+
     fn index_rows(&mut self) {
         let anchor = self.list_scroll.logical_scroll_top();
         self.rows.clear();
@@ -1170,12 +1235,15 @@ impl Notebook {
     }
 
     fn select(&mut self, id: Option<String>) {
-        if self.selected != id {
+        if self.selected != id || self.home.active || self.home.inbox {
             self.library_revision = self.library_revision.wrapping_add(1);
         }
         self.note_move = None;
+        self.stop_quick_recording();
         self.selected = id;
         self.agenda = false;
+        self.home.active = false;
+        self.home.inbox = false;
         self.list_scroll.reset(0);
         self.index_rows();
     }
@@ -1187,6 +1255,37 @@ impl Notebook {
         if self.input_blocked() {
             cx.stop_propagation();
             w.prevent_default();
+            return;
+        }
+        if self.quick_key(key, ctrl, w, cx) {
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
+            return;
+        }
+        if self.feed.reader.is_some() {
+            match key {
+                "escape" => self.close_feed_reader(w, cx),
+                "up" | "down" | "pageup" | "pagedown" | " " | "home" | "end" => {
+                    self.scroll_feed_reader(key);
+                }
+                "o" if !ctrl => {
+                    if let Some(url) = self
+                        .feed
+                        .reader
+                        .as_ref()
+                        .and_then(|reader| reader.article.as_ref())
+                        .and_then(|article| article.url.clone())
+                    {
+                        cx.open_url(&url);
+                    }
+                }
+                "r" if !ctrl => self.refresh_reader_force(cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
             return;
         }
         if let Some(session) = &self.sheet {
@@ -1239,6 +1338,30 @@ impl Notebook {
                 _ => return,
             }
         }
+        if self.panel == Panel::None
+            && (self.flashcard_escape(key, w, cx) || self.table_edit_key(key, w, cx))
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if self.panel == Panel::None && key == "s" && ctrl && self.form_settings.is_some() {
+            self.save_form_settings(w, cx);
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if self.panel == Panel::None && key == "escape" && self.form_settings.is_some() {
+            self.close_form_settings(w, cx);
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if self.panel == Panel::None && key == "escape" && self.close_full_table_key(w, cx) {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         if self.panel == Panel::None && self.board_has_focus(w, cx) {
             if key == "escape" {
                 self.close_board(w, cx);
@@ -1282,8 +1405,6 @@ impl Notebook {
         }
         match (self.panel, key) {
             (Panel::None, "escape") if self.mic_mode != MicUiMode::Idle => match self.mic_mode {
-                MicUiMode::Dictating => self.stop_dictation(),
-                MicUiMode::FinishingDictation => {}
                 MicUiMode::Recording => {
                     self.sound(audio::Action::Stop);
                     self.mic_mode = MicUiMode::Idle;
@@ -1352,7 +1473,7 @@ impl Notebook {
                         } else {
                             (self.cursor + 1) % len
                         };
-                        self.search_scroll.scroll_to_item(self.cursor + 1);
+                        self.link_results.scroll_to_reveal_item(self.cursor);
                         self.scroll_link_preview();
                     }
                 } else {
@@ -1392,6 +1513,7 @@ impl Notebook {
                 | Panel::Join
                 | Panel::Create
                 | Panel::Rename
+                | Panel::Routine
                 | Panel::Album,
                 "enter",
             ) => self.apply(w, cx),
@@ -1403,7 +1525,32 @@ impl Notebook {
     }
 }
 
-fn main() {
+#[cfg(windows)]
+fn installer_mutex() -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::{os::windows::io::FromRawHandle, ptr};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    // Inno Setup checks for this handle before installing or uninstalling.
+    let name: Vec<_> = "Local\\SputnikDesktop-22F553E8-D693-4192-B994-DC4BEAE231FE\0"
+        .encode_utf16()
+        .collect();
+    // SAFETY: name is NUL-terminated and the null attributes select the default ACL.
+    let handle = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a successful call returns a handle owned by this process.
+    Ok(unsafe { FromRawHandle::from_raw_handle(handle) })
+}
+
+fn main() -> anyhow::Result<()> {
+    // Development builds can run the service from the same executable.
+    let arg = std::env::args_os().nth(1);
+    if arg.as_deref() == Some(std::ffi::OsStr::new("--sync-daemon")) {
+        return sputnik_desktop::sync_service::run(arg.as_deref());
+    }
+    #[cfg(windows)]
+    let _installer_mutex = installer_mutex()?;
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
         .run(|cx| {
@@ -1435,4 +1582,5 @@ fn main() {
             .expect("Nie można otworzyć okna");
             cx.activate(true);
         });
+    Ok(())
 }

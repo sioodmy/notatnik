@@ -32,6 +32,84 @@ pub struct TabletSample {
     pub barrel_secondary: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StylusAction {
+    None,
+    Erase,
+    Pan,
+    Pen,
+    Select,
+    Lasso,
+}
+
+impl StylusAction {
+    pub fn tool(self) -> Option<super::model::ToolKind> {
+        use super::model::ToolKind;
+        match self {
+            Self::None => None,
+            Self::Erase => Some(ToolKind::Eraser),
+            Self::Pan => Some(ToolKind::Hand),
+            Self::Pen => Some(ToolKind::Pen),
+            Self::Select => Some(ToolKind::Select),
+            Self::Lasso => Some(ToolKind::MagicLasso),
+        }
+    }
+}
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StylusBindings {
+    pub primary: StylusAction,
+    pub secondary: StylusAction,
+}
+
+impl Default for StylusBindings {
+    fn default() -> Self {
+        Self {
+            primary: StylusAction::Erase,
+            secondary: StylusAction::Pan,
+        }
+    }
+}
+
+impl StylusBindings {
+    pub fn action(self, sample: TabletSample) -> Option<StylusAction> {
+        if sample.barrel_secondary {
+            Some(self.secondary)
+        } else if sample.barrel_primary {
+            Some(self.primary)
+        } else {
+            None
+        }
+    }
+
+    fn path() -> anyhow::Result<std::path::PathBuf> {
+        let dirs = directories::ProjectDirs::from("", "", "Notatnik")
+            .ok_or_else(|| anyhow::anyhow!("Brak katalogu ustawień"))?;
+        Ok(dirs.config_local_dir().join("stylus.json"))
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .ok()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(self) -> anyhow::Result<()> {
+        use std::io::Write as _;
+        let path = Self::path()?;
+        let dir = path.parent().expect("settings path has a parent");
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(&serde_json::to_vec(&self)?)?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct TabletShared {
     pressure_bits: AtomicU32,
@@ -809,6 +887,30 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applies_independent_stylus_button_assignments() {
+        let bindings: StylusBindings =
+            serde_json::from_str(r#"{"primary":"pan","secondary":"select"}"#).unwrap();
+        let primary = TabletSample {
+            barrel_primary: true,
+            ..Default::default()
+        };
+        let secondary = TabletSample {
+            barrel_secondary: true,
+            ..Default::default()
+        };
+
+        assert!(
+            bindings.action(primary).and_then(StylusAction::tool)
+                == Some(super::super::model::ToolKind::Hand)
+        );
+        assert!(
+            bindings.action(secondary).and_then(StylusAction::tool)
+                == Some(super::super::model::ToolKind::Select)
+        );
+        assert!(bindings.action(TabletSample::default()).is_none());
+    }
 
     #[test]
     fn default_tablet_sample_is_inactive() {

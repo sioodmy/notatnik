@@ -9,12 +9,13 @@ export type RenderedPdfPage = {
 
 type NotatnikCore = {
   execute(command: string): Promise<string>;
+  parseFeed?(base64: string, url: string, contentType: string): Promise<string>;
+  extractArticle?(base64: string, url: string, contentType: string): Promise<string>;
+  feedArticle?(feedJson: string, itemId: string): Promise<string>;
+  mergeArticle?(fallbackJson: string, extractedJson: string): Promise<string>;
   modelDirectory(): Promise<string>;
   renderPdfPage(base64Pdf: string, pageIndex: number, widthPx: number): Promise<RenderedPdfPage>;
   decodeAudioToWav16k(base64Audio: string, mime: string): Promise<string>;
-  startDictationAudio(id: string): Promise<void>;
-  readDictationAudio(id: string, finish: boolean): Promise<string>;
-  cancelDictationAudio(id: string): Promise<void>;
   compressAudioForSpeech?(inputPath: string, targetBitrate: number, targetSampleRate: number): Promise<string>;
 };
 
@@ -31,24 +32,36 @@ export function modelDirectory(): Promise<string> {
   return coreModule().modelDirectory();
 }
 
+export async function parseFeed(base64: string, url: string, contentType: string): Promise<any> {
+  const mod = coreModule();
+  if (typeof mod.parseFeed !== 'function') throw new Error('feed-unsupported');
+  return JSON.parse(await mod.parseFeed(base64, url, contentType));
+}
+
+export async function extractArticle(base64: string, url: string, contentType: string): Promise<any> {
+  const mod = coreModule();
+  if (typeof mod.extractArticle !== 'function') throw new Error('feed-unsupported');
+  return JSON.parse(await mod.extractArticle(base64, url, contentType));
+}
+
+export async function feedArticle(feedJson: string, itemId: string): Promise<any> {
+  const mod = coreModule();
+  if (typeof mod.feedArticle !== 'function') throw new Error('feed-unsupported');
+  return JSON.parse(await mod.feedArticle(feedJson, itemId));
+}
+
+export async function mergeArticle(fallbackJson: string, extractedJson: string): Promise<any> {
+  const mod = coreModule();
+  if (typeof mod.mergeArticle !== 'function') throw new Error('feed-unsupported');
+  return JSON.parse(await mod.mergeArticle(fallbackJson, extractedJson));
+}
+
 export function renderPdfPage(base64Pdf: string, pageIndex: number, widthPx: number): Promise<RenderedPdfPage> {
   return coreModule().renderPdfPage(base64Pdf, pageIndex, widthPx);
 }
 
 export function decodeAudioToWav16k(base64Audio: string, mime: string): Promise<string> {
   return coreModule().decodeAudioToWav16k(base64Audio, mime);
-}
-
-export function startDictationAudio(id: string): Promise<void> {
-  return coreModule().startDictationAudio(id);
-}
-
-export function readDictationAudio(id: string, finish: boolean): Promise<string> {
-  return coreModule().readDictationAudio(id, finish);
-}
-
-export async function cancelDictationAudio(id: string): Promise<void> {
-  await coreModule().cancelDictationAudio(id);
 }
 
 export async function compressAudioForSpeech(

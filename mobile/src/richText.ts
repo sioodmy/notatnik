@@ -25,6 +25,9 @@ export type TextBlock = {
   type: 'text';
   kind: TextBlockKind;
   checked?: boolean;
+  level?: number;
+  disclosure?: boolean;
+  depth?: number;
   runs: InlineRun[];
 };
 
@@ -32,6 +35,7 @@ export type MediaDocBlock = {
   id: string;
   type: 'media';
   mediaId: string;
+  depth?: number;
 };
 
 export type RichBlock = TextBlock | MediaDocBlock;
@@ -317,61 +321,71 @@ function parseNoteLineRuns(line: string): InlineRun[] {
   return standaloneSocialLink(line) ?? parseInlineRuns(line);
 }
 
+function blockPrefix(line: string): { kind: TextBlockKind; length: number; level?: number; checked?: boolean; disclosure?: boolean } {
+  const task = taskLinePattern.exec(line);
+  if (task) return { kind: 'task', length: task[0].length, checked: task[1] !== ' ' };
+  const heading = headingAnyPattern.exec(line);
+  if (heading) {
+    const prefix = heading[0].length;
+    const disclosure = line.startsWith('[>] ', prefix);
+    return { kind: 'heading', length: prefix + (disclosure ? 4 : 0), level: prefix - 1, disclosure: disclosure || undefined };
+  }
+  if (line.startsWith('- [>] ')) return { kind: 'bullet', length: 6, disclosure: true };
+  if (line.startsWith('- ')) return { kind: 'bullet', length: 2 };
+  return { kind: 'paragraph', length: 0 };
+}
+
 export function parseBlockLine(line: string, id = newBlockId()): RichBlock {
-  const mediaMatch = mediaLinePattern.exec(line);
-  if (mediaMatch) {
-    return { id, type: 'media', mediaId: mediaMatch[1] };
-  }
-  const taskMatch = taskLinePattern.exec(line);
-  if (taskMatch) {
-    return {
-      id,
-      type: 'text',
-      kind: 'task',
-      checked: taskMatch[1] !== ' ',
-      runs: parseNoteLineRuns(line.slice(taskMatch[0].length)),
-    };
-  }
-  const headingMatch = headingAnyPattern.exec(line);
-  if (headingMatch) {
-    return {
-      id,
-      type: 'text',
-      kind: 'heading',
-      runs: parseNoteLineRuns(line.slice(headingMatch[0].length)),
-    };
-  }
-  if (line.startsWith('- ')) {
-    return {
-      id,
-      type: 'text',
-      kind: 'bullet',
-      runs: parseNoteLineRuns(line.slice(2)),
-    };
-  }
-  return {
-    id,
-    type: 'text',
-    kind: 'paragraph',
-    runs: parseNoteLineRuns(line),
-  };
+  const body = line.replace(/^\t+/, '');
+  const depth = line.length - body.length || undefined;
+  const mediaMatch = mediaLinePattern.exec(body);
+  if (mediaMatch) return { id, type: 'media', mediaId: mediaMatch[1], depth };
+  const { length, ...style } = blockPrefix(body);
+  return { id, type: 'text', ...style, depth, runs: parseNoteLineRuns(body.slice(length)) };
 }
 
 export function serializeBlock(block: RichBlock): string {
-  if (block.type === 'media') {
-    return `!{${block.mediaId}}`;
-  }
+  const indent = '\t'.repeat(block.depth ?? 0);
+  if (block.type === 'media') return `${indent}!{${block.mediaId}}`;
   const prefix =
-    block.kind === 'heading'
-      ? '## '
-      : block.kind === 'bullet'
-        ? '- '
-        : block.kind === 'task'
-          ? block.checked
-            ? '- [x] '
-            : '- [ ] '
-          : '';
-  return prefix + serializeInlineRuns(block.runs);
+    block.kind === 'heading' ? '#'.repeat(block.level ?? 2) + ' '
+      : block.kind === 'bullet' ? '- '
+      : block.kind === 'task' ? (block.checked ? '- [x] ' : '- [ ] ')
+      : '';
+  return indent + prefix + (block.disclosure ? '[>] ' : '') + serializeInlineRuns(block.runs);
+}
+
+export function headingLevel(block: RichBlock): number | undefined {
+  return block.type === 'text' && block.kind === 'heading' ? block.level ?? 2 : undefined;
+}
+
+// A child points to the outermost closed block that hides it.
+export function hiddenBlocks(blocks: RichBlock[], closed: ReadonlySet<string>) {
+  let parent: { id: string; depth: number; level?: number } | undefined;
+  return blocks.map(block => {
+    const depth = block.depth ?? 0;
+    const level = headingLevel(block);
+    if (parent) {
+      const within = depth > parent.depth
+        || (depth === parent.depth && parent.level !== undefined && (level === undefined || level > parent.level));
+      if (!within) parent = undefined;
+    }
+    const hiddenBy = parent?.id;
+    if (!parent && block.type === 'text' && block.disclosure && closed.has(block.id)) {
+      parent = { id: block.id, depth, level };
+    }
+    return hiddenBy;
+  });
+}
+
+export function revealBlock(blocks: RichBlock[], closed: ReadonlySet<string>, index: number): ReadonlySet<string> {
+  if (!closed.size) return closed;
+  let next: Set<string> | undefined;
+  for (let parent = hiddenBlocks(blocks, closed)[index]; parent; parent = hiddenBlocks(blocks, next!)[index]) {
+    next ??= new Set(closed);
+    next.delete(parent);
+  }
+  return next ?? closed;
 }
 
 export function parseDocument(body: string, reuse?: RichBlock[]): RichBlock[] {
@@ -592,13 +606,14 @@ function tryBlockPrefixShortcut(
   const first = block.runs[0];
   if (!first || first.type !== 'text') return { block, caretOffset, matched: false };
 
-  const checks: { re: RegExp; kind: TextBlockKind; checked?: boolean }[] = [
+  const checks: { re: RegExp; kind: TextBlockKind; checked?: boolean; disclosure?: boolean }[] = [
+    { re: /^> /, kind: 'bullet', disclosure: true },
     { re: /^#{1,3} /, kind: 'heading' },
     { re: /^(?:- \[\s?\] |\[\s?\] )/, kind: 'task', checked: false },
     { re: /^(?:- \[[xX]\] |\[[xX]\] )/, kind: 'task', checked: true },
     { re: /^(?:[-*•] )/, kind: 'bullet' },
   ];
-  for (const { re, kind, checked } of checks) {
+  for (const { re, kind, checked, disclosure } of checks) {
     const m = re.exec(first.text);
     if (!m) continue;
     const cut = m[0].length;
@@ -607,8 +622,9 @@ function tryBlockPrefixShortcut(
       ...(rest ? [{ ...first, text: rest }] : []),
       ...block.runs.slice(1),
     ]);
+    const level = kind === 'heading' ? m[0].trim().length : undefined;
     return {
-      block: { ...block, kind, checked, runs },
+      block: { ...block, kind, checked, level, disclosure, runs },
       caretOffset: Math.max(0, caretOffset - cut),
       matched: true,
     };
@@ -800,11 +816,49 @@ export function toggleInlineMark(
   return { ...block, runs: normalizeRuns(nextRuns) };
 }
 
-export function toggleBlockKind(block: TextBlock, kind: 'heading' | 'bullet' | 'task'): TextBlock {
-  if (block.kind === kind) {
-    return { ...block, kind: 'paragraph', checked: undefined };
+export function toggleBlockKind(block: TextBlock, kind: 'heading' | 'bullet' | 'task', level?: number): TextBlock {
+  const nextLevel = kind === 'heading' ? (level ?? block.level ?? 2) : undefined;
+  if (!block.disclosure && block.kind === kind && (kind !== 'heading' || level === undefined || block.level === level)) {
+    return { ...block, kind: 'paragraph', checked: undefined, level: undefined };
   }
-  return { ...block, kind, checked: kind === 'task' ? false : undefined };
+  return { ...block, kind, checked: kind === 'task' ? false : undefined, level: nextLevel, disclosure: undefined };
+}
+
+export function toggleDisclosureStyle(block: TextBlock): TextBlock {
+  return {
+    ...block,
+    kind: block.kind === 'heading' ? 'heading' : 'bullet',
+    checked: undefined,
+    disclosure: !block.disclosure || undefined,
+  };
+}
+
+export function shiftBlockDepth(blocks: RichBlock[], index: number, outdent: boolean, replacement = blocks[index]): RichBlock[] {
+  const block = blocks[index];
+  if (!block) return blocks;
+  const depth = block.depth ?? 0;
+  const previous = blocks[index - 1];
+  const canIndent = previous && ((previous.depth ?? 0) > depth
+    || ((previous.depth ?? 0) === depth && previous.type === 'text' && previous.kind === 'bullet' && previous.disclosure));
+  if (outdent ? depth === 0 : !canIndent) return blocks;
+
+  let end = index + 1;
+  while (end < blocks.length && (blocks[end].depth ?? 0) > depth) end++;
+  const moved = [replacement, ...blocks.slice(index + 1, end)].map(item => ({
+    ...item, depth: (item.depth ?? 0) + (outdent ? -1 : 1),
+  }));
+  let insertBefore = end;
+  if (outdent) {
+    while (insertBefore < blocks.length && (blocks[insertBefore].depth ?? 0) >= depth) insertBefore++;
+  }
+  return [...blocks.slice(0, index), ...blocks.slice(end, insertBefore), ...moved, ...blocks.slice(insertBefore)];
+}
+
+export function replaceBlockWithSplit(blocks: RichBlock[], index: number, parts: RichBlock[]): RichBlock[] {
+  if (parts.length === 1 && (parts[0].depth ?? 0) < (blocks[index].depth ?? 0)) {
+    return shiftBlockDepth(blocks, index, true, { ...parts[0], depth: blocks[index].depth });
+  }
+  return [...blocks.slice(0, index), ...parts, ...blocks.slice(index + 1)];
 }
 
 export function splitRunsAt(
@@ -841,7 +895,10 @@ export function splitBlockOnEnter(
   language: 'pl' | 'en',
 ): { blocks: TextBlock[]; focusIndex: number; caretOffset: number } {
   const { text } = projectBlock(block.runs, language);
-  if ((block.kind === 'bullet' || block.kind === 'task') && !text.trim()) {
+  if (!block.disclosure && block.kind !== 'heading' && !text.trim() && (block.depth ?? 0) > 0) {
+    return { blocks: [{ ...block, depth: (block.depth ?? 1) - 1 }], focusIndex: 0, caretOffset: 0 };
+  }
+  if (!block.disclosure && (block.kind === 'bullet' || block.kind === 'task') && !text.trim()) {
     return {
       blocks: [{ ...block, kind: 'paragraph', checked: undefined, runs: [] }],
       focusIndex: 0,
@@ -851,17 +908,18 @@ export function splitBlockOnEnter(
   const clamped = Math.max(0, Math.min(offset, text.length));
   const [leftRuns, rightRuns] = splitRunsAt(block.runs, clamped, language);
   const nextKind: TextBlockKind =
-    block.kind === 'bullet' ? 'bullet' : block.kind === 'task' ? 'task' : 'paragraph';
+    block.disclosure ? 'paragraph' : block.kind === 'bullet' || block.kind === 'task' ? block.kind : 'paragraph';
   const first = leftRuns[0];
   const standalone = !rightRuns.length && leftRuns.length === 1 && first?.type === 'text' &&
     !first.marks.bold && !first.marks.italic && !first.marks.strike
     ? standaloneSocialLink(first.text) : undefined;
-  const leftBlock: TextBlock = { ...block, runs: standalone ?? leftRuns };
+  const leftBlock: TextBlock = { ...block, runs: standalone ?? leftRuns, level: block.kind === 'heading' ? block.level : undefined };
   const rightBlock: TextBlock = {
     id: newBlockId(),
     type: 'text',
     kind: nextKind,
     checked: nextKind === 'task' ? false : undefined,
+    depth: (block.depth ?? 0) + (block.disclosure && block.kind === 'bullet' ? 1 : 0) || undefined,
     runs: rightRuns,
   };
   return { blocks: [leftBlock, rightBlock], focusIndex: 1, caretOffset: 0 };
@@ -899,18 +957,21 @@ export function applyMultilineChange(
   // Multi-line paste: split current block at [start, oldEnd], parse pasted lines cleanly without raw markdown
   const [leftRuns] = splitRunsAt(block.runs, start, language);
   const [, rightRuns] = splitRunsAt(block.runs, oldEnd, language);
+  const sourceDepth = parts.reduce((min, line) => Math.min(min, line.length - line.replace(/^\t+/, '').length), Infinity);
+  const shift = Math.max(0, (block.depth ?? 0) - sourceDepth);
+  const atDepth = (item: RichBlock): RichBlock => shift ? { ...item, depth: (item.depth ?? 0) + shift } : item;
   let firstBlock: RichBlock;
   if (leftRuns.length === 0 && block.kind === 'paragraph') {
-    firstBlock = parseBlockLine(parts[0], block.id);
+    firstBlock = atDepth(parseBlockLine(parts[0], block.id));
   } else {
     firstBlock = {
       ...block,
       runs: normalizeRuns([...leftRuns, ...parseInlineRuns(parts[0])]),
     };
   }
-  const middleBlocks: RichBlock[] = parts.slice(1, -1).map(line => parseBlockLine(line));
+  const middleBlocks: RichBlock[] = parts.slice(1, -1).map(line => atDepth(parseBlockLine(line)));
   const lastRaw = parts[parts.length - 1];
-  const lastParsedBlock = parseBlockLine(lastRaw);
+  const lastParsedBlock = atDepth(parseBlockLine(lastRaw));
   let lastBlock: RichBlock;
   let caretOffset = 0;
   if (lastParsedBlock.type === 'text') {
@@ -923,7 +984,7 @@ export function applyMultilineChange(
   } else {
     lastBlock = lastParsedBlock;
     if (rightRuns.length > 0) {
-      const tail: TextBlock = { id: newBlockId(), type: 'text', kind: 'paragraph', runs: rightRuns };
+      const tail: TextBlock = { id: newBlockId(), type: 'text', kind: 'paragraph', depth: block.depth, runs: rightRuns };
       return {
         blocks: [firstBlock, ...middleBlocks, lastBlock, tail],
         focusIndex: middleBlocks.length + 2,
@@ -983,7 +1044,6 @@ export function insertRichTextAt(
   selection: Range,
   markdown: string,
   language: 'pl' | 'en',
-  plain = false,
 ): { block: TextBlock; caretOffset: number } {
   const cleaned = markdown.trim();
   if (!cleaned) return { block, caretOffset: selection.start };
@@ -993,9 +1053,9 @@ export function insertRichTextAt(
   const [, right] = splitRunsAt(block.runs, end, language);
   const leftText = projectBlock(left, language).text;
   const rightText = projectBlock(right, language).text;
-  const needSpaceBefore = !!leftText && !/[\s(\["']$/.test(leftText) && (!plain || !/^[.,!?;:)\]]/.test(cleaned));
+  const needSpaceBefore = !!leftText && !/[\s(\["']$/.test(leftText);
   const needSpaceAfter = !!rightText && !/^[\s.,!?;:)\]"']/.test(rightText);
-  const parsed: InlineRun[] = plain ? [{ type: 'text', text: cleaned, marks: {} }] : parseInlineRuns(cleaned);
+  const parsed: InlineRun[] = parseInlineRuns(cleaned);
   const inserted: InlineRun[] = [
     ...(needSpaceBefore ? [{ type: 'text' as const, text: ' ', marks: {} }] : []),
     ...parsed,
@@ -1005,7 +1065,7 @@ export function insertRichTextAt(
   const insertedVisible = projectBlock(inserted, language).text.length;
   return {
     block: { ...block, runs: nextRuns },
-    caretOffset: leftText.length + insertedVisible - (plain && needSpaceAfter ? 1 : 0),
+    caretOffset: leftText.length + insertedVisible,
   };
 }
 
@@ -1017,10 +1077,8 @@ export function mapRawColumnToVisible(
   const block = parseBlockLine(rawLine);
   if (block.type !== 'text') return 0;
   // Find which date tag starts at rawColumn in rawLine (for Calendar jump highlight)
-  const prefixLen =
-    rawLine.match(taskLinePattern)?.[0].length ??
-    rawLine.match(headingAnyPattern)?.[0].length ??
-    (rawLine.startsWith('- ') ? 2 : 0);
+  const body = rawLine.replace(/^\t+/, '');
+  const prefixLen = rawLine.length - body.length + blockPrefix(body).length;
   const rawBody = rawLine.slice(prefixLen);
   const targetInBody = Math.max(0, rawColumn - prefixLen);
   const tagMatches = [...rawBody.matchAll(/@\{\d{4}-\d\d-\d\d(?:\|\d{1,3}[dwm])?\}/g)];

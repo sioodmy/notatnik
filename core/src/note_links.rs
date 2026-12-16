@@ -1,11 +1,19 @@
+use crate::feed::normalize_feed_url;
 use crate::note_widgets::{HeadingLink, decode_label, encode_label};
 use url::Url;
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct SubnoteDraft {
+    pub id: crate::model::Id,
+    pub title: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoteLink {
     Heading(HeadingLink),
     Position(PositionLink),
     Web { url: Url, compact: bool },
+    Feed { url: Url, compact: bool },
 }
 
 /// Body lines are one-based, with zero reserved for the note title.
@@ -15,6 +23,8 @@ pub struct PositionLink {
     pub line: usize,
     pub anchor: String,
     pub label: String,
+    pub preview: bool,
+    pub subnote: bool,
 }
 
 impl PositionLink {
@@ -24,6 +34,8 @@ impl PositionLink {
             line,
             anchor: anchor(raw),
             label: short_label(label),
+            preview: false,
+            subnote: false,
         }
     }
 
@@ -101,7 +113,23 @@ impl NoteLink {
         }
         let url = Url::parse(text).ok()?;
         url.host_str()?;
-        Some(Self::Web { url, compact: false })
+        Some(Self::Web {
+            url,
+            compact: false,
+        })
+    }
+
+    pub fn feed(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.len() > 8192 || text.contains(|ch: char| ch.is_whitespace() || ch.is_control()) {
+            return None;
+        }
+        let canonical = normalize_feed_url(text)?;
+        let url = Url::parse(&canonical).ok()?;
+        Some(Self::Feed {
+            url,
+            compact: false,
+        })
     }
 
     pub fn from_prefix(source: &str) -> Option<(Self, usize)> {
@@ -115,9 +143,21 @@ impl NoteLink {
                 let Self::Web { url, .. } = Self::web(&decode_label(fields)?)? else {
                     return None;
                 };
-                Self::Web { url, compact: kind == "web-chip" }
+                Self::Web {
+                    url,
+                    compact: kind == "web-chip",
+                }
             }
-            "note" => {
+            "feed" | "feed-chip" => {
+                let Self::Feed { url, .. } = Self::feed(&decode_label(fields)?)? else {
+                    return None;
+                };
+                Self::Feed {
+                    url,
+                    compact: kind == "feed-chip",
+                }
+            }
+            "note" | "note-card" | "subnote" | "subnote-card" => {
                 let mut fields = fields.splitn(4, '|');
                 let note_id = fields.next()?;
                 if !note_id
@@ -129,7 +169,11 @@ impl NoteLink {
                 let line = fields.next()?.parse().ok()?;
                 let anchor = decode_label(fields.next()?)?;
                 let label = decode_label(fields.next()?)?;
-                if label.trim().is_empty() || label.contains(['\n', '\r']) {
+                let subnote = kind.starts_with("subnote");
+                if label.trim().is_empty()
+                    || label.contains(['\n', '\r'])
+                    || (subnote && (note_id.is_empty() || line != 0))
+                {
                     return None;
                 }
                 Self::Position(PositionLink {
@@ -137,6 +181,8 @@ impl NoteLink {
                     line,
                     anchor,
                     label,
+                    preview: kind.ends_with("-card"),
+                    subnote,
                 })
             }
             _ => return None,
@@ -151,13 +197,25 @@ impl NoteLink {
                 let kind = if *compact { "web-chip" } else { "web" };
                 format!("@^<{kind}|{}>", encode_label(url.as_str()))
             }
-            Self::Position(link) => format!(
-                "@^<note|{}|{}|{}|{}>",
-                link.note_id,
-                link.line,
-                encode_label(&link.anchor),
-                encode_label(&link.label),
-            ),
+            Self::Feed { url, compact } => {
+                let kind = if *compact { "feed-chip" } else { "feed" };
+                format!("@^<{kind}|{}>", encode_label(url.as_str()))
+            }
+            Self::Position(link) => {
+                let kind = match (link.subnote, link.preview) {
+                    (false, false) => "note",
+                    (false, true) => "note-card",
+                    (true, false) => "subnote",
+                    (true, true) => "subnote-card",
+                };
+                format!(
+                    "@^<{kind}|{}|{}|{}|{}>",
+                    link.note_id,
+                    link.line,
+                    encode_label(&link.anchor),
+                    encode_label(&link.label),
+                )
+            }
         }
     }
 
@@ -165,7 +223,7 @@ impl NoteLink {
         match self {
             Self::Heading(link) => link.heading.clone(),
             Self::Position(link) => link.label.clone(),
-            Self::Web { url, .. } => {
+            Self::Web { url, .. } | Self::Feed { url, .. } => {
                 let host = url.host_str().unwrap_or_default();
                 let host = host.strip_prefix("www.").unwrap_or(host);
                 let text = match url.path().split('/').find(|part| !part.is_empty()) {
@@ -182,13 +240,17 @@ impl NoteLink {
 
     pub fn pill(&self) -> String {
         match self {
-            Self::Web { .. } => format!("\u{a0}\u{2002}\u{a0}{}\u{a0}", self.label()),
+            Self::Web { .. } | Self::Feed { .. } => {
+                format!("\u{a0}\u{2002}\u{a0}{}\u{a0}", self.label())
+            }
             _ => format!("\u{a0}↗ {}\u{a0}", self.label()),
         }
     }
 
     pub fn favicon_url(&self) -> Option<String> {
-        let Self::Web { url, .. } = self else { return None };
+        let (Self::Web { url, .. } | Self::Feed { url, .. }) = self else {
+            return None;
+        };
         let domain = url.domain()?;
         let domain = domain.trim_end_matches('.');
         if url.scheme() != "https" || !domain.contains('.') || domain.ends_with(".local") {
@@ -199,6 +261,29 @@ impl NoteLink {
             url.origin().ascii_serialization()
         ))
     }
+}
+
+/// Return the source line of the relationship, using the same one-based lines
+/// as position links. The marker on the parent is the source of truth.
+pub fn subnote_line(body: &str, id: &str) -> Option<usize> {
+    if id.is_empty() {
+        return None;
+    }
+    let pill = format!("@^<subnote|{id}|");
+    let card = format!("@^<subnote-card|{id}|");
+    if !body.contains(&pill) && !body.contains(&card) {
+        return None;
+    }
+    for (index, line) in body.lines().enumerate() {
+        for marker in [&pill, &card] {
+            if line.match_indices(marker).any(|(start, _)| {
+                matches!(NoteLink::from_prefix(&line[start..]), Some((NoteLink::Position(link), _)) if link.subnote)
+            }) {
+                return Some(index + 1);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -236,5 +321,32 @@ mod tests {
         assert_eq!(NoteLink::from_prefix(&markup), Some((link, markup.len())));
         assert!(NoteLink::web("javascript:alert(1)").is_none());
         assert!(NoteLink::web(" https://example.org and text").is_none());
+    }
+
+    #[test]
+    fn feed_markup_round_trips_and_rejects_local_hosts() {
+        let link = NoteLink::feed(" https://www.example.org/rss.xml#top ").unwrap();
+        assert_eq!(link.markup(), "@^<feed|https://www.example.org/rss.xml>");
+        assert_eq!(
+            NoteLink::from_prefix(&link.markup()),
+            Some((link.clone(), link.markup().len()))
+        );
+        let compact = NoteLink::Feed {
+            url: Url::parse("https://www.example.org/rss.xml").unwrap(),
+            compact: true,
+        };
+        assert_eq!(
+            compact.markup(),
+            "@^<feed-chip|https://www.example.org/rss.xml>"
+        );
+        assert_eq!(
+            NoteLink::from_prefix(&compact.markup()),
+            Some((
+                compact,
+                "@^<feed-chip|https://www.example.org/rss.xml>".len()
+            ))
+        );
+        assert!(NoteLink::feed("http://127.0.0.1/feed.xml").is_none());
+        assert!(NoteLink::feed("http://localhost/feed.xml").is_none());
     }
 }

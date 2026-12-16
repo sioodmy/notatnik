@@ -55,6 +55,10 @@ pub struct Library {
     // Last playback is device-local and does not change a note's revision.
     #[serde(default)]
     pub last_played: HashMap<Id, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routines: Vec<crate::routines::Routine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_book: Option<Id>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +67,8 @@ pub struct Backup {
     pub version: u8,
     pub books: Vec<Document>,
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routines: Vec<crate::routines::Routine>,
 }
 
 impl Library {
@@ -70,6 +76,8 @@ impl Library {
         Self {
             version: 1,
             last_played: HashMap::new(),
+            routines: Vec::new(),
+            quick_book: None,
             books: vec![Book::local(Document::new(
                 "Osobiste".into(),
                 "#5b83cd".into(),
@@ -89,6 +97,7 @@ impl Library {
             "Unsupported library"
         );
         self.settings.validate()?;
+        crate::routines::validate(&self.routines)?;
         let mut ids = HashSet::new();
         for b in &self.books {
             ensure!(ids.insert(b.id), "Duplicate notebook");
@@ -342,12 +351,17 @@ impl Content {
             let sheet = m.kind == "sheet";
             let pdf = m.kind == "pdf";
             let kanban = m.kind == "kanban";
+            let table = m.kind == "table";
+            let form = m.kind == "form";
+            let flashcards = m.kind == "flashcards";
+            let routine = m.kind == "routine";
             ensure!(
                 m.peaks.len() <= 64 && (audio || m.peaks.is_empty()),
                 "Invalid waveform"
             );
             ensure!(
-                (pdf || m.pages.is_none()) && (pdf || kanban || m.text.is_none()),
+                (pdf || m.pages.is_none())
+                    && (pdf || kanban || table || form || flashcards || routine || m.text.is_none()),
                 "Unexpected document metadata"
             );
             ensure!(
@@ -403,7 +417,28 @@ impl Content {
                         && m.files.is_empty()
                         && m.text.as_deref().is_some_and(|text| {
                             serde_json::from_str::<crate::note_widgets::Board>(text).is_ok()
-                        })),
+                        }))
+                    || (table
+                        && m.files.is_empty()
+                        && m.text
+                            .as_deref()
+                            .and_then(crate::note_table::Table::parse)
+                            .is_some())
+                    || (form
+                        && m.files.is_empty()
+                        && crate::note_table::valid_label(&m.title)
+                        && m.text.as_deref().and_then(crate::note_table::Form::parse).is_some())
+                    || (routine
+                        && m.files.is_empty()
+                        && m.text.as_deref().and_then(crate::routines::Routine::parse)
+                            .is_some_and(|routine| routine.title == m.title))
+                    || (flashcards
+                        && m.files.is_empty()
+                        && crate::flashcards::valid_title(&m.title)
+                        && m.text
+                            .as_deref()
+                            .and_then(crate::flashcards::Deck::parse)
+                            .is_some()),
                 "Invalid media block"
             );
             let mut last_page = None;
@@ -504,6 +539,8 @@ pub struct Entry {
     pub edit: Option<(Id, crate::reconcile::EditSpan)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_revision: Option<Id>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inbox: bool,
     value: Payload,
 }
 
@@ -557,6 +594,7 @@ impl Entry {
             conflict_of: None,
             edit: None,
             merged_revision: None,
+            inbox: false,
             modified,
             value,
         })

@@ -20,7 +20,7 @@ impl Notebook {
         let original = &draft.original;
         let saved = self.note(&original.id).unwrap_or(original);
         let body = draft.body.read(cx).value_ref();
-        let view = if body == saved.body
+        let view = if body == saved.body.as_ref()
             || (!variables::may_contain_syntax(body) && !variables::may_contain_syntax(&saved.body))
         {
             self.db
@@ -180,6 +180,7 @@ impl Notebook {
                 );
         }
         let source: String = chip.display_name().chars().take(64).collect();
+        let operation = chip.operation_label();
         btn_plain(
             cx,
             ("variable-chip", id),
@@ -187,6 +188,19 @@ impl Notebook {
                 .gap(px(8.))
                 .child(icon(I::Brain).size(px(15.)))
                 .child(div().max_w(px(225.)).truncate().child(source))
+                .when_some(operation, |row, operation| {
+                    row.child(
+                        div()
+                            .rounded(px(5.))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .bg(c.red.opacity(0.14))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(operation),
+                    )
+                    .child(div().opacity(0.65).child("→"))
+                })
                 .child(
                     div()
                         .max_w(px(140.))

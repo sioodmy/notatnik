@@ -11,6 +11,8 @@ const DIALOG_OUT: Duration = Duration::from_millis(145);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Library(u64),
+    Home,
+    Inbox(u64),
     Calendar,
     Note(EntityId),
     Pdf(u64),
@@ -20,12 +22,15 @@ impl Page {
     fn offset(self) -> f32 {
         match self {
             Self::Note(_) | Self::Pdf(_) => 18.,
-            Self::Library(_) | Self::Calendar => -10.,
+            Self::Library(_) | Self::Calendar | Self::Home | Self::Inbox(_) => -10.,
         }
     }
 
     pub fn is_library(self) -> bool {
-        matches!(self, Self::Library(_) | Self::Calendar)
+        matches!(
+            self,
+            Self::Library(_) | Self::Calendar | Self::Home | Self::Inbox(_)
+        )
     }
 }
 
@@ -37,6 +42,7 @@ pub struct Navigation {
     panel_enter: Option<Instant>,
     sidebar: Tween,
     scrim: Tween,
+    page_vertical: bool,
 }
 
 pub struct Frame {
@@ -46,6 +52,7 @@ pub struct Frame {
     pub animating: bool,
     page_enter: f32,
     page_offset: f32,
+    page_vertical: bool,
 }
 
 impl Navigation {
@@ -59,6 +66,10 @@ impl Navigation {
     ) -> Frame {
         if self.page != Some(page) {
             self.page_enter = self.page.map(|_| now);
+            // Sidebar screens share one vertical stack; notes and PDFs still slide in sideways.
+            self.page_vertical = self
+                .page
+                .is_some_and(|previous| previous.is_library() && page.is_library());
             self.page = Some(page);
         }
         if self.panel != panel {
@@ -84,7 +95,12 @@ impl Navigation {
             scrim,
             page_enter,
             panel_enter,
-            page_offset: page.offset(),
+            page_offset: if self.page_vertical {
+                12.
+            } else {
+                page.offset()
+            },
+            page_vertical: self.page_vertical,
             animating: self.sidebar.started.is_some()
                 || self.scrim.started.is_some()
                 || self.page_enter.is_some()
@@ -96,9 +112,15 @@ impl Navigation {
 impl Frame {
     pub fn page(&self, view: Div, rail_offset: f32) -> Div {
         let remaining = 1. - self.page_enter;
-        view.relative()
-            .left(px(rail_offset + self.page_offset * remaining))
-            .opacity(1. - 0.26 * remaining)
+        let view = if self.page_vertical {
+            view.relative()
+                .left(px(rail_offset))
+                .top(px(self.page_offset * remaining))
+        } else {
+            view.relative()
+                .left(px(rail_offset + self.page_offset * remaining))
+        };
+        view.opacity(1. - 0.26 * remaining)
     }
 }
 
@@ -202,6 +224,25 @@ mod tests {
         let settled = nav.frame(library, Panel::None, true, false, halfway + RAIL);
         assert_eq!(settled.sidebar, 1.);
         assert!(!settled.animating);
+    }
+
+    #[test]
+    fn sidebar_page_transitions_move_vertically_and_notes_keep_sideways() {
+        let now = Instant::now();
+        let mut nav = Navigation::default();
+        let home = Page::Home;
+        nav.frame(home, Panel::None, true, false, now);
+        let library = nav.frame(Page::Library(1), Panel::None, true, false, now);
+        assert!(library.page_vertical);
+        assert_eq!(library.page_offset, 12.);
+        let calendar = nav.frame(Page::Calendar, Panel::None, true, false, now);
+        assert!(calendar.page_vertical);
+        let pdf = nav.frame(Page::Pdf(1), Panel::None, true, false, now);
+        assert!(!pdf.page_vertical);
+        assert_eq!(pdf.page_offset, 18.);
+        let back = nav.frame(Page::Library(1), Panel::None, true, false, now);
+        assert!(!back.page_vertical);
+        assert_eq!(back.page_offset, -10.);
     }
 
     #[test]

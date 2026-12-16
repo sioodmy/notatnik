@@ -1,3 +1,5 @@
+import type { TableForm } from './formData';
+import type { TableRow } from './tableData';
 import type { VariableBook } from './variables';
 
 export type Settings = {
@@ -29,7 +31,7 @@ export type Book = {
 export type Attachment = { mime: string; data: string; preview?: string; page?: number };
 export type Media = {
   id: string;
-  kind: 'album' | 'audio' | 'sheet' | 'pdf' | 'transcript' | 'kanban';
+  kind: 'album' | 'audio' | 'sheet' | 'pdf' | 'transcript' | 'kanban' | 'table' | 'flashcards' | 'routine' | 'form';
   title: string;
   files: Attachment[];
   peaks?: number[];
@@ -53,10 +55,14 @@ export type Draft = {
   body: string;
   media: Media[];
 };
-export type Note = Draft & { id: string; revision: string; modified: number; lastMediaUse?: number; conflictOf?: string | null; hidden: boolean };
+export type Note = Draft & { id: string; revision: string; modified: number; lastMediaUse?: number; conflictOf?: string | null; inbox?: boolean; hidden: boolean };
+export type SubnoteDraft = { id: string; title: string };
 export type Hit = { id: string; line: number; text: string };
 export type Occurrence = Hit & { date: string; column: number; length: number; startTime?: string; endTime?: string; timeLabel?: string };
-export type Snapshot = { variables?: Record<string, VariableBook>; snapshotToken?: string; books: Book[]; notes: Note[]; settings: Settings; createdId?: string };
+export type RoutineItem = { id: string; label: string; since: string; archivedOn?: string };
+export type Routine = { id: string; title: string; items: RoutineItem[]; checks: Record<string, string[]> };
+export type RoutineItemEdit = { id?: string; label: string };
+export type Snapshot = { routines?: Routine[]; quickBook?: string | null; variables?: Record<string, VariableBook>; snapshotToken?: string; books: Book[]; notes: Note[]; settings: Settings; createdId?: string };
 export type SnapshotUpdate = Omit<Snapshot,'notes'> & {notes:((Omit<Note,"media"> & {media:Media[] | number}) | number)[]};
 
 export function expandSnapshot(update: SnapshotUpdate, base?: Snapshot): Snapshot {
@@ -74,10 +80,16 @@ export function expandSnapshot(update: SnapshotUpdate, base?: Snapshot): Snapsho
 
 export type Command =
   | { op: 'snapshot'; changesOnly?: boolean }
+  | { op: 'saveRoutine'; id?: string; title: string; items: RoutineItemEdit[]; day: string }
+  | { op: 'checkRoutine'; id: string; noteId?: string; mediaId?: string; itemId: string; day: string; checked: boolean }
+  | { op: 'submitTableForm'; bookId: string; sourceNoteId?: string; targetNoteId: string; form: TableForm; row: TableRow }
+  | { op: 'deleteRoutine'; id: string }
+  | { op: 'captureQuickNote'; bookId: string; text: string; audio?: Media }
+  | { op: 'fileQuickNote'; id: string; revision: string; targetId?: string; targetRevision?: string }
   | { op: 'import'; json: string }
   | { op: 'createBook'; name: string; color: string }
   | { op: 'renameBook'; name: string; color: string; bookId: string }
-  | { op: 'saveNote'; base?: Pick<Draft,'title'|'emoji'|'body'|'media'>; wasHidden?: boolean; bookId: string; title: string; body: string; emoji: string; media: Media[]; id?: string; revision?: string }
+  | { op: 'saveNote'; base?: Pick<Draft,'title'|'emoji'|'body'|'media'>; wasHidden?: boolean; bookId: string; title: string; body: string; emoji: string; media: Media[]; id?: string; revision?: string; subnote?: SubnoteDraft }
   | { op: 'resolveConflict'; id: string; revision: string; originalRevision: string; keepVariant: boolean }
   | { op: 'deleteNote'; id: string; revision: string }
   | { op: 'move'; id: string; direction: 1 | -1 }
@@ -90,7 +102,7 @@ export type Command =
   | { op: 'revokeDevice'; bookId: string; deviceId: string }
   | { op: 'sync' | 'disconnect'; bookId: string; changesOnly?: boolean }
   | { op: 'join'; invite: string; name?: string }
-  | { op: 'convertAudioToText'; noteId: string; mediaId: string }
+  | { op: 'convertAudioToText'; noteId: string; mediaId: string; plain?: boolean }
   | { op: 'setAudioPolicy'; noteId: string; mediaId: string; policy: AudioPolicy | null }
   | { op: 'sweepAudioCleanup'; nowMs?: number };
 export type Mutate = (command: Command, quiet?: boolean) => Promise<(Snapshot & { invitation?: Invitation }) | undefined>;
@@ -126,10 +138,11 @@ export function redact(snapshot: Snapshot): Snapshot {
   };
 }
 
-export function saveCommand({ id, revision, title, emoji, body, media, bookId }: Draft, original?: Note): Command {
+export function saveCommand({ id, revision, title, emoji, body, media, bookId }: Draft, original?: Note, subnote?: SubnoteDraft): Command {
   return {
     op: 'saveNote', bookId, title, emoji, body, media,
     ...(id ? { id, revision } : {}),
+    ...(subnote ? { subnote } : {}),
     ...(id && original ? {base:{title:original.title,emoji:original.emoji,body:original.body,media:original.media},wasHidden:original.hidden} : {}),
   };
 }

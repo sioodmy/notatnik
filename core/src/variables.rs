@@ -83,6 +83,8 @@ pub struct Chip {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub occurrences: Vec<Occurrence>,
     pub operation: Option<Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operand: Option<Value>,
     pub value: Option<Value>,
     pub problem: Option<Problem>,
 }
@@ -409,6 +411,7 @@ impl<'a> Parsed<'a> {
             group_names: Vec::new(),
             occurrences,
             operation: self.target.map(|(_, op)| op),
+            operand: None,
             value: result.clone().ok().map(Value::excerpt),
             problem: result.err(),
         }
@@ -531,6 +534,10 @@ fn parse(body: &str) -> impl Iterator<Item = Parsed<'_>> {
         .flat_map(|(i, line, offset)| parse_line(line, i, offset))
 }
 
+pub(crate) fn has_variables(body: &str) -> bool {
+    may_contain_syntax(body) && parse(body).next().is_some()
+}
+
 fn declaration_clock<'a>(
     body: &str,
     times: &'a [u64],
@@ -628,9 +635,9 @@ pub fn evaluate(sources: &[NoteSource<'_>]) -> NotebookVariables {
     for (modified, note, p) in declarations {
         let (name, operation) = p.target.expect("declaration");
         let previous = result.values.get(name).cloned();
-        let evaluated = p
-            .expr
-            .evaluate(&result.values)
+        let operand = p.expr.evaluate(&result.values);
+        let evaluated = operand
+            .clone()
             .and_then(|value| {
                 let op = match operation {
                     Operation::Set => return Ok(value),
@@ -651,7 +658,10 @@ pub fn evaluate(sources: &[NoteSource<'_>]) -> NotebookVariables {
         if let Ok(value) = &evaluated {
             result.values.insert(name.into(), value.clone());
         }
-        let chip = p.chip(evaluated);
+        let mut chip = p.chip(evaluated);
+        if operation != Operation::Set {
+            chip.operand = operand.ok().map(Value::excerpt);
+        }
         result
             .notes
             .entry(note.id.into())
@@ -810,6 +820,36 @@ impl Chip {
         }
     }
 
+    /// Compact representation of a compound assignment, such as `+111`.
+    pub fn operation_label(&self) -> Option<String> {
+        let (sign, marker) = match self.operation? {
+            Operation::Set => return None,
+            Operation::Add => ('+', "+="),
+            Operation::Subtract => ('−', "-="),
+            Operation::Multiply => ('×', "*="),
+            Operation::Divide => ('÷', "/="),
+        };
+        let operand = match &self.operand {
+            Some(value) => value.label(),
+            None => self
+                .source
+                .strip_prefix('$')
+                .and_then(|s| s.strip_prefix(self.names.first()?))
+                .and_then(|s| s.strip_prefix(marker))
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        let mut chars = operand.chars();
+        let short: String = chars.by_ref().take(18).collect();
+        let operand = if chars.next().is_some() {
+            format!("{short}…")
+        } else {
+            short
+        };
+        Some(format!("{sign}{operand}"))
+    }
+
     pub fn label(&self) -> String {
         if let Some(value) = &self.value {
             let value = value.label();
@@ -918,6 +958,26 @@ mod tests {
             completion("🌿 $wpłYwy tutaj", "🌿 $wpł".len()),
             Some((5..13, "wpł"))
         );
+    }
+
+    #[test]
+    fn compound_assignments_expose_their_operand_for_the_chip() {
+        let body = "$cecylia = 0\n$cecylia += 111\n$cecylia -= 11\n$cecylia *= 2\n$cecylia /= 5\n$x = 2\n$cecylia += $x * 3";
+        let view = evaluate(&[NoteSource {
+            id: "n", title: "", body, modified: 40, times: &[], conflict: false,
+        }]);
+        let chip = &view.notes["n"][&1][0];
+        assert_eq!(chip.operation, Some(Operation::Add));
+        assert_eq!(chip.operand, Some(Value::Number(111.)));
+        assert_eq!(chip.operation_label().as_deref(), Some("+111"));
+        assert_eq!(chip.label(), "111");
+        assert_eq!(view.notes["n"][&2][0].operation_label().as_deref(), Some("−11"));
+        assert_eq!(view.notes["n"][&3][0].operation_label().as_deref(), Some("×2"));
+        assert_eq!(view.notes["n"][&4][0].operation_label().as_deref(), Some("÷5"));
+        assert_eq!(view.notes["n"][&0][0].operation_label(), None);
+        assert_eq!(view.notes["n"][&6][0].operand, Some(Value::Number(6.)));
+        assert_eq!(view.notes["n"][&6][0].operation_label().as_deref(), Some("+6"));
+        assert_eq!(view.values["cecylia"], Value::Number(46.));
     }
 
     #[test]

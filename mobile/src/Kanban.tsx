@@ -1,6 +1,6 @@
 import { randomUUID } from 'expo-crypto';
 import { useMemo, useRef, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Alert, FlatList, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { DateSheet } from './Calendar';
 import { parseTag, tagText } from './dates';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -10,7 +10,7 @@ import type { HeadingLink } from './headingLinks';
 import { moveCard, type Board, type Card, type Column } from './kanbanData';
 import type { Media } from './model';
 import { formatDatePill } from './richText';
-import { Action, Button, Field, Icon, Layer, Row, Sheet, Txt, styles, useBack, useUI } from './ui';
+import { Action, Button, Field, Icon, Layer, Row, Sheet, Txt, styles, useBack, useIPadLayout, useUI } from './ui';
 
 export function BoardPreview({ board, compact, open }: { board: Board; compact?: boolean; open: () => void }) {
   const { c, t } = useUI();
@@ -44,6 +44,10 @@ export function BoardPreview({ board, compact, open }: { board: Board; compact?:
   </Pressable>;
 }
 
+function CardSeparator() {
+  return <View style={{ height: 8 }} />;
+}
+
 type Edit = { type: 'column'; column?: string } | { type: 'card' | 'move' | 'link' | 'date'; column: string; card?: string };
 
 export function Kanban({ board, title, media, readOnly, close, update, choices, openHeading, openCanvas, remove }: {
@@ -53,11 +57,15 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
 }) {
   const { c, t, language } = useUI();
   const { width } = useWindowDimensions();
+  const { expanded, usableWidth } = useIPadLayout();
   const { bottom } = useSafeAreaInsets();
-  const columnWidth = Math.min(344, width - 52);
+  const tabletMaxWidth = 1200;
+  const boardWidth = expanded ? Math.min(tabletMaxWidth, usableWidth) : width;
+  const columnWidth = Math.min(344, boardWidth - 52);
   const columnGap = 12;
   const scroll = useRef<ScrollView>(null);
-  const cardLists = useRef(new Map<string, ScrollView>());
+  const cardLists = useRef(new Map<string, FlatList<Card>>());
+  const mediaById = useMemo(() => new Map(media.map(item => [item.id, item])), [media]);
   const addedCard = useRef<{ column: string; id: string } | undefined>(undefined);
   const [active, setActive] = useState(0);
   const [boardOptions, setBoardOptions] = useState(false);
@@ -152,7 +160,7 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
     </View>
   </View>;
 
-  return <Layer keyboard={edit?.type === 'card'}>
+  return <Layer keyboard={edit?.type === 'card'} tabletMaxWidth={tabletMaxWidth}>
     <View style={[styles.row, { minHeight: 60, paddingHorizontal: 10, gap: 4 }]}>
       <Action icon="chevron-back" color={c.accent} label={t('Wróć do notatki', 'Back to note')} onPress={close} />
       <Txt accessibilityRole="header" numberOfLines={1} style={[styles.heading, styles.grow, { fontSize: 22 }]}>
@@ -178,7 +186,7 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
       keyboardShouldPersistTaps="handled"
       onMomentumScrollEnd={e => setActive(Math.max(0, Math.min(board.columns.length - 1, Math.round(e.nativeEvent.contentOffset.x / (columnWidth + columnGap)))))}
       showsHorizontalScrollIndicator={false} style={styles.grow}
-      contentContainerStyle={{ paddingLeft: 16, paddingRight: Math.max(16, width - columnWidth - 16), paddingTop: 14,
+      contentContainerStyle={{ paddingLeft: 16, paddingRight: Math.max(16, boardWidth - columnWidth - 16), paddingTop: 14,
         paddingBottom: edit?.type === 'card' ? 8 : Math.max(14, bottom), gap: columnGap }}>
       {board.columns.map(column => <View key={column.id} style={{ width: columnWidth, borderRadius: 22,
         backgroundColor: c.wash, overflow: 'hidden' }}>
@@ -188,7 +196,14 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
           {!readOnly && <Action label={t('Opcje kolumny', 'Column options')} icon="ellipsis-horizontal" size={18} color={c.dim}
             onPress={() => begin({ type: 'column', column: column.id }, column.title)} />}
         </View>
-        <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={styles.grow}
+        <FlatList nestedScrollEnabled keyboardShouldPersistTaps="handled" style={styles.grow}
+          data={column.cards}
+          keyExtractor={card => card.id}
+          initialNumToRender={8}
+          maxToRenderPerBatch={8}
+          windowSize={5}
+          removeClippedSubviews={false}
+          ItemSeparatorComponent={CardSeparator}
           ref={node => { if (node) cardLists.current.set(column.id, node); else cardLists.current.delete(column.id); }}
           onContentSizeChange={() => {
             if (addedCard.current?.column === column.id && column.cards.at(-1)?.id === addedCard.current.id) {
@@ -196,9 +211,9 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
               cardLists.current.get(column.id)?.scrollToEnd({ animated: true });
             }
           }}
-          contentContainerStyle={{ paddingHorizontal: 10, paddingBottom: 8, gap: 8 }}>
-          {column.cards.map(card => {
-            const canvas = card.canvasId && media.find(item => item.id === card.canvasId);
+          contentContainerStyle={{ paddingHorizontal: 10, paddingBottom: 8 }}
+          renderItem={({ item: card }) => {
+            const canvas = card.canvasId && mediaById.get(card.canvasId);
             const date = card.dateTag ? parseTag(card.dateTag) : undefined;
             if (edit?.type === 'card' && edit.card === card.id && !readOnly) {
               return <View key={card.id}>{cardEditor(false)}</View>;
@@ -222,8 +237,8 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
                 {!!canvas && <Chip canvas label={canvas.title || 'Canvas'} onPress={() => openCanvas(card.id, canvas)} />}
               </View>}
             </View>;
-          })}
-        </ScrollView>
+          }}
+        />
         {!readOnly && <View style={{ paddingHorizontal: 10, paddingBottom: 10 }}>
           {edit?.type === 'card' && edit.column === column.id && !edit.card ? cardEditor(true)
             : <Button icon="add" label={t('Dodaj kartę', 'Add card')} onPress={() => begin({ type: 'card', column: column.id })}

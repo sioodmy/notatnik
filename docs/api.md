@@ -25,7 +25,11 @@ Only visible notes are present. No HTML or markdown URLs are executable.
 
 Plain-text body: Markdown `**bold**`, `*italic*`, `~~strike~~`, `## Heading`,
 `- bullet`, `- [ ] todo`, `- [x] done`. Inline `@{YYYY-MM-DD}` or
-`@{YYYY-MM-DD|3d}` / `2w` / `1m` (1–365). A standalone `!{id}` line
+`@{YYYY-MM-DD|3d}` / `2w` / `1m` (1–365). Web links use `@^<web|URL>` /
+`@^<web-chip|URL>`. RSS/Atom/JSON Feed embeds use `@^<feed|URL>` /
+`@^<feed-chip|URL>` (only the validated feed URL and expanded/collapsed state
+are stored; fetched feed/article content and images are cached per device,
+never in notes, sync, backups or exports). A standalone `!{id}` line
 references a media block. Each block is `{id,kind:"album"|"audio",title,files}`.
 Use unique alphanumeric IDs or UUIDs. Audio has one file. JPEG, PNG, WebP, GIF,
 HEIC, AAC, MP4/M4A, WAV, WebM, Ogg, MP3. 24 MiB max total decoded files per notebook.

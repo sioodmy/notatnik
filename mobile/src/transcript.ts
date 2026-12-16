@@ -107,6 +107,13 @@ export function findTextMatches(source: string, query: string): TextMatch[] {
 
 const TIMESTAMP_LINE = /^\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]\s*(.*)$/;
 
+export function transcriptParagraphs(transcript: string): string[] {
+  return transcript.split('\n').map(raw => {
+    const line = raw.trim();
+    return TIMESTAMP_LINE.exec(line)?.[4] ?? line;
+  }).filter(Boolean);
+}
+
 function splitLongParagraph(text: string, maxChars = 320): string[] {
   if (text.length <= maxChars) return [text];
   const sentences = text.match(/[^.!?]+[.!?]*/g) ?? [text];

@@ -219,7 +219,7 @@ function TranscriptDrawer({
   writable?: boolean;
   audioBytes?: number;
   audioPolicy?: AudioPolicy;
-  onConvertAudioToText?: () => void;
+  onConvertAudioToText?: (plain?: boolean) => void;
   onSetAudioPolicy?: (policy: AudioPolicy | null) => void;
   onCollapse?: () => void;
 }) {
@@ -323,10 +323,24 @@ function TranscriptDrawer({
           ),
       [
         { text: t('Anuluj', 'Cancel'), style: 'cancel' },
-        { text: t('Zamień na tekst', 'Convert to text'), style: 'destructive', onPress: onConvertAudioToText },
+        { text: t('Zamień na tekst', 'Convert to text'), style: 'destructive', onPress: () => onConvertAudioToText?.() },
       ],
     );
   }, [audioBytes, onConvertAudioToText, t]);
+
+  const confirmInsertText = () => {
+    Alert.alert(
+      t('Wstawić transkrypcję do notatki?', 'Insert transcript into the note?'),
+      t(
+        'Nagranie zostanie usunięte, a transkrypcja zajmie jego miejsce jako edytowalny tekst.',
+        'The recording will be replaced with editable transcript text.',
+      ),
+      [
+        { text: t('Anuluj', 'Cancel'), style: 'cancel' },
+        { text: t('Zastąp tekstem', 'Replace with text'), style: 'destructive', onPress: () => onConvertAudioToText?.(true) },
+      ],
+    );
+  };
 
   return (
     <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line }}>
@@ -555,6 +569,14 @@ function TranscriptDrawer({
             onPress={confirmConvert}
           />
         )}
+        {writable && onConvertAudioToText && (
+          <ChipButton
+            icon="create-outline"
+            label={t('Zastąp tekstem', 'Replace with text')}
+            accent
+            onPress={confirmInsertText}
+          />
+        )}
         {onCollapse && (
           <View style={{ marginLeft: 'auto' }}>
             <ChipButton icon="chevron-up" label={t('Zwiń', 'Show less')} onPress={onCollapse} />
@@ -768,7 +790,7 @@ export function Voice({
   noteModified?: number;
   writable?: boolean;
   wake?: () => void;
-  onConvertAudioToText?: () => void;
+  onConvertAudioToText?: (plain?: boolean) => void;
   onSetAudioPolicy?: (policy: AudioPolicy | null) => void;
 }) {
   const { c, t, language, audioCleanupDays, audioCleanupMinMb } = useUI();
@@ -819,7 +841,7 @@ export function Voice({
     };
   }, [noteId, media]);
 
-  const effectiveText = (localTranscript || transcript || '').trim();
+    const effectiveText = (localTranscript || transcript || '').trim();
   const audioBytes = useMemo(() => (media ? mediaBytes([media]) : Math.round((file.data.length * 3) / 4)), [file.data.length, media]);
   const cleanupDays = useMemo(
     () => effectiveCleanupDays(media?.audioPolicy, audioCleanupDays, audioCleanupMinMb, audioBytes),
@@ -967,7 +989,7 @@ export function Voice({
                   ),
                   [
                     { text: t('Anuluj', 'Cancel'), style: 'cancel' },
-                    { text: t('Zamień na tekst', 'Convert to text'), style: 'destructive', onPress: onConvertAudioToText },
+                    { text: t('Zamień na tekst', 'Convert to text'), style: 'destructive', onPress: () => onConvertAudioToText?.() },
                   ],
                 );
               }}

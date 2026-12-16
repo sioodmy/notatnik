@@ -5,10 +5,13 @@ use chrono::{Datelike, Months, NaiveDate};
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 pub(crate) fn fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     s.nfd()
         .filter(|c| !is_combining_mark(*c))
         .flat_map(char::to_lowercase)
@@ -209,14 +212,6 @@ pub(crate) struct IndexedAudio {
     pub(crate) is_text_block: bool,
 }
 
-fn find_media_line(body: &str, media_id: &str) -> usize {
-    let marker = format!("!{{{media_id}}}");
-    body.lines()
-        .enumerate()
-        .find(|(_, line)| line.trim() == marker)
-        .map_or(0, |(idx, _)| idx + 1)
-}
-
 fn extract_sheet_data(media: &Media, body_line: usize) -> (String, Vec<IndexedSheetMarker>) {
     let Some(scene_file) = media.files.first() else {
         return (String::new(), Vec::new());
@@ -360,21 +355,43 @@ fn extract_sheet_data(media: &Media, body_line: usize) -> (String, Vec<IndexedSh
 pub struct Indexed {
     pub revision: Id,
     pub content: Arc<Content>,
-    pub(crate) lines: Vec<String>,
+    body_ranges: Vec<std::ops::Range<usize>>,
+    media_lines: Vec<usize>,
+    folded_lines: OnceLock<Vec<String>>,
+    searchable_media: OnceLock<SearchableMedia>,
+    pub(crate) has_variables: bool,
     pub(crate) events: Vec<Event>,
-    pub(crate) pdfs: Vec<IndexedPdf>,
-    pub(crate) sheets: Vec<IndexedSheet>,
-    pub(crate) sheet_markers: Vec<IndexedSheetMarker>,
-    pub(crate) audio: Vec<IndexedAudio>,
+    audio: Vec<IndexedAudio>,
+}
+
+#[derive(Default)]
+struct SearchableMedia {
+    pdfs: Vec<IndexedPdf>,
+    sheets: Vec<IndexedSheet>,
+    sheet_markers: Vec<IndexedSheetMarker>,
 }
 
 impl Indexed {
     pub fn new(revision: Id, content: Arc<Content>) -> Self {
         let mut events = vec![];
-        let lines = std::iter::once(content.title.as_str())
+        let mut body_ranges = Vec::new();
+        let mut media_lines = std::collections::HashMap::new();
+        std::iter::once(content.title.as_str())
             .chain(content.body.lines())
             .enumerate()
-            .map(|(line, text)| {
+            .for_each(|(line, text)| {
+                if line > 0 {
+                    let start = text.as_ptr() as usize - content.body.as_ptr() as usize;
+                    body_ranges.push(start..start + text.len());
+                    if !content.media.is_empty()
+                        && let Some(id) = text
+                            .trim()
+                            .strip_prefix("!{")
+                            .and_then(|s| s.strip_suffix('}'))
+                    {
+                        media_lines.entry(id).or_insert(line);
+                    }
+                }
                 let mut last = 0;
                 let mut column = 0;
                 let mut line_events = Vec::new();
@@ -403,59 +420,20 @@ impl Indexed {
                     }
                     events.extend(line_events);
                 }
-                fold(text)
-            })
-            .collect();
+            });
 
-        let mut pdfs = Vec::new();
-        let mut sheets = Vec::new();
-        let mut sheet_markers = Vec::new();
+        let media_lines: Vec<_> = content
+            .media
+            .iter()
+            .map(|m| media_lines.get(m.id.as_str()).copied().unwrap_or(0))
+            .collect();
         let mut audio = Vec::new();
-        for m in &content.media {
-            let body_line = find_media_line(&content.body, &m.id);
-            if m.kind == "pdf" {
-                let extracted_opt = m.text.as_deref().map(str::to_owned).or_else(|| {
-                    m.files
-                        .first()
-                        .and_then(|f| crate::pdf::extract_pdf_from_base64(&f.data).ok())
-                        .map(|s| s.combined_text)
-                });
-                let pages_vec = if let Some(ref raw) = extracted_opt {
-                    crate::pdf::split_pages(raw)
-                        .into_iter()
-                        .map(|(page, text)| IndexedPdfPage {
-                            page,
-                            text: text.to_owned(),
-                            folded: fold(text),
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                pdfs.push(IndexedPdf {
-                    title: m.title.clone(),
-                    folded_title: fold(&m.title),
-                    pages: pages_vec,
-                    body_line,
-                });
-            } else if m.kind == "sheet" {
-                let (text, markers) = extract_sheet_data(m, body_line);
-                if !text.is_empty() {
-                    let folded = fold(&text);
-                    sheets.push(IndexedSheet {
-                        title: m.title.clone(),
-                        text,
-                        folded,
-                        body_line,
-                    });
-                }
-                sheet_markers.extend(markers);
-            } else if m.kind == "kanban" {
+        for (m, &body_line) in content.media.iter().zip(&media_lines) {
+            if m.kind == "kanban" {
                 if body_line != 0
-                    && let Some(board) = m
-                        .text
-                        .as_deref()
-                        .and_then(|text| serde_json::from_str::<crate::note_widgets::Board>(text).ok())
+                    && let Some(board) = m.text.as_deref().and_then(|text| {
+                        serde_json::from_str::<crate::note_widgets::Board>(text).ok()
+                    })
                 {
                     for card in board.columns.into_iter().flat_map(|column| column.cards) {
                         let Some(mut event) = card
@@ -529,23 +507,82 @@ impl Indexed {
             }
         }
 
+        let has_variables = crate::variables::has_variables(&content.body);
         Self {
             revision,
             content,
-            lines,
+            body_ranges,
+            media_lines,
+            folded_lines: OnceLock::new(),
+            searchable_media: OnceLock::new(),
+            has_variables,
             events,
-            pdfs,
-            sheets,
-            sheet_markers,
             audio,
         }
+    }
+
+    fn searchable_media(&self) -> &SearchableMedia {
+        self.searchable_media.get_or_init(|| {
+            let mut media = SearchableMedia::default();
+            for (m, &body_line) in self.content.media.iter().zip(&self.media_lines) {
+                if m.kind == "pdf" {
+                    let extracted_opt = m.text.as_deref().map(str::to_owned).or_else(|| {
+                        m.files
+                            .first()
+                            .and_then(|f| crate::pdf::extract_pdf_from_base64(&f.data).ok())
+                            .map(|s| s.combined_text)
+                    });
+                    let pages_vec = if let Some(ref raw) = extracted_opt {
+                        crate::pdf::split_pages(raw)
+                            .into_iter()
+                            .map(|(page, text)| IndexedPdfPage {
+                                page,
+                                text: text.to_owned(),
+                                folded: fold(text),
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    media.pdfs.push(IndexedPdf {
+                        title: m.title.clone(),
+                        folded_title: fold(&m.title),
+                        pages: pages_vec,
+                        body_line,
+                    });
+                } else if m.kind == "sheet" {
+                    let (text, markers) = extract_sheet_data(m, body_line);
+                    if !text.is_empty() {
+                        let folded = fold(&text);
+                        media.sheets.push(IndexedSheet {
+                            title: m.title.clone(),
+                            text,
+                            folded,
+                            body_line,
+                        });
+                    }
+                    media.sheet_markers.extend(markers);
+                }
+            }
+            media
+        })
+    }
+
+    fn original_lines(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.content.title.as_str()).chain(
+            self.body_ranges
+                .iter()
+                .map(|range| &self.content.body[range.clone()]),
+        )
     }
 
     pub(crate) fn text(&self, line: usize) -> &str {
         if line == 0 {
             &self.content.title
         } else {
-            self.content.body.lines().nth(line - 1).unwrap_or_default()
+            self.body_ranges
+                .get(line - 1)
+                .map_or("", |range| &self.content.body[range.clone()])
         }
     }
 }
@@ -622,7 +659,34 @@ impl SearchHit {
     }
 }
 
-pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, link_search: bool) -> Result<Value> {
+const SEARCH_LIMIT: usize = 200;
+
+#[derive(Default)]
+struct SearchResults {
+    hits: Vec<SearchHit>,
+    cutoff: Option<usize>,
+}
+
+impl SearchResults {
+    fn push(&mut self, score: usize, make_hit: impl FnOnce() -> SearchHit) {
+        // Later ties cannot displace an existing result in the stable ranking.
+        if self.cutoff.is_some_and(|cutoff| score >= cutoff) {
+            return;
+        }
+        self.hits.push(make_hit());
+        if self.hits.len() == SEARCH_LIMIT || self.hits.len() == 2 * SEARCH_LIMIT {
+            self.hits.sort_by_key(|hit| hit.score);
+            self.hits.truncate(SEARCH_LIMIT);
+            self.cutoff = self.hits.last().map(|hit| hit.score);
+        }
+    }
+}
+
+pub fn search<'a>(
+    notes: impl Iterator<Item = (Id, &'a Indexed)>,
+    query: &str,
+    link_search: bool,
+) -> Result<Value> {
     // Run ripgrep's matcher over the in-memory projection, never a plaintext
     // scratch file. Literal mode is the default (e.g. "C++", "[x]", dates).
     let raw = query.trim();
@@ -637,11 +701,14 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
         .build(pattern)
         .map_err(|_| anyhow!("Invalid or too complex search pattern"))?;
     let tokens: Vec<_> = normalized.split_whitespace().collect();
-    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut hits = SearchResults::default();
     for (id, n) in notes {
-        let original = std::iter::once(n.content.title.as_str()).chain(n.content.body.lines());
-        for (line, (text, source)) in n.lines.iter().zip(original).enumerate() {
-            let target = if regex.is_some() { source } else { text };
+        let folded = (regex.is_none() && !pattern.is_empty()).then(|| {
+            n.folded_lines
+                .get_or_init(|| n.original_lines().map(fold).collect())
+        });
+        for (line, source) in n.original_lines().enumerate() {
+            let target = folded.map_or(source, |lines| &lines[line]);
             let score = if pattern.is_empty() {
                 if line > 0 {
                     break;
@@ -654,33 +721,28 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
                 found.start().min(500)
             } else if regex.is_none()
                 && tokens.len() > 1
-                && tokens.iter().all(|word| text.contains(word))
+                && tokens.iter().all(|word| target.contains(word))
             {
                 600
             } else if regex.is_none() && tokens.len() == 1 {
                 // Telescope-style abbreviations. Prefer consecutive letters and
                 // earlier matches, after exact matches and unordered words.
-                let Some(s) = fuzzy_score(text, &normalized) else {
+                let Some(s) = fuzzy_score(target, &normalized) else {
                     continue;
                 };
                 s
             } else {
                 continue;
             };
-            hits.push(SearchHit::plain(
-                score + if line == 0 { 0 } else { 10 },
-                id,
-                line,
-                source.to_owned(),
-            ));
-            if hits.len() >= 1000 {
-                hits.sort_by_key(|h| h.score);
-                hits.truncate(200);
-            }
+            let score = score + if line == 0 { 0 } else { 10 };
+            hits.push(score, || {
+                SearchHit::plain(score, id, line, source.to_owned())
+            });
         }
         // Also search attached PDF titles & extracted page text, plus sheet markers & text!
         if !link_search && !pattern.is_empty() {
-            for marker in &n.sheet_markers {
+            let media = n.searchable_media();
+            for marker in &media.sheet_markers {
                 let title_target = if regex.is_some() {
                     marker.title.as_str()
                 } else {
@@ -714,7 +776,7 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
                     None
                 };
                 if let Some(score) = score {
-                    hits.push(SearchHit {
+                    hits.push(score, || SearchHit {
                         score,
                         id,
                         line: marker.body_line,
@@ -725,7 +787,7 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
                     });
                 }
             }
-            for pdf in &n.pdfs {
+            for pdf in &media.pdfs {
                 let title_target = if regex.is_some() {
                     pdf.title.as_str()
                 } else {
@@ -736,12 +798,9 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
                     .map_err(|_| anyhow!("Search failed"))?
                     .is_some()
                 {
-                    hits.push(SearchHit::plain(
-                        25,
-                        id,
-                        pdf.body_line,
-                        format!("PDF · {}", pdf.title),
-                    ));
+                    hits.push(25, || {
+                        SearchHit::plain(25, id, pdf.body_line, format!("PDF · {}", pdf.title))
+                    });
                 }
                 let mut pdf_matches = 0;
                 for page in &pdf.pages {
@@ -758,17 +817,20 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
                             && tokens.len() > 1
                             && tokens.iter().all(|w| page.folded.contains(w)));
                     if matched {
-                        let snippet = excerpt_around(
-                            &page.text,
-                            tokens.first().copied().unwrap_or(&normalized),
-                            110,
-                        );
-                        hits.push(SearchHit::plain(
-                            80 + pdf_matches * 20,
-                            id,
-                            pdf.body_line,
-                            format!("PDF · {} (str. {}): {}", pdf.title, page.page, snippet),
-                        ));
+                        let score = 80 + pdf_matches * 20;
+                        hits.push(score, || {
+                            let snippet = excerpt_around(
+                                &page.text,
+                                tokens.first().copied().unwrap_or(&normalized),
+                                110,
+                            );
+                            SearchHit::plain(
+                                score,
+                                id,
+                                pdf.body_line,
+                                format!("PDF · {} (str. {}): {}", pdf.title, page.page, snippet),
+                            )
+                        });
                         pdf_matches += 1;
                         if pdf_matches >= 3 {
                             break;
@@ -776,7 +838,7 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
                     }
                 }
             }
-            for sheet in &n.sheets {
+            for sheet in &media.sheets {
                 let target = if regex.is_some() {
                     sheet.text.as_str()
                 } else {
@@ -790,17 +852,19 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
                         && tokens.len() > 1
                         && tokens.iter().all(|w| sheet.folded.contains(w)))
                 {
-                    let snippet = excerpt_around(
-                        &sheet.text,
-                        tokens.first().copied().unwrap_or(&normalized),
-                        110,
-                    );
-                    hits.push(SearchHit::plain(
-                        90,
-                        id,
-                        sheet.body_line,
-                        format!("{} · {}", sheet.title, snippet),
-                    ));
+                    hits.push(90, || {
+                        let snippet = excerpt_around(
+                            &sheet.text,
+                            tokens.first().copied().unwrap_or(&normalized),
+                            110,
+                        );
+                        SearchHit::plain(
+                            90,
+                            id,
+                            sheet.body_line,
+                            format!("{} · {}", sheet.title, snippet),
+                        )
+                    });
                 }
             }
             for clip in &n.audio {
@@ -817,26 +881,29 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
                         && tokens.len() > 1
                         && tokens.iter().all(|w| clip.folded.contains(w)))
                 {
-                    let snippet = excerpt_around(
-                        &clip.transcript,
-                        tokens.first().copied().unwrap_or(&normalized),
-                        110,
-                    );
-                    let badge = if clip.is_text_block { "≡" } else { "🎙" };
-                    hits.push(SearchHit::plain(
-                        85,
-                        id,
-                        clip.body_line,
-                        format!("{badge} {} · {}", clip.title, snippet),
-                    ));
+                    hits.push(85, || {
+                        let snippet = excerpt_around(
+                            &clip.transcript,
+                            tokens.first().copied().unwrap_or(&normalized),
+                            110,
+                        );
+                        let badge = if clip.is_text_block { "≡" } else { "🎙" };
+                        SearchHit::plain(
+                            85,
+                            id,
+                            clip.body_line,
+                            format!("{badge} {} · {}", clip.title, snippet),
+                        )
+                    });
                 }
             }
         }
     }
-    hits.sort_by_key(|h| h.score);
+    hits.hits.sort_by_key(|h| h.score);
     Ok(Value::Array(
-        hits.into_iter()
-            .take(200)
+        hits.hits
+            .into_iter()
+            .take(SEARCH_LIMIT)
             .map(|h| {
                 let mut obj = json!({
                     "id": h.id, "line": h.line, "text": h.text
@@ -859,10 +926,24 @@ pub fn search<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, query: &str, l
 pub fn calendar<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, month: &str) -> Result<Value> {
     ensure!(month.len() == 7, "Expected YYYY-MM");
     let first = NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")?;
+    let dates: Vec<_> = first.iter_days().take_while(|d| d.month() == first.month()).collect();
+    events_between(notes, &dates, None)
+}
+
+pub fn upcoming<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, day: NaiveDate) -> Result<Value> {
+    let dates: Vec<_> = day.iter_days().take(7).collect();
+    events_between(notes, &dates, Some(12))
+}
+
+fn events_between<'a>(
+    notes: impl Iterator<Item = (Id, &'a Indexed)>,
+    dates: &[NaiveDate],
+    limit: Option<usize>,
+) -> Result<Value> {
     let mut hits = vec![];
     for (id, n) in notes {
         for event in &n.events {
-            for date in first.iter_days().take_while(|d| d.month() == first.month()) {
+            for &date in dates {
                 if event.occurs(date) {
                     ensure!(hits.len() < 20000, "Too many dates in one month");
                     hits.push((date, id, event, n));
@@ -879,6 +960,7 @@ pub fn calendar<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, month: &str)
     });
     Ok(Value::Array(
         hits.into_iter()
+            .take(limit.unwrap_or(usize::MAX))
             .map(|(date, id, event, n)| {
                 let mut obj = json!({
                     "id": id,

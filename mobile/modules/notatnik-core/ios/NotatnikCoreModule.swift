@@ -7,24 +7,11 @@ import UIKit
 public final class NotatnikCoreModule: Module {
   private static let worker = DispatchQueue(label: "pl.notatnik.core", qos: .userInitiated)
   private static let mediaWorker = DispatchQueue(label: "pl.notatnik.media", qos: .userInitiated)
-  private static let dictationWorker = DispatchQueue(label: "pl.notatnik.dictation", qos: .userInitiated)
-  private let dictation = DictationAudio()
 
   public func definition() -> ModuleDefinition {
     Name("NotatnikCore")
 
-    AsyncFunction("startDictationAudio") { (id: String) in
-      try self.dictation.start(id: id)
-    }.runOnQueue(Self.dictationWorker)
-    AsyncFunction("readDictationAudio") { (id: String, finish: Bool) in
-      try self.dictation.read(id: id, finish: finish)
-    }.runOnQueue(Self.dictationWorker)
-    AsyncFunction("cancelDictationAudio") { (id: String) in
-      self.dictation.cancel(id: id)
-    }.runOnQueue(Self.dictationWorker)
-    OnDestroy { [dictation] in
-      Self.dictationWorker.async { dictation.cancel() }
-    }
+
 
     AsyncFunction("execute") { (command: String, promise: Promise) in
       let directory: String
@@ -48,6 +35,26 @@ public final class NotatnikCoreModule: Module {
         promise.reject("ERR_NOTATNIK", text)
       }
     }.runOnQueue(Self.worker)
+
+    AsyncFunction("parseFeed") { (base64: String, url: String, contentType: String, promise: Promise) in
+      let response = notatnik_parse_feed(base64, url, contentType.isEmpty ? nil : contentType)
+      Self.resolve(response, errorCode: "ERR_FEED", fallback: "Could not parse feed.", promise: promise)
+    }.runOnQueue(Self.mediaWorker)
+
+    AsyncFunction("extractArticle") { (base64: String, url: String, contentType: String, promise: Promise) in
+      let response = notatnik_extract_article(base64, url, contentType.isEmpty ? nil : contentType)
+      Self.resolve(response, errorCode: "ERR_FEED", fallback: "Could not read article.", promise: promise)
+    }.runOnQueue(Self.mediaWorker)
+
+    AsyncFunction("feedArticle") { (feedJson: String, itemId: String, promise: Promise) in
+      let response = notatnik_feed_article(feedJson, itemId)
+      Self.resolve(response, errorCode: "ERR_FEED", fallback: "Could not read article.", promise: promise)
+    }.runOnQueue(Self.mediaWorker)
+
+    AsyncFunction("mergeArticle") { (fallbackJson: String, extractedJson: String, promise: Promise) in
+      let response = notatnik_merge_article(fallbackJson, extractedJson)
+      Self.resolve(response, errorCode: "ERR_FEED", fallback: "Could not read article.", promise: promise)
+    }.runOnQueue(Self.mediaWorker)
 
     AsyncFunction("modelDirectory") { (promise: Promise) in
       do {
@@ -263,6 +270,20 @@ public final class NotatnikCoreModule: Module {
         promise.reject("ERR_AUDIO", error.localizedDescription)
       }
     }.runOnQueue(Self.mediaWorker)
+  }
+
+  private static func resolve(_ response: NotatnikResult, errorCode: String, fallback: String, promise: Promise) {
+    guard let value = response.value else {
+      promise.reject(errorCode, fallback)
+      return
+    }
+    defer { notatnik_free(value) }
+    let text = String(cString: value)
+    if response.success {
+      promise.resolve(text)
+    } else {
+      promise.reject(errorCode, text)
+    }
   }
 
   private static func storageDirectory() throws -> String {

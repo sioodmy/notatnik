@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import { deepEqual, equal } from 'node:assert/strict';
 import { applyVisibleEdit, parseInlineRuns, serializeInlineRuns, type TextBlock } from '../src/richText';
-import { completionAt, projectVariables, spaceVariableInsertion, variableDeclaration } from '../src/variables';
+import { completionAt, projectVariables, spaceVariableInsertion, variableDeclaration, variableOperationLabel } from '../src/variables';
 
 test('guided variable entry preserves literal text and leaves a valid expression in prose', () => {
   const text = 'Opłacono "bilet" *na jutro* @{2030-01-01} [link] `kod` \\';
@@ -47,6 +47,16 @@ test('typing multiplication keeps the expression and caret in source coordinates
   equal(edit.caretOffset, source.length + 1);
   equal(edit.transformed, false);
   deepEqual(edit.block.runs, [{ type: 'text', marks: {}, text: source + '*' }]);
+});
+
+test('compound assignment chips show the applied operation separately from the result', () => {
+  const base = { start: 0, end: 0, source: '$cecylia+=111', names: ['cecylia'], operation: 'add' as const, value: 111, operand: 111 };
+  equal(variableOperationLabel(base), '+111');
+  equal(variableOperationLabel({ ...base, source: '$cecylia-=11', operation: 'subtract', operand: 11 }), '−11');
+  equal(variableOperationLabel({ ...base, source: '$cecylia*=2', operation: 'multiply', operand: 2 }), '×2');
+  equal(variableOperationLabel({ ...base, source: '$cecylia/=5', operation: 'divide', operand: 5 }), '÷5');
+  equal(variableOperationLabel({ ...base, source: '$cecylia = 5', operation: 'set', operand: undefined }), undefined);
+  equal(variableOperationLabel({ ...base, source: '$cecylia+=$zmienna', operand: undefined }), '+$zmienna');
 });
 
 test('inline annotations retain their source location after formatting markers are removed', () => {

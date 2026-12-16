@@ -163,15 +163,54 @@ pub enum Run {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
     Paragraph,
-    Heading,
+    Heading {
+        level: u8,
+    },
     Bullet,
-    Task { checked: bool },
+    Toggle {
+        heading: Option<u8>,
+        collapsed: bool,
+    },
+    Task {
+        checked: bool,
+    },
+}
+
+impl BlockKind {
+    pub fn heading_level(self) -> Option<u8> {
+        match self {
+            Self::Heading { level } => Some(level),
+            Self::Toggle { heading, .. } => heading,
+            _ => None,
+        }
+    }
+
+    fn with_disclosure(self) -> Self {
+        match self {
+            Self::Toggle {
+                heading: Some(level),
+                ..
+            } => Self::Heading { level },
+            Self::Toggle { heading: None, .. } => Self::Bullet,
+            kind => Self::Toggle {
+                heading: kind.heading_level(),
+                collapsed: false,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
-    Text { kind: BlockKind, runs: Vec<Run> },
-    Media { id: String },
+    Text {
+        kind: BlockKind,
+        runs: Vec<Run>,
+        depth: usize,
+    },
+    Media {
+        id: String,
+        depth: usize,
+    },
 }
 
 impl Block {
@@ -179,12 +218,66 @@ impl Block {
         Self::Text {
             kind: BlockKind::Paragraph,
             runs: Vec::new(),
+            depth: 0,
         }
     }
 
     pub fn is_media(&self) -> bool {
         matches!(self, Self::Media { .. })
     }
+
+    pub fn kind(&self) -> Option<BlockKind> {
+        match self {
+            Self::Text { kind, .. } => Some(*kind),
+            Self::Media { .. } => None,
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Text { depth, .. } | Self::Media { depth, .. } => *depth,
+        }
+    }
+
+    fn set_depth(&mut self, value: usize) {
+        match self {
+            Self::Text { depth, .. } | Self::Media { depth, .. } => *depth = value,
+        }
+    }
+}
+
+/// Each hidden row points to the outermost closed toggle that contains it.
+pub fn hidden_blocks(blocks: &[Block]) -> Vec<Option<usize>> {
+    let mut owner = None::<(usize, usize, Option<u8>)>;
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let depth = block.depth();
+            let kind = block.kind();
+            if let Some((_, parent_depth, heading)) = owner {
+                let within = depth > parent_depth
+                    || (depth == parent_depth
+                        && heading.is_some_and(|level| {
+                            kind.and_then(BlockKind::heading_level)
+                                .is_none_or(|next| next > level)
+                        }));
+                if !within {
+                    owner = None;
+                }
+            }
+            let hidden = owner.map(|(index, _, _)| index);
+            if owner.is_none()
+                && let Some(BlockKind::Toggle {
+                    heading,
+                    collapsed: true,
+                }) = kind
+            {
+                owner = Some((index, depth, heading));
+            }
+            hidden
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -583,62 +676,90 @@ pub fn media_id_from_line(line: &str) -> Option<&str> {
 }
 
 pub fn parse_block_line(line: &str) -> Block {
-    if let Some(id) = media_id_from_line(line) {
-        return Block::Media { id: id.to_owned() };
-    }
-    if let Some(rest) = line
-        .strip_prefix("- [x] ")
-        .or_else(|| line.strip_prefix("- [X] "))
-        .or_else(|| (line == "- [x]" || line == "- [X]").then_some(""))
-    {
-        return Block::Text {
-            kind: BlockKind::Task { checked: true },
-            runs: parse_note_line_runs(rest),
+    let body = line.trim_start_matches('\t');
+    let depth = line.len() - body.len();
+    if let Some(id) = media_id_from_line(body) {
+        return Block::Media {
+            id: id.to_owned(),
+            depth,
         };
     }
-    if let Some(rest) = line
-        .strip_prefix("- [ ] ")
-        .or_else(|| (line == "- [ ]").then_some(""))
-    {
-        return Block::Text {
-            kind: BlockKind::Task { checked: false },
-            runs: parse_note_line_runs(rest),
-        };
-    }
-    if let Some(rest) = line
-        .strip_prefix("### ")
-        .or_else(|| line.strip_prefix("## "))
-        .or_else(|| line.strip_prefix("# "))
-    {
-        return Block::Text {
-            kind: BlockKind::Heading,
-            runs: parse_note_line_runs(rest),
-        };
-    }
-    if let Some(rest) = line.strip_prefix("- ") {
-        return Block::Text {
-            kind: BlockKind::Bullet,
-            runs: parse_note_line_runs(rest),
-        };
-    }
+    let (kind, prefix) = block_prefix(body);
     Block::Text {
-        kind: BlockKind::Paragraph,
-        runs: parse_note_line_runs(line),
+        kind,
+        runs: parse_note_line_runs(&body[prefix..]),
+        depth,
     }
 }
 
+fn block_prefix(line: &str) -> (BlockKind, usize) {
+    for (prefix, checked) in [("- [x]", true), ("- [X]", true), ("- [ ]", false)] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with(' ') {
+                return (
+                    BlockKind::Task { checked },
+                    prefix.len() + usize::from(!rest.is_empty()),
+                );
+            }
+        }
+    }
+    if line.starts_with("- [>] ") {
+        return (
+            BlockKind::Toggle {
+                heading: None,
+                collapsed: false,
+            },
+            6,
+        );
+    }
+    for (level, prefix) in [(1, "# "), (2, "## "), (3, "### ")] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return if rest.starts_with("[>] ") {
+                (
+                    BlockKind::Toggle {
+                        heading: Some(level),
+                        collapsed: false,
+                    },
+                    prefix.len() + 4,
+                )
+            } else {
+                (BlockKind::Heading { level }, prefix.len())
+            };
+        }
+    }
+    if line.starts_with("- ") {
+        return (BlockKind::Bullet, 2);
+    }
+    (BlockKind::Paragraph, 0)
+}
+
 pub fn serialize_block(block: &Block) -> String {
+    let indent = "\t".repeat(block.depth());
     match block {
-        Block::Media { id } => format!("!{{{id}}}"),
-        Block::Text { kind, runs } => {
-            let prefix = match kind {
+        Block::Media { id, .. } => format!("{indent}!{{{id}}}"),
+        Block::Text { kind, runs, .. } => {
+            let heading_prefix = |level| match level {
+                1 => "# ",
+                3 => "### ",
+                _ => "## ",
+            };
+            let prefix = match *kind {
                 BlockKind::Paragraph => "",
-                BlockKind::Heading => "## ",
-                BlockKind::Bullet => "- ",
+                BlockKind::Heading { level } => heading_prefix(level),
+                BlockKind::Toggle {
+                    heading: Some(level),
+                    ..
+                } => heading_prefix(level),
+                BlockKind::Toggle { heading: None, .. } | BlockKind::Bullet => "- ",
                 BlockKind::Task { checked: false } => "- [ ] ",
                 BlockKind::Task { checked: true } => "- [x] ",
             };
-            format!("{prefix}{}", serialize_inline_runs(runs))
+            let marker = if matches!(kind, BlockKind::Toggle { .. }) {
+                "[>] "
+            } else {
+                ""
+            };
+            format!("{indent}{prefix}{marker}{}", serialize_inline_runs(runs))
         }
     }
 }
@@ -686,7 +807,7 @@ pub fn project_runs(runs: &[Run], lang: &str) -> ProjectedBlock {
 pub fn plain_snippet(line: &str, lang: &str, agenda: bool) -> String {
     match parse_block_line(line) {
         Block::Media { .. } => String::new(),
-        Block::Text { kind, runs } => {
+        Block::Text { kind, runs, .. } => {
             let mut out = String::new();
             match kind {
                 BlockKind::Task { checked: false } => out.push_str("○ "),
@@ -1233,7 +1354,9 @@ impl RichDoc {
         let b = self.selection.head.block;
         if self.blocks[b].is_media() {
             let insert_at = b + 1;
-            self.blocks.insert(insert_at, Block::empty_paragraph());
+            let mut next = Block::empty_paragraph();
+            next.set_depth(self.blocks[b].depth());
+            self.blocks.insert(insert_at, next);
             self.selection = DocSelection::collapsed(DocPos {
                 block: insert_at,
                 offset: 0,
@@ -1250,7 +1373,7 @@ impl RichDoc {
         let mut removed_media = Vec::new();
         if start.block == end.block {
             match &mut self.blocks[start.block] {
-                Block::Media { id } => {
+                Block::Media { id, .. } => {
                     removed_media.push(id.clone());
                     self.blocks[start.block] = Block::empty_paragraph();
                     self.selection = DocSelection::collapsed(DocPos {
@@ -1271,16 +1394,17 @@ impl RichDoc {
         }
 
         for bi in (start.block + 1)..end.block {
-            if let Block::Media { id } = &self.blocks[bi] {
+            if let Block::Media { id, .. } = &self.blocks[bi] {
                 removed_media.push(id.clone());
             }
         }
+        let depth = self.blocks[start.block].depth();
         let left_part = match &self.blocks[start.block] {
-            Block::Text { kind, runs } => {
+            Block::Text { kind, runs, .. } => {
                 let (l, _) = split_runs_at(runs, start.offset, lang);
                 Some((*kind, l))
             }
-            Block::Media { id } => {
+            Block::Media { id, .. } => {
                 removed_media.push(id.clone());
                 None
             }
@@ -1290,7 +1414,7 @@ impl RichDoc {
                 let (_, r) = split_runs_at(runs, end.offset, lang);
                 Some(r)
             }
-            Block::Media { id } => {
+            Block::Media { id, .. } => {
                 removed_media.push(id.clone());
                 None
             }
@@ -1311,6 +1435,7 @@ impl RichDoc {
             start.block..=end.block,
             std::iter::once(Block::Text {
                 kind,
+                depth,
                 runs: normalize_runs(merged_runs),
             }),
         );
@@ -1426,7 +1551,7 @@ impl RichDoc {
 
         let pos = self.selection.head;
         let insert_marks = self.active_marks(lang);
-        let Block::Text { kind, runs } = &mut self.blocks[pos.block] else {
+        let Block::Text { kind, runs, .. } = &mut self.blocks[pos.block] else {
             return removed_media;
         };
         let (mut left, right) = split_runs_at(runs, pos.offset, lang);
@@ -1499,13 +1624,20 @@ impl RichDoc {
 
     fn insert_multiline_inner(&mut self, text: &str, lang: &str) {
         let pos = self.selection.head;
-        let Block::Text { kind, runs } = &self.blocks[pos.block] else {
+        let Block::Text { kind, runs, .. } = &self.blocks[pos.block] else {
             return;
         };
+        let depth = self.blocks[pos.block].depth();
         let block_kind = *kind;
         let (left, right) = split_runs_at(runs, pos.offset, lang);
         let parts: Vec<&str> = text.split('\n').collect();
 
+        let source_depth = parts
+            .iter()
+            .map(|line| line.len() - line.trim_start_matches('\t').len())
+            .min()
+            .unwrap_or(0);
+        let shift = depth.saturating_sub(source_depth);
         let first_block = if left.is_empty() && block_kind == BlockKind::Paragraph {
             parse_block_line(parts[0])
         } else {
@@ -1513,6 +1645,7 @@ impl RichDoc {
             combined.extend(parse_inline_runs(parts[0]));
             Block::Text {
                 kind: block_kind,
+                depth: depth - shift,
                 runs: normalize_runs(combined),
             }
         };
@@ -1527,20 +1660,23 @@ impl RichDoc {
             Block::Text {
                 kind: last_kind,
                 runs: mut last_runs,
+                depth: last_depth,
             } => {
                 let off = project_runs(&last_runs, lang).text.len();
                 last_runs.extend(right);
                 inserted.push(Block::Text {
                     kind: last_kind,
+                    depth: last_depth,
                     runs: normalize_runs(last_runs),
                 });
                 (pos.block + inserted.len() - 1, off)
             }
-            Block::Media { id } => {
-                inserted.push(Block::Media { id });
+            Block::Media { id, depth } => {
+                inserted.push(Block::Media { id, depth });
                 if !right.is_empty() {
                     inserted.push(Block::Text {
                         kind: BlockKind::Paragraph,
+                        depth,
                         runs: normalize_runs(right),
                     });
                     (pos.block + inserted.len() - 1, 0)
@@ -1550,6 +1686,9 @@ impl RichDoc {
             }
         };
 
+        for block in &mut inserted {
+            block.set_depth(block.depth() + shift);
+        }
         self.blocks.splice(pos.block..=pos.block, inserted);
         self.selection = DocSelection::collapsed(DocPos {
             block: final_block_idx,
@@ -1563,7 +1702,9 @@ impl RichDoc {
         let pos = self.selection.head;
         if self.blocks[pos.block].is_media() {
             let insert_at = pos.block + 1;
-            self.blocks.insert(insert_at, Block::empty_paragraph());
+            let mut next = Block::empty_paragraph();
+            next.set_depth(self.blocks[pos.block].depth());
+            self.blocks.insert(insert_at, next);
             self.selection = DocSelection::collapsed(DocPos {
                 block: insert_at,
                 offset: 0,
@@ -1571,10 +1712,17 @@ impl RichDoc {
             self.pending_marks = None;
             return removed;
         }
-        let Block::Text { kind, runs } = &mut self.blocks[pos.block] else {
+        let Block::Text { kind, runs, depth } = &mut self.blocks[pos.block] else {
             return removed;
         };
         let visible = project_runs(runs, lang).text;
+        if *depth > 0
+            && !matches!(kind, BlockKind::Heading { .. } | BlockKind::Toggle { .. })
+            && visible.trim().is_empty()
+        {
+            self.shift_block_depth(pos.block, pos.block, true);
+            return removed;
+        }
         // Enter on empty bullet/task exits list cleanly (Apple Notes feel!)
         if matches!(kind, BlockKind::Bullet | BlockKind::Task { .. }) && visible.trim().is_empty() {
             *kind = BlockKind::Paragraph;
@@ -1590,7 +1738,9 @@ impl RichDoc {
         let next_kind = match *kind {
             BlockKind::Bullet => BlockKind::Bullet,
             BlockKind::Task { .. } => BlockKind::Task { checked: false },
-            BlockKind::Heading | BlockKind::Paragraph => BlockKind::Paragraph,
+            BlockKind::Heading { .. } | BlockKind::Toggle { .. } | BlockKind::Paragraph => {
+                BlockKind::Paragraph
+            }
         };
         *runs = match left.as_slice() {
             [Run::Text { text, marks }] if *marks == Marks::default() && right.is_empty() => {
@@ -1598,8 +1748,14 @@ impl RichDoc {
             }
             _ => left,
         };
+        let next_depth =
+            *depth + usize::from(matches!(kind, BlockKind::Toggle { heading: None, .. }));
+        if let BlockKind::Toggle { collapsed, .. } = kind {
+            *collapsed = false;
+        }
         let next_block = Block::Text {
             kind: next_kind,
+            depth: next_depth,
             runs: right,
         };
         self.blocks.insert(pos.block + 1, next_block);
@@ -1622,7 +1778,7 @@ impl RichDoc {
         if self.blocks[pos.block].is_media() {
             self.push_undo();
             let mut removed = Vec::new();
-            if let Block::Media { id } = &self.blocks[pos.block] {
+            if let Block::Media { id, .. } = &self.blocks[pos.block] {
                 removed.push(id.clone());
             }
             if self.blocks.len() == 1 {
@@ -1652,6 +1808,11 @@ impl RichDoc {
                 if let Block::Text { kind, .. } = &mut self.blocks[pos.block] {
                     *kind = BlockKind::Paragraph;
                 }
+                return Vec::new();
+            }
+            if self.blocks[pos.block].depth() > 0 {
+                self.push_undo();
+                self.shift_block_depth(pos.block, pos.block, true);
                 return Vec::new();
             }
             if pos.block == 0 {
@@ -1843,6 +2004,98 @@ impl RichDoc {
         }
     }
 
+    pub fn toggle_disclosure_style(&mut self) {
+        self.push_undo();
+        let (start, end) = self.selection.ordered();
+        for block in &mut self.blocks[start.block..=end.block] {
+            if let Block::Text { kind, .. } = block {
+                *kind = kind.with_disclosure();
+            }
+        }
+    }
+
+    pub fn set_collapsed(&mut self, index: usize, value: bool) {
+        if let Some(Block::Text {
+            kind: BlockKind::Toggle { collapsed, .. },
+            ..
+        }) = self.blocks.get_mut(index)
+        {
+            *collapsed = value;
+        }
+    }
+
+    pub fn reveal_blocks(&mut self, range: Range<usize>) -> bool {
+        let mut changed = false;
+        loop {
+            let owners = hidden_blocks(&self.blocks);
+            let mut parents = owners
+                .get(range.clone())
+                .unwrap_or_default()
+                .iter()
+                .flatten()
+                .copied()
+                .peekable();
+            if parents.peek().is_none() {
+                return changed;
+            }
+            for parent in parents {
+                self.set_collapsed(parent, false);
+            }
+            changed = true;
+        }
+    }
+
+    pub fn change_indent(&mut self, outdent: bool) -> bool {
+        let (start, end) = self.selection.ordered();
+        let depth = self.blocks[start.block].depth();
+        let can_indent = start.block.checked_sub(1).is_some_and(|prev| {
+            let block = &self.blocks[prev];
+            block.depth() > depth
+                || (block.depth() == depth
+                    && matches!(block.kind(), Some(BlockKind::Toggle { heading: None, .. })))
+        });
+        if (outdent && depth == 0) || (!outdent && !can_indent) {
+            return false;
+        }
+        self.push_undo();
+        self.shift_block_depth(start.block, end.block, outdent);
+        true
+    }
+
+    fn shift_block_depth(&mut self, start: usize, end: usize, outdent: bool) {
+        let mut last = end + 1;
+        let last_depth = self.blocks[end].depth();
+        while self
+            .blocks
+            .get(last)
+            .is_some_and(|block| block.depth() > last_depth)
+        {
+            last += 1;
+        }
+        let base_depth = self.blocks[start].depth();
+        let following_siblings = if outdent {
+            self.blocks[last..]
+                .iter()
+                .take_while(|block| block.depth() >= base_depth)
+                .count()
+        } else {
+            0
+        };
+        for block in &mut self.blocks[start..last] {
+            let depth = block.depth();
+            block.set_depth(if outdent {
+                depth.saturating_sub(1)
+            } else {
+                depth + 1
+            });
+        }
+        if following_siblings > 0 {
+            self.blocks[start..last + following_siblings].rotate_left(last - start);
+            self.selection.head.block += following_siblings;
+            self.selection.anchor.block += following_siblings;
+        }
+    }
+
     pub fn toggle_task_at(&mut self, block_idx: usize) -> bool {
         if matches!(
             self.blocks.get(block_idx),
@@ -1868,17 +2121,71 @@ impl RichDoc {
         let Some(Block::Text { runs, .. }) = self.blocks.get(block) else {
             return false;
         };
-        let Some(Run::Link(link @ NoteLink::Web { .. })) = runs.get(run) else {
+        let Some(Run::Link(link)) = runs.get(run) else {
             return false;
         };
-        if link != expected {
+        if !matches!(link, NoteLink::Web { .. } | NoteLink::Feed { .. } | NoteLink::Position(_)) || link != expected {
             return false;
         }
         self.push_local_undo(block);
         if let Block::Text { runs, .. } = &mut self.blocks[block]
-            && let Run::Link(NoteLink::Web { compact, .. }) = &mut runs[run]
+            && let Run::Link(link) = &mut runs[run]
         {
-            *compact = !*compact;
+            match link {
+                NoteLink::Web { compact, .. } | NoteLink::Feed { compact, .. } => {
+                    *compact = !*compact;
+                }
+                NoteLink::Position(link) => link.preview = !link.preview,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    pub fn link_runs(&self) -> Vec<(usize, usize, NoteLink)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(block, item)| {
+                let runs = match item {
+                    Block::Text { runs, .. } => runs.as_slice(),
+                    Block::Media { .. } => &[],
+                };
+                runs.iter().enumerate().filter_map(move |(run, item)| {
+                    let Run::Link(link) = item else { return None };
+                    Some((block, run, link.clone()))
+                })
+            })
+            .collect()
+    }
+
+    pub fn upgrade_link_to_feed(
+        &mut self,
+        block: usize,
+        run: usize,
+        expected_url: &str,
+        feed_url: &str,
+    ) -> bool {
+        let Some(Block::Text { runs, .. }) = self.blocks.get(block) else {
+            return false;
+        };
+        let Some(Run::Link(NoteLink::Web { url, .. })) = runs.get(run) else {
+            return false;
+        };
+        if url.as_str() != expected_url {
+            return false;
+        }
+        let Some(NoteLink::Feed { url, .. }) = NoteLink::feed(feed_url) else {
+            return false;
+        };
+        self.push_local_undo(block);
+        if let Block::Text { runs, .. } = &mut self.blocks[block]
+            && let Some(Run::Link(link)) = runs.get_mut(run)
+        {
+            *link = NoteLink::Feed {
+                url,
+                compact: false,
+            };
         }
         true
     }
@@ -1893,7 +2200,7 @@ impl RichDoc {
         for bi in start.block..=end.block {
             match &self.blocks[bi] {
                 Block::Media { .. } => {}
-                Block::Text { kind, runs } => {
+                Block::Text { kind, runs, .. } => {
                     let proj = project_runs(runs, lang);
                     let lo = if bi == start.block { start.offset } else { 0 };
                     let hi = if bi == end.block {
@@ -1924,7 +2231,11 @@ impl RichDoc {
                         } else {
                             *kind
                         };
-                        md_lines.push(serialize_block(&Block::Text { kind: k, runs: mid }));
+                        md_lines.push(serialize_block(&Block::Text {
+                            kind: k,
+                            runs: mid,
+                            depth: self.blocks[bi].depth(),
+                        }));
                     }
                 }
             }
@@ -2054,15 +2365,24 @@ impl RichDoc {
         if self
             .blocks
             .iter()
-            .any(|b| matches!(b, Block::Media { id: existing } if existing == &id))
+            .any(|b| matches!(b, Block::Media { id: existing, .. } if existing == &id))
         {
             return;
         }
         self.push_undo();
         let insert_at = (self.selection.head.block + 1).min(self.blocks.len());
-        self.blocks.insert(insert_at, Block::Media { id });
-        if !matches!(self.blocks.get(insert_at + 1), Some(Block::Text { .. })) {
-            self.blocks.insert(insert_at + 1, Block::empty_paragraph());
+        let parent = &self.blocks[self.selection.head.block];
+        let depth = parent.depth()
+            + usize::from(matches!(
+                parent.kind(),
+                Some(BlockKind::Toggle { heading: None, .. })
+            ));
+        self.blocks.insert(insert_at, Block::Media { id, depth });
+        if !matches!(self.blocks.get(insert_at + 1), Some(Block::Text { depth: next_depth, .. }) if *next_depth == depth)
+        {
+            let mut next = Block::empty_paragraph();
+            next.set_depth(depth);
+            self.blocks.insert(insert_at + 1, next);
         }
         self.selection = DocSelection::collapsed(DocPos {
             block: insert_at + 1,
@@ -2075,13 +2395,13 @@ impl RichDoc {
         if !self
             .blocks
             .iter()
-            .any(|b| matches!(b, Block::Media { id: existing } if existing == id))
+            .any(|b| matches!(b, Block::Media { id: existing, .. } if existing == id))
         {
             return;
         }
         self.push_undo();
         self.blocks
-            .retain(|b| !matches!(b, Block::Media { id: existing } if existing == id));
+            .retain(|b| !matches!(b, Block::Media { id: existing, .. } if existing == id));
         if self.blocks.is_empty() {
             self.blocks.push(Block::empty_paragraph());
         }
@@ -2190,9 +2510,16 @@ fn detect_block_prefix_shortcut(runs: &[Run]) -> Option<(BlockKind, usize)> {
         return None;
     };
     for (prefix, kind) in [
-        ("### ", BlockKind::Heading),
-        ("## ", BlockKind::Heading),
-        ("# ", BlockKind::Heading),
+        (
+            "> ",
+            BlockKind::Toggle {
+                heading: None,
+                collapsed: false,
+            },
+        ),
+        ("### ", BlockKind::Heading { level: 3 }),
+        ("## ", BlockKind::Heading { level: 2 }),
+        ("# ", BlockKind::Heading { level: 1 }),
         ("- [ ] ", BlockKind::Task { checked: false }),
         ("- [] ", BlockKind::Task { checked: false }),
         ("[ ] ", BlockKind::Task { checked: false }),
@@ -2344,6 +2671,64 @@ fn next_word_boundary(text: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_sections_preserve_levels_children_and_attachments() {
+        let body = "# Tytuł\n## [>] Sekcja\n### Szczegóły\n- [>] Lista\n\t!{attachment}\n- Obok\n## Następna";
+        let mut doc = RichDoc::from_markdown(body);
+        assert_eq!(doc.to_markdown(), body);
+        doc.set_collapsed(1, true);
+        doc.set_collapsed(3, true);
+        assert_eq!(
+            hidden_blocks(&doc.blocks),
+            [None, None, Some(1), Some(1), Some(1), Some(1), None]
+        );
+        assert!(doc.reveal_blocks(4..5));
+        assert_eq!(hidden_blocks(&doc.blocks), [None; 7]);
+        assert_eq!(doc.to_markdown(), body);
+        doc.focus_line(2, None, "pl");
+        doc.toggle_disclosure_style();
+        assert!(doc.to_markdown().contains("### [>] Szczegóły"));
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), body);
+    }
+
+    #[test]
+    fn toggle_list_enter_and_outdent_keep_following_siblings_inside() {
+        let mut doc = RichDoc::from_markdown("- Punkt\n- Obok");
+        doc.focus_line(0, None, "pl");
+        doc.toggle_disclosure_style();
+        doc.set_collapsed(0, true);
+        doc.insert_newline("pl");
+        doc.insert_text("Pierwszy", "pl");
+        doc.insert_newline("pl");
+        doc.insert_text("Drugi", "pl");
+        assert_eq!(
+            doc.to_markdown(),
+            "- [>] Punkt\n\tPierwszy\n\tDrugi\n- Obok"
+        );
+        doc.focus_line(1, None, "pl");
+        assert!(doc.change_indent(true));
+        assert_eq!(doc.to_markdown(), "- [>] Punkt\n\tDrugi\nPierwszy\n- Obok");
+        assert_eq!(doc.selection.head.block, 2);
+    }
+
+    #[test]
+    fn feed_link_upgrades_from_pasted_url_and_toggles_preview() {
+        let url = "https://example.org/rss.xml";
+        let mut doc = RichDoc::from_markdown("");
+        doc.paste(url, "pl");
+        assert!(doc.to_markdown().starts_with("@^<web|"));
+        assert!(doc.upgrade_link_to_feed(0, 0, url, url));
+        assert_eq!(doc.to_markdown().trim(), format!("@^<feed|{url}>"));
+        let link = NoteLink::feed(url).unwrap();
+        let selection = doc.selection;
+        assert!(doc.toggle_link_preview(0, 0, &link));
+        assert_eq!(doc.selection, selection);
+        assert_eq!(doc.to_markdown().trim(), format!("@^<feed-chip|{url}>"));
+        let reopened = RichDoc::from_markdown(&doc.to_markdown());
+        assert_eq!(reopened.to_markdown(), doc.to_markdown());
+    }
 
     #[test]
     fn pasted_web_link_copies_as_url_and_undoes_in_one_step() {
@@ -2521,6 +2906,7 @@ mod tests {
             doc.blocks[0],
             Block::Text {
                 kind: BlockKind::Paragraph,
+                depth: 0,
                 runs: vec![Run::Text {
                     text: format!("{source}*"),
                     marks: Marks::default()
@@ -2533,7 +2919,10 @@ mod tests {
     fn shortcuts_enter_backspace_and_atomic_dates_behave_like_apple_notes() {
         let mut doc = RichDoc::from_markdown("");
         doc.insert_text("## ", "pl");
-        assert_eq!(doc.active_block_kind(), Some(BlockKind::Heading));
+        assert_eq!(
+            doc.active_block_kind(),
+            Some(BlockKind::Heading { level: 2 })
+        );
         doc.insert_text("Nagłówek", "pl");
         doc.insert_newline("pl");
         assert_eq!(doc.active_block_kind(), Some(BlockKind::Paragraph));

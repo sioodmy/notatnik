@@ -230,6 +230,8 @@ impl Notebook {
 
     fn activate_board(&mut self, media_id: &str) -> &mut Session {
         self.insert_open = false;
+        self.table_edit = None;
+        self.flashcard_edit = None;
         if self
             .board
             .as_ref()

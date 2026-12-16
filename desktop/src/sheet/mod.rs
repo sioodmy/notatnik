@@ -24,6 +24,41 @@ use pdf_drawer::NotePdfRef;
 use std::sync::Arc;
 use store::Attachment;
 
+// Preserve the chosen hue where possible, moving toward the theme ink only
+// when a foreground color would otherwise be hard to distinguish from paper.
+fn contrasting_ink(color: Rgba, colors: Colors, minimum: f32) -> Rgba {
+    fn luminance(c: Rgba) -> f32 {
+        let [r, g, b] = [c.r, c.g, c.b].map(|v| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    let paper = luminance(colors.paper) + 0.05;
+    let contrast = |color| {
+        let ink = luminance(color) + 0.05;
+        ink.max(paper) / ink.min(paper)
+    };
+    if contrast(color) >= minimum {
+        return color;
+    }
+    let mut low = 0.0;
+    let mut high = 1.0;
+    for _ in 0..8 {
+        let mid = (low + high) * 0.5;
+        if contrast(color.blend(colors.ink.opacity(mid))) >= minimum {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    color.blend(colors.ink.opacity(high))
+}
+
 pub struct Session {
     pub state: SessionState,
     pub title: String,
@@ -249,6 +284,7 @@ impl Notebook {
             })
             .collect();
 
+        let colors = self.colors();
         let new_canvas = card.is_some() && block.is_none() && !read_only;
         let title_init = sheet_title.clone();
         let build_view = move |prepared, w: &mut Window, cx: &mut Cx| {
@@ -279,9 +315,9 @@ impl Notebook {
         let state = match data {
             Some(data) => {
                 let title = sheet_title.clone();
-                let prepare = cx
-                    .background_executor()
-                    .spawn(async move { PreparedSheet::from_attachment(&title, Some(&data)) });
+                let prepare = cx.background_executor().spawn(async move {
+                    PreparedSheet::from_attachment(&title, Some(&data), colors)
+                });
                 let task = cx.spawn_in(w, async move |this, cx| {
                     let prepared = prepare.await;
                     let _ = this.update_in(cx, |s, w, cx| {
@@ -301,7 +337,11 @@ impl Notebook {
                 SessionState::Loading { _task: task }
             }
             None => SessionState::Ready {
-                view: build_view(PreparedSheet::from_attachment(&sheet_title, None), w, cx),
+                view: build_view(
+                    PreparedSheet::from_attachment(&sheet_title, None, colors),
+                    w,
+                    cx,
+                ),
                 reveal_started: None,
             },
         };
@@ -462,6 +502,7 @@ impl Notebook {
         let frame = div().relative().size_full();
         let loading = || {
             sheet_placeholder(
+                self.colors(),
                 &session.title,
                 session.preview.clone(),
                 1.0,
@@ -526,11 +567,12 @@ impl Notebook {
             .h(px(height))
             .rounded(px(radius))
             .overflow_hidden()
-            .bg(rgb(0xeeece9))
+            .bg(self.colors().wash)
             .border_1()
-            .border_color(rgba(0x3a32271f))
+            .border_color(self.colors().line)
             .shadow_xl()
             .child(sheet_placeholder(
+                self.colors(),
                 &morph.title,
                 morph.preview.clone(),
                 k,
@@ -552,6 +594,7 @@ impl Notebook {
 }
 
 fn sheet_placeholder(
+    c: Colors,
     title: &str,
     preview: Option<Arc<Image>>,
     progress: f32,
@@ -563,16 +606,16 @@ fn sheet_placeholder(
             .h(px(26.0))
             .flex_none()
             .rounded(px(8.0))
-            .bg(rgb(0xebe6df))
+            .bg(c.wash)
     };
     let paper = col()
         .w_full()
         .max_w(px(SHEET_WIDTH))
         .h_full()
-        .bg(rgb(0xfffefa))
+        .bg(c.paper)
         .shadow_sm()
         .overflow_hidden();
-    let paper = match preview {
+    let paper = match preview.filter(|_| Hsla::from(c.paper).l >= 0.5) {
         Some(preview) => paper.child(
             img(ImageSource::Image(preview))
                 .size_full()
@@ -590,14 +633,14 @@ fn sheet_placeholder(
                         .w(relative(width))
                         .h(px(7.0))
                         .rounded_full()
-                        .bg(rgb(0xf0ebe4))
+                        .bg(c.line)
                 })),
         ),
     };
 
     col()
         .size_full()
-        .bg(rgb(0xeeece9))
+        .bg(c.wash)
         .font_family(APP_FONT_SANS)
         .child(
             row()
@@ -606,9 +649,9 @@ fn sheet_placeholder(
                 .px_3()
                 .gap_3()
                 .flex_none()
-                .bg(rgba(0xfcfbfaf6))
+                .bg(c.paper)
                 .border_b_1()
-                .border_color(rgb(0xe8e2da))
+                .border_color(c.line)
                 .opacity((progress * 1.25).min(1.0))
                 .child(toolbar_placeholder(26.0))
                 .child(
@@ -617,7 +660,7 @@ fn sheet_placeholder(
                         .truncate()
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x242120))
+                        .text_color(c.ink)
                         .child(title.to_owned()),
                 )
                 .child(toolbar_placeholder(52.0))
@@ -648,16 +691,14 @@ fn sheet_placeholder(
                                     .h(px(36.0))
                                     .rounded_full()
                                     .border_1()
-                                    .border_color(rgb(0xe8e2da))
-                                    .bg(rgb(0xfffefa))
+                                    .border_color(c.line)
+                                    .bg(c.paper)
                                     .shadow_sm()
-                                    .text_color(rgb(0x514842))
+                                    .text_color(c.dim)
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(
-                                        Spinner::new()
-                                            .with_size(Size::Small)
-                                            .color(rgb(0x484f86).into()),
+                                        Spinner::new().with_size(Size::Small).color(c.red.into()),
                                     )
                                     .child(status.to_owned())
                                     .with_animation(

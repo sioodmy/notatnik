@@ -10,15 +10,19 @@ argon2 = { version = "0.5", features = ["zeroize"] }
 base64 = "0.22"
 blake2 = "0.10"
 chacha20poly1305 = "0.10"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+encoding_rs = "0.8.44"
 grep-matcher = "0.1.10"
 grep-regex = "0.1.15"
+html5ever = "0.27.0"
 if-addrs = "0.16"
+markup5ever_rcdom = "0.3.0"
 miniz_oxide = "0.9"
 pdf-extract = "0.12"
 png = "0.18"
 qrcode = { version = "0.14", default-features = false }
 rand_core = { version = "0.6", features = ["getrandom"] }
+roxmltree = "0.21.3"
 serde = { version = "1", features = ["derive","rc"] }
 serde_json = "1"
 snow = { version = "0.10", default-features = false, features = ["std","default-resolver","use-chacha20poly1305","use-blake2","use-curve25519","use-getrandom"] }

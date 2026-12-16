@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, FlatList, Keyboard, Pressable, StyleSheet, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Animated, Easing, FlatList, Keyboard, Pressable, StyleSheet, TextInput, View, useWindowDimensions } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { execute } from './native';
 import type { Book, Draft, Hit, Note, Snapshot } from './model';
 import { draftSearchId } from './noteLinks';
@@ -8,14 +9,31 @@ import { Action, Button, Field, Icon, Layer, Txt, pageInset, styles, useBack, us
 
 type Destinations = {
   draft: Draft;
-  pick: (note: Note, line: number) => void;
+  pick: (note: Note, line: number, preview: boolean) => void;
+  create: (title: string, preview: boolean) => void;
+  creating: boolean;
 };
 
-export function Search({ data, book, open, destinations, close }: {
+export type SearchAnchor = { x: number; y: number; width: number; height: number };
+
+export function Search({ data, book, open, destinations, close, anchor }: {
   data: Pick<Snapshot, 'books' | 'notes'>; book?: Book;
-  open?: (note: Note, line: number) => void; destinations?: Destinations; close: () => void;
+  open?: (note: Note, line: number) => void; destinations?: Destinations; close: () => void; anchor?: SearchAnchor;
 }) {
-  const { t, c, language } = useUI();
+  const { t, c, language, reduced } = useUI();
+  const origin = reduced ? undefined : anchor;
+  const progress = useRef(new Animated.Value(origin ? 0 : 1)).current;
+  const inputRef = useRef<TextInput>(null);
+  const leaving = useRef(false);
+  const { top } = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+  const barWidth = Math.min(760, width) - 24;
+  useEffect(() => {
+    if (!origin) return;
+    const animation = Animated.timing(progress, { toValue: 1, duration: 280, easing: Easing.out(Easing.cubic), useNativeDriver: true });
+    animation.start(({ finished }) => { if (finished && !leaving.current) inputRef.current?.focus(); });
+    return () => animation.stop();
+  }, [origin, progress]);
   const [query, setQuery] = useState('');
   const [scoped, setScoped] = useState(!!book);
   const [hits, setHits] = useState<Hit[]>([]);
@@ -23,10 +41,11 @@ export function Search({ data, book, open, destinations, close }: {
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [browsing, browse] = useState<{ id: string; line: number }>();
+  const [card, setCard] = useState(false);
   const draft = destinations?.draft;
   const bookId = draft?.bookId ?? (scoped ? book?.id : undefined);
   const byId = useMemo(() => {
-    const notes = new Map(data.notes.filter(note => !draft || note.bookId === draft.bookId).map(note => [note.id, note]));
+    const notes = new Map(data.notes.filter(note => !note.inbox && (!draft || note.bookId === draft.bookId)).map(note => [note.id, note]));
     if (draft) {
       const id = draft.id ?? draftSearchId;
       notes.set(id, { ...draft, id, modified: Infinity, revision: draft.revision ?? '', hidden: notes.get(id)?.hidden ?? false });
@@ -36,7 +55,15 @@ export function Search({ data, book, open, destinations, close }: {
   const recent = useMemo(() => draft ? [...byId.values()].sort((a, b) => b.modified - a.modified)
     .map(note => ({ id: note.id, line: 0, text: '' })) : [], [draft, byId]);
   const matches = !query.trim() ? recent : hits;
-  const back = browsing ? () => browse(undefined) : close;
+  const back = browsing ? () => browse(undefined) : () => {
+    if (destinations?.creating) return;
+    if (!origin) return close();
+    if (leaving.current) return;
+    leaving.current = true;
+    Keyboard.dismiss();
+    Animated.timing(progress, { toValue: 0, duration: 190, easing: Easing.inOut(Easing.cubic), useNativeDriver: true })
+      .start(({ finished }) => { if (finished) close(); });
+  };
   useBack(back);
   useEffect(() => {
     let live = true;
@@ -62,18 +89,28 @@ export function Search({ data, book, open, destinations, close }: {
 
   const choose = (note: Note, line: number) => {
     Keyboard.dismiss();
-    if (destinations) destinations.pick(note, line);
+    if (destinations) destinations.pick(note, line, card);
     else open?.(note, line);
   };
   const preview = browsing && byId.get(browsing.id);
   const previewLines = useMemo(() => preview ? ['', ...preview.body.split('\n')] : [], [preview]);
 
-  return <Layer keyboard>
-    <View style={[styles.row, { paddingHorizontal: 12, paddingVertical: 8, gap: 5, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: c.line }]}>
+  return <Layer keyboard transition={origin ? progress : undefined}>
+    <Animated.View style={[styles.row, origin ? {
+      marginHorizontal: 12, marginTop: 6, paddingHorizontal: 6, minHeight: 49, gap: 5,
+      borderRadius: 13, borderWidth: StyleSheet.hairlineWidth, borderColor: c.line, backgroundColor: c.wash,
+      transform: [
+        { translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [origin.y + origin.height / 2 - top - 30.5, 0] }) },
+        { translateX: progress.interpolate({ inputRange: [0, 1], outputRange: [origin.x + origin.width / 2 - width / 2, 0] }) },
+        { scaleX: progress.interpolate({ inputRange: [0, 1], outputRange: [origin.width / barWidth, 1] }) },
+        { scaleY: progress.interpolate({ inputRange: [0, 1], outputRange: [origin.height / 49, 1] }) },
+      ], zIndex: 1,
+    } : { paddingHorizontal: 12, paddingVertical: 8, gap: 5, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: c.line }]}>
       <Action icon="chevron-back" label={t('Wróć', 'Back')} onPress={back} color={c.dim} size={20} />
       {preview ? <Txt numberOfLines={1} style={[styles.grow, { fontWeight: '700' }]}>{preview.title || t('Bez tytułu', 'Untitled')}</Txt>
-      : <Field style={[styles.grow, { paddingHorizontal: 0, paddingVertical: 8, backgroundColor: 'transparent' }]}
-          autoFocus placeholder={destinations ? t('Znajdź miejsce…', 'Find a place…') : t('Szukaj w notatkach', 'Search notes')}
+      : <Field inputRef={inputRef} style={[styles.grow, { paddingHorizontal: 0, paddingVertical: 8, backgroundColor: 'transparent' }]}
+          autoFocus={!origin} editable={!destinations?.creating}
+          placeholder={destinations ? t('Znajdź miejsce lub wpisz tytuł…', 'Find a place or enter a title…') : t('Szukaj w notatkach', 'Search notes')}
           value={query} returnKeyType="search" autoCorrect={false} onChangeText={value => {
             setHits([]);
             setBusy(!!value.trim());
@@ -92,7 +129,40 @@ export function Search({ data, book, open, destinations, close }: {
             <Icon name={scoped ? 'book' : 'albums-outline'} size={13} color={scoped ? book.color : c.dim} />
             <Txt numberOfLines={1} style={{ fontSize: 13, flexShrink: 1 }}>{scoped ? book.name : t('Wszystkie', 'All notes')}</Txt>
           </Pressable>)}
-    </View>
+    </Animated.View>
+    {destinations && <View style={{ paddingHorizontal: pageInset, paddingVertical: 10, gap: 8,
+      borderBottomWidth: StyleSheet.hairlineWidth, borderColor: c.line }}>
+      <View style={[styles.row, { alignSelf: 'flex-start', borderRadius: 10, padding: 3, gap: 2, backgroundColor: c.wash }]}>
+        {([false, true] as const).map(value => <Pressable key={String(value)} accessibilityRole="button"
+          accessibilityState={{ selected: card === value, disabled: destinations.creating }}
+          disabled={destinations.creating} onPress={() => setCard(value)} style={[styles.row, {
+            minHeight: 34, borderRadius: 8, paddingHorizontal: 10, gap: 6, backgroundColor: card === value ? c.paper : undefined,
+          }]}>
+          <Icon name={value ? 'document-text-outline' : 'link-outline'} size={15} color={card === value ? c.accent : c.dim} />
+          <Txt style={{ fontSize: 13, fontWeight: '600', color: card === value ? c.ink : c.dim }}>
+            {value ? t('Karta', 'Card') : t('Pigułka', 'Pill')}
+          </Txt>
+        </Pressable>)}
+      </View>
+      {!preview && <Pressable accessibilityRole="button" disabled={destinations.creating}
+        accessibilityState={{ busy: destinations.creating }} onPress={() => {
+          Keyboard.dismiss();
+          destinations.create(query, card);
+        }} style={({ pressed }) => [styles.row, { minHeight: 54, gap: 10, padding: 6, borderRadius: 10,
+          backgroundColor: pressed ? c.wash : undefined }]}>
+        <View style={[styles.center, { width: 36, height: 36, borderRadius: 10, backgroundColor: c.tint }]}>
+          {destinations.creating ? <ActivityIndicator size="small" color={c.accent} /> : <Icon name="add" size={22} color={c.accent} />}
+        </View>
+        <View style={styles.grow}>
+          <Txt style={{ fontSize: 15, fontWeight: '700' }}>{t('Utwórz podnotatkę', 'Create subnote')}</Txt>
+          <Txt muted numberOfLines={1} style={{ fontSize: 13 }}>
+            {query.trim() || t('Nowa notatka z linkiem w bieżącej', 'A new note linked here')}
+          </Txt>
+        </View>
+        <Icon name="chevron-forward" size={16} color={c.dim} />
+      </Pressable>}
+    </View>}
+    <Animated.View style={{ flex: 1, opacity: progress.interpolate({ inputRange: [0, 0.45, 1], outputRange: [0, 0, 1] }) }}>
     {preview && browsing ? <FlatList key="locations" data={previewLines} keyboardShouldPersistTaps="handled"
       initialScrollIndex={Math.min(previewLines.length - 1, Math.max(0, browsing.line - 2))}
       getItemLayout={(_, index) => ({ index, length: 48, offset: index * 48 })}
@@ -141,6 +211,7 @@ export function Search({ data, book, open, destinations, close }: {
             label={t('Wybierz inny wiersz', 'Choose another line')} onPress={showLines} />}
         </View>;
       }} />}
+    </Animated.View>
   </Layer>;
 }
 

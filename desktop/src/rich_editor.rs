@@ -4,7 +4,7 @@ mod assistance;
 
 use crate::rich_doc::{
     Block, BlockKind, DateEditTarget, DateTag, DisplaySpanKind, DocPos, DocSelection, Mark, Marks,
-    ProjectedBlock, RichDoc, Run, project_runs,
+    ProjectedBlock, RichDoc, Run, hidden_blocks, project_runs,
 };
 use crate::ui::{Colors, DATE_LABEL_SIZE, I};
 use assistance::Assistance;
@@ -112,13 +112,14 @@ pub struct RichEditor {
     pub focus_handle: FocusHandle,
     pub doc: RichDoc,
     pub scroll_handle: ScrollHandle,
+    pub contents_open: bool,
     lang: String,
     placeholder: SharedString,
     read_only: bool,
     link_preview_overrides: HashMap<(usize, usize), NoteLink>,
-    dictating: bool,
     marked_range: Option<(usize, Range<usize>)>, // (block_idx, byte range in display text)
     block_layouts: Vec<Option<BlockLayout>>,
+    measured_blocks: RefCell<HashMap<usize, CachedMeasurement>>,
     dragging: bool,
     goal_x: Option<Pixels>,
     caret_visible: bool,
@@ -160,13 +161,14 @@ impl RichEditor {
             focus_handle: focus_handle.clone(),
             doc,
             scroll_handle: ScrollHandle::new(),
+            contents_open: false,
             lang: lang.to_owned(),
             placeholder: placeholder.into(),
             read_only,
             link_preview_overrides: HashMap::new(),
-            dictating: false,
             marked_range: None,
             block_layouts: vec![None; block_count],
+            measured_blocks: RefCell::new(HashMap::new()),
             dragging: false,
             goal_x: None,
             caret_visible: true,
@@ -213,6 +215,7 @@ impl RichEditor {
     pub fn set_language(&mut self, lang: &str) {
         if self.lang != lang {
             self.lang = lang.to_owned();
+            self.measured_blocks.get_mut().clear();
         }
     }
 
@@ -235,6 +238,10 @@ impl RichEditor {
         self.ignored_dates.clear();
         self.marked_range = None;
         self.block_layouts.resize(self.doc.blocks.len(), None);
+        let count = self.doc.blocks.len();
+        self.measured_blocks
+            .get_mut()
+            .retain(|&index, _| index < count);
         self.cached_markdown = OnceCell::from(body.to_owned());
         if let Some(state) = &mut self.assistance {
             state.remap_dismissals(&self.doc, &self.lang, block_count != self.doc.blocks.len());
@@ -274,11 +281,18 @@ impl RichEditor {
             }
             !ranges.is_empty()
         });
-        self.block_layouts.resize(self.doc.blocks.len(), None);
+        let count = self.doc.blocks.len();
+        if count < self.block_layouts.len() {
+            self.measured_blocks
+                .get_mut()
+                .retain(|&index, _| index < count);
+        }
+        self.block_layouts.resize(count, None);
         if let Some(state) = &mut self.assistance {
             state.remap_dismissals(&self.doc, &self.lang, structure_changed);
             state.invalidate(changed_block);
         }
+        self.reveal_selection();
         self.pending_scroll_to_caret = true;
         self.reset_blink(window, cx);
         if emit_change {
@@ -344,6 +358,54 @@ impl RichEditor {
         self.doc.toggle_block_kind(kind);
         self.focus_handle.focus(window, cx);
         self.invalidate(window, cx, true);
+    }
+
+    pub fn toggle_disclosure_style(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.read_only {
+            self.doc.toggle_disclosure_style();
+            self.focus_handle.focus(window, cx);
+            self.invalidate(window, cx, true);
+        }
+    }
+
+    pub fn toggle_disclosure(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(BlockKind::Toggle { collapsed, .. }) =
+            self.doc.blocks.get(index).and_then(Block::kind)
+        else {
+            return;
+        };
+        self.doc.set_collapsed(index, !collapsed);
+        if !collapsed {
+            let hidden = hidden_blocks(&self.doc.blocks);
+            let (start, end) = self.doc.selection.ordered();
+            if hidden[start.block..=end.block].contains(&Some(index)) {
+                self.doc.focus_line(index, None, &self.lang);
+                self.marked_range = None;
+                self.pending_scroll_to_caret = true;
+            }
+            for (slot, owner) in self.block_layouts.iter_mut().zip(hidden) {
+                if owner.is_some() {
+                    *slot = None;
+                }
+            }
+        }
+        self.search_match = None;
+        cx.notify();
+    }
+
+    fn reveal_selection(&mut self) {
+        let (start, end) = self.doc.selection.ordered();
+        if self.doc.blocks.iter().any(|block| {
+            matches!(
+                block.kind(),
+                Some(BlockKind::Toggle {
+                    collapsed: true,
+                    ..
+                })
+            )
+        }) {
+            self.doc.reveal_blocks(start.block..end.block + 1);
+        }
     }
 
     pub fn toggle_task_at(
@@ -416,8 +478,39 @@ impl RichEditor {
     }
 
     pub fn link_is_compact(&self, block: usize, run: usize, link: &NoteLink) -> bool {
-        matches!(link, NoteLink::Web { compact: true, .. })
-            ^ (self.link_preview_overrides.get(&(block, run)) == Some(link))
+        let compact = match link {
+            NoteLink::Position(link) => !link.preview,
+            NoteLink::Web { compact, .. } | NoteLink::Feed { compact, .. } => *compact,
+            NoteLink::Heading(_) => false,
+        };
+        compact ^ (self.link_preview_overrides.get(&(block, run)) == Some(link))
+    }
+
+    pub fn links(&self) -> Vec<(usize, usize, NoteLink)> {
+        self.doc.link_runs()
+    }
+
+    pub fn upgrade_link_to_feed(
+        &mut self,
+        block: usize,
+        run: usize,
+        expected_url: &str,
+        feed_url: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only {
+            return false;
+        }
+        if !self
+            .doc
+            .upgrade_link_to_feed(block, run, expected_url, feed_url)
+        {
+            return false;
+        }
+        self.cached_markdown.take();
+        cx.emit(RichEditorEvent::Change);
+        cx.notify();
+        true
     }
 
     pub fn insert_media(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -426,62 +519,6 @@ impl RichEditor {
         }
         self.doc.insert_media(id);
         self.invalidate(window, cx, true);
-    }
-
-    pub fn set_dictating(&mut self, dictating: bool, cx: &mut Context<Self>) {
-        self.dictating = dictating;
-        if dictating && let Some(state) = &mut self.assistance {
-            state.cancel_interaction();
-            cx.emit(RichEditorEvent::Suggestions);
-        }
-    }
-
-    pub fn insert_dictated_text(
-        &mut self,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.read_only {
-            return;
-        }
-        let cleaned = text.trim();
-        if cleaned.is_empty() {
-            return;
-        }
-        let (start, end) = self.doc.selection.ordered();
-        let neighbor = |pos: DocPos, before: bool| {
-            let Block::Text { runs, .. } = self.doc.blocks.get(pos.block)? else {
-                return None;
-            };
-            let projected = project_runs(runs, &self.lang);
-            if before {
-                projected.text.get(..pos.offset)?.chars().next_back()
-            } else {
-                projected.text.get(pos.offset..)?.chars().next()
-            }
-        };
-        let closing = ['.', ',', '!', '?', ';', ':', ')', ']'];
-        let leading = !cleaned.starts_with(closing)
-            && neighbor(start, true)
-                .is_some_and(|ch| !ch.is_whitespace() && !matches!(ch, '(' | '[' | '"' | '\''));
-        let trailing = neighbor(end, false)
-            .is_some_and(|ch| !ch.is_whitespace() && !closing.contains(&ch) && ch != '"');
-        let payload = format!(
-            "{}{cleaned}{}",
-            if leading { " " } else { "" },
-            if trailing { " " } else { "" }
-        );
-        let removed = self.doc.insert_text(&payload, &self.lang);
-        if trailing {
-            let mut cursor = self.doc.selection.head;
-            cursor.offset = cursor.offset.saturating_sub(1);
-            self.doc.selection = DocSelection::collapsed(cursor);
-        }
-        self.invalidate(window, cx, true);
-        if !removed.is_empty() {
-            cx.emit(RichEditorEvent::RemoveMedia(removed));
-        }
     }
 
     pub fn remove_media(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -513,6 +550,7 @@ impl RichEditor {
         self.revealed_variable = false;
         self.search_match = None;
         self.doc.focus_line(line_0based, utf16_col, &self.lang);
+        self.reveal_selection();
         self.pending_scroll_to_caret = true;
         cx.notify();
     }
@@ -546,7 +584,7 @@ impl RichEditor {
         variables: NotebookVariables,
         cx: &mut Context<Self>,
     ) {
-        self.variable_raw_lines =
+        let raw_lines: HashMap<_, _> =
             variables
                 .notes
                 .get(&note_id)
@@ -558,6 +596,11 @@ impl RichEditor {
                         .map(|(index, raw)| (index, raw.to_owned()))
                         .collect()
                 });
+        let measured = self.measured_blocks.get_mut();
+        for index in self.variable_raw_lines.keys().chain(raw_lines.keys()) {
+            measured.remove(index);
+        }
+        self.variable_raw_lines = raw_lines;
         self.variable_note_id = note_id;
         self.variables = variables;
         cx.notify();
@@ -742,8 +785,7 @@ impl RichEditor {
     }
 
     pub fn date_menu(&self, window: &Window) -> Option<(Point<Pixels>, DateTag)> {
-        if self.dictating
-            || !self.focus_handle.is_focused(window)
+        if !self.focus_handle.is_focused(window)
             || self.dragging
             || self.marked_range.is_some()
         {
@@ -769,11 +811,14 @@ impl RichEditor {
         }
     }
 
-    fn date_suggestions(&self, projected: &ProjectedBlock) -> Vec<(Range<usize>, DateTag)> {
+    fn date_suggestions(
+        &self,
+        projected: &ProjectedBlock,
+        anchor: chrono::NaiveDate,
+    ) -> Vec<(Range<usize>, DateTag)> {
         if self.read_only {
             return Vec::new();
         }
-        let anchor = chrono::Local::now().date_naive();
         let mut suggestions = Vec::new();
         let mut start = 0;
         // Search the text between existing tags, keeping formatting runs contiguous.
@@ -825,7 +870,7 @@ impl RichEditor {
         let projected = project_runs(runs, &self.lang);
         let ignored = self.ignored_date_ranges(start.block, &projected.text);
         let (range, tag) = self
-            .date_suggestions(&projected)
+            .date_suggestions(&projected, chrono::Local::now().date_naive())
             .into_iter()
             .find(|(range, _)| {
                 let just_after =
@@ -894,6 +939,7 @@ impl RichEditor {
         match key {
             "a" if cmd => {
                 self.doc.select_all(&self.lang);
+                self.reveal_selection();
                 self.goal_x = None;
                 self.reset_blink(window, cx);
                 cx.notify();
@@ -959,7 +1005,7 @@ impl RichEditor {
                 return true;
             }
             "h" if cmd && shift && !self.read_only => {
-                self.toggle_block_kind(BlockKind::Heading, window, cx);
+                self.toggle_block_kind(BlockKind::Heading { level: 2 }, window, cx);
                 return true;
             }
             "l" if cmd && shift && !self.read_only => {
@@ -970,7 +1016,22 @@ impl RichEditor {
                 self.toggle_block_kind(BlockKind::Bullet, window, cx);
                 return true;
             }
+            "tab" if !cmd && !self.read_only => {
+                if self.doc.change_indent(shift) {
+                    self.invalidate(window, cx, true);
+                    return true;
+                }
+            }
             "backspace" if !self.read_only => {
+                let pos = self.doc.selection.head;
+                if self.doc.selection.is_collapsed()
+                    && pos.offset == 0
+                    && pos.block > 0
+                    && self.doc.reveal_blocks(pos.block - 1..pos.block)
+                {
+                    cx.notify();
+                    return true;
+                }
                 self.marked_range = None;
                 self.goal_x = None;
                 let removed = self.doc.backspace(cmd, &self.lang);
@@ -981,6 +1042,14 @@ impl RichEditor {
                 return true;
             }
             "delete" if !self.read_only => {
+                let pos = self.doc.selection.head;
+                if self.doc.selection.is_collapsed()
+                    && pos.offset == self.doc.block_display_len(pos.block, &self.lang)
+                    && self.doc.reveal_blocks(pos.block + 1..pos.block + 2)
+                {
+                    cx.notify();
+                    return true;
+                }
                 self.marked_range = None;
                 self.goal_x = None;
                 let removed = self.doc.delete_forward(cmd, &self.lang);
@@ -1004,7 +1073,7 @@ impl RichEditor {
             }
             "left" => {
                 self.goal_x = None;
-                self.doc.move_horizontal(false, cmd, shift, &self.lang);
+                self.move_horizontal(false, cmd, shift);
                 self.pending_scroll_to_caret = true;
                 self.reset_blink(window, cx);
                 cx.notify();
@@ -1012,7 +1081,7 @@ impl RichEditor {
             }
             "right" => {
                 self.goal_x = None;
-                self.doc.move_horizontal(true, cmd, shift, &self.lang);
+                self.move_horizontal(true, cmd, shift);
                 self.pending_scroll_to_caret = true;
                 self.reset_blink(window, cx);
                 cx.notify();
@@ -1020,6 +1089,9 @@ impl RichEditor {
             }
             "up" => {
                 self.move_vertical(false, shift);
+                if shift {
+                    self.reveal_selection();
+                }
                 self.pending_scroll_to_caret = true;
                 self.reset_blink(window, cx);
                 cx.notify();
@@ -1027,6 +1099,9 @@ impl RichEditor {
             }
             "down" => {
                 self.move_vertical(true, shift);
+                if shift {
+                    self.reveal_selection();
+                }
                 self.pending_scroll_to_caret = true;
                 self.reset_blink(window, cx);
                 cx.notify();
@@ -1036,6 +1111,7 @@ impl RichEditor {
                 self.goal_x = None;
                 if cmd {
                     self.doc.move_to_doc_edge(false, shift, &self.lang);
+                    self.reveal_selection();
                 } else {
                     self.doc.move_to_block_edge(false, shift, &self.lang);
                 }
@@ -1048,6 +1124,7 @@ impl RichEditor {
                 self.goal_x = None;
                 if cmd {
                     self.doc.move_to_doc_edge(true, shift, &self.lang);
+                    self.reveal_selection();
                 } else {
                     self.doc.move_to_block_edge(true, shift, &self.lang);
                 }
@@ -1059,6 +1136,34 @@ impl RichEditor {
             _ => {}
         }
         false
+    }
+
+    fn move_horizontal(&mut self, forward: bool, word: bool, extend: bool) {
+        let previous = self.doc.selection.head;
+        self.doc.move_horizontal(forward, word, extend, &self.lang);
+        if extend {
+            self.reveal_selection();
+            return;
+        }
+        let position = self.doc.selection.head;
+        if position.block == previous.block {
+            return;
+        }
+        let hidden = hidden_blocks(&self.doc.blocks);
+        if let Some(parent) = hidden[position.block] {
+            let target = if forward {
+                (position.block..hidden.len())
+                    .find(|&index| hidden[index].is_none())
+                    .map(|block| DocPos { block, offset: 0 })
+                    .unwrap_or(previous)
+            } else {
+                DocPos {
+                    block: parent,
+                    offset: self.doc.block_display_len(parent, &self.lang),
+                }
+            };
+            self.doc.selection = DocSelection::collapsed(target);
+        }
     }
 
     fn move_vertical(&mut self, down: bool, extend: bool) {
@@ -1107,14 +1212,14 @@ impl RichEditor {
     }
 
     fn step_to_adjacent_block(&self, block: usize, down: bool, goal_x: Pixels) -> DocPos {
+        let hidden = hidden_blocks(&self.doc.blocks);
         if !down {
-            if block == 0 {
+            let Some(prev) = (0..block).rev().find(|&index| hidden[index].is_none()) else {
                 return DocPos {
                     block: 0,
                     offset: 0,
                 };
-            }
-            let prev = block - 1;
+            };
             if let Some(Some(block_layout)) = self.block_layouts.get(prev) {
                 if block_layout.is_placeholder {
                     return DocPos {
@@ -1132,14 +1237,14 @@ impl RichEditor {
                 offset: self.doc.block_display_len(prev, &self.lang),
             }
         } else {
-            if block + 1 >= self.doc.blocks.len() {
-                let last = self.doc.blocks.len().saturating_sub(1);
+            let Some(next) = (block + 1..hidden.len()).find(|&index| hidden[index].is_none())
+            else {
+                let last = block;
                 return DocPos {
                     block: last,
                     offset: self.doc.block_display_len(last, &self.lang),
                 };
-            }
-            let next = block + 1;
+            };
             if let Some(Some(block_layout)) = self.block_layouts.get(next) {
                 if block_layout.is_placeholder {
                     return DocPos {
@@ -1260,6 +1365,14 @@ impl RichEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.button == MouseButton::Right {
+            let (pos, _) = self.hit_test_point(event.position);
+            if let Some((run, link @ NoteLink::Position(_))) = self.link_at(pos.block, event.position) {
+                self.toggle_link_preview(pos.block, run, &link, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         self.revealed_variable = false;
         self.search_match = None;
         self.focus_handle.focus(window, cx);
@@ -1293,37 +1406,23 @@ impl RichEditor {
             return;
         }
         if event.click_count == 1 && !event.modifiers.shift {
-            if let Some(Some(layout)) = self.block_layouts.get(pos.block)
-                && let Some(Block::Text { runs, .. }) = self.doc.blocks.get(pos.block)
-            {
-                let projected = project_runs(runs, &self.lang);
-                for span in projected.spans {
-                    if let DisplaySpanKind::Link(link) = span.kind
-                        && range_rects(
-                            &layout.layout,
-                            display_offset(&layout.chips, span.range.start)
-                                ..display_offset(&layout.chips, span.range.end),
-                            layout.bounds,
-                            layout.line_height,
-                            px(2.),
-                        )
-                        .any(|rect| rect.contains(&event.position))
-                    {
-                        self.dragging = false;
-                        if !event.modifiers.control
-                            && !event.modifiers.platform
-                            && !event.modifiers.alt
-                            && let NoteLink::Web { url, .. } = &link
-                            && self.link_is_compact(pos.block, span.run_index, &link)
-                            && PreviewSource::for_url(url).is_some()
-                        {
-                            self.toggle_link_preview(pos.block, span.run_index, &link, cx);
-                            return;
-                        }
-                        cx.emit(RichEditorEvent::OpenLink(link));
-                        return;
+            if let Some((run, link)) = self.link_at(pos.block, event.position) {
+                self.dragging = false;
+                if !event.modifiers.control
+                    && !event.modifiers.platform
+                    && !event.modifiers.alt
+                    && self.link_is_compact(pos.block, run, &link)
+                    && match &link {
+                        NoteLink::Feed { .. } => true,
+                        NoteLink::Web { url, .. } => PreviewSource::for_url(url).is_some(),
+                        _ => false,
                     }
+                {
+                    self.toggle_link_preview(pos.block, run, &link, cx);
+                    return;
                 }
+                cx.emit(RichEditorEvent::OpenLink(link));
+                return;
             }
             if let Some((run_index, tag)) = date_hit {
                 self.doc.selection = DocSelection::collapsed(pos);
@@ -1345,6 +1444,7 @@ impl RichEditor {
             self.dragging = true;
         } else if event.click_count == 1 && event.modifiers.shift {
             self.doc.selection.head = pos;
+            self.reveal_selection();
             self.dragging = true;
         } else if event.click_count == 2 {
             self.doc.select_word_at(pos, &self.lang);
@@ -1356,6 +1456,31 @@ impl RichEditor {
         self.doc.pending_marks = None;
         self.reset_blink(window, cx);
         cx.notify();
+    }
+
+    fn link_at(&self, block: usize, position: Point<Pixels>) -> Option<(usize, NoteLink)> {
+        let layout = self.block_layouts.get(block)?.as_ref()?;
+        let Block::Text { runs, .. } = self.doc.blocks.get(block)? else {
+            return None;
+        };
+        project_runs(runs, &self.lang)
+            .spans
+            .into_iter()
+            .find_map(|span| {
+                let DisplaySpanKind::Link(link) = span.kind else {
+                    return None;
+                };
+                range_rects(
+                    &layout.layout,
+                    display_offset(&layout.chips, span.range.start)
+                        ..display_offset(&layout.chips, span.range.end),
+                    layout.bounds,
+                    layout.line_height,
+                    px(2.),
+                )
+                .any(|rect| rect.contains(&position))
+                .then_some((span.run_index, link))
+            })
     }
 
     pub fn handle_mouse_move(
@@ -1374,6 +1499,7 @@ impl RichEditor {
         let (pos, _) = self.hit_test_point(event.position);
         if self.doc.selection.head != pos {
             self.doc.selection.head = pos;
+            self.reveal_selection();
             self.doc.pending_marks = None;
             cx.notify();
         }
@@ -1706,7 +1832,24 @@ pub struct RichTextBlockElement {
     colors: Colors,
     show_placeholder: bool,
     register_input_handler: bool,
-    measured: Rc<RefCell<Option<MeasuredBlock>>>,
+    date: chrono::NaiveDate,
+    measured: Rc<RefCell<Option<Rc<MeasuredBlock>>>>,
+}
+
+#[derive(PartialEq)]
+struct MeasurementOptions {
+    width: Option<Pixels>,
+    colors: Colors,
+    date: chrono::NaiveDate,
+    placeholder: bool,
+    editing: bool,
+    marked: Option<Range<usize>>,
+}
+
+struct CachedMeasurement {
+    block: Block,
+    options: MeasurementOptions,
+    measured: Rc<MeasuredBlock>,
 }
 
 struct MeasuredBlock {
@@ -1714,6 +1857,7 @@ struct MeasuredBlock {
     line_height: Pixels,
     projected: Arc<ProjectedBlock>,
     date_suggestions: Vec<(Range<usize>, DateTag)>,
+    time_ranges: Vec<Range<usize>>,
     chips: Vec<VariableLayout>,
     display: SharedString,
     is_placeholder: bool,
@@ -1726,6 +1870,7 @@ impl RichTextBlockElement {
         colors: Colors,
         show_placeholder: bool,
         register_input_handler: bool,
+        date: chrono::NaiveDate,
     ) -> Self {
         Self {
             editor,
@@ -1733,27 +1878,89 @@ impl RichTextBlockElement {
             colors,
             show_placeholder,
             register_input_handler,
+            date,
             measured: Rc::new(RefCell::new(None)),
         }
+    }
+
+    fn measure(
+        editor: &RichEditor,
+        index: usize,
+        colors: Colors,
+        placeholder: bool,
+        width: Option<Pixels>,
+        date: chrono::NaiveDate,
+        window: &Window,
+    ) -> Rc<MeasuredBlock> {
+        let selection = editor.doc.selection;
+        let editing = !editor.read_only
+            && (selection.anchor.block == index || selection.head.block == index)
+            && editor.focus_handle.is_focused(window);
+        let marked = editor
+            .marked_range
+            .as_ref()
+            .filter(|(block, _)| *block == index)
+            .map(|(_, range)| range.clone());
+        let options = MeasurementOptions {
+            width,
+            colors,
+            date,
+            placeholder,
+            editing,
+            marked,
+        };
+        let block = &editor.doc.blocks[index];
+        let mut cache = editor.measured_blocks.borrow_mut();
+        if let Some(entry) = cache.get(&index)
+            && entry.options == options
+            && &entry.block == block
+        {
+            return entry.measured.clone();
+        }
+        let measured = Rc::new(Self::shape_for_width(editor, index, &options, window));
+        cache.insert(
+            index,
+            CachedMeasurement {
+                block: block.clone(),
+                options,
+                measured: measured.clone(),
+            },
+        );
+        measured
     }
 
     fn shape_for_width(
         editor: &RichEditor,
         block_index: usize,
-        colors: Colors,
-        show_placeholder: bool,
-        wrap_width: Option<Pixels>,
+        options: &MeasurementOptions,
         window: &Window,
-        _cx: &App,
     ) -> MeasuredBlock {
+        let colors = options.colors;
         let (kind, runs) = match editor.doc.blocks.get(block_index) {
-            Some(Block::Text { kind, runs }) => (*kind, runs.as_slice()),
+            Some(Block::Text { kind, runs, .. }) => (*kind, runs.as_slice()),
             _ => (BlockKind::Paragraph, &[][..]),
         };
-        let is_heading = kind == BlockKind::Heading;
+        let heading_level = kind.heading_level().unwrap_or(0);
+        let is_heading = heading_level > 0;
         let done = matches!(kind, BlockKind::Task { checked: true });
-        let font_size = px(if is_heading { 23. } else { 16.5 });
-        let line_height = px(if is_heading { 32. } else { 26. });
+        let font_size = px(if is_heading {
+            match heading_level {
+                1 => 26.,
+                3 => 20.,
+                _ => 23.,
+            }
+        } else {
+            16.5
+        });
+        let line_height = px(if is_heading {
+            match heading_level {
+                1 => 34.,
+                3 => 27.,
+                _ => 32.,
+            }
+        } else {
+            26.
+        });
         let base_font = Font {
             family: crate::ui::NOTE_FONT.into(),
             weight: if is_heading {
@@ -1765,7 +1972,7 @@ impl RichTextBlockElement {
         };
 
         let projected = Arc::new(project_runs(runs, &editor.lang));
-        let is_placeholder = projected.text.is_empty() && show_placeholder;
+        let is_placeholder = projected.text.is_empty() && options.placeholder;
 
         let (display_str, text_runs): (SharedString, Vec<TextRun>) = if is_placeholder {
             let text = editor.placeholder.clone();
@@ -1782,12 +1989,6 @@ impl RichTextBlockElement {
             (SharedString::from(""), vec![])
         } else {
             let mut truns = Vec::with_capacity(projected.spans.len());
-            let marked = editor
-                .marked_range
-                .as_ref()
-                .filter(|(bi, _)| *bi == block_index)
-                .map(|(_, r)| r.clone());
-
             for span in &projected.spans {
                 let len = span.range.len();
                 if len == 0 {
@@ -1829,7 +2030,8 @@ impl RichTextBlockElement {
                         } else {
                             None
                         };
-                        let underline = marked
+                        let underline = options
+                            .marked
                             .as_ref()
                             .filter(|m| m.start < span.range.end && m.end > span.range.start)
                             .map(|_| UnderlineStyle {
@@ -1855,11 +2057,7 @@ impl RichTextBlockElement {
         // Keep a single source layout while the caret or selection is in the block.
         // Replacing individual expressions here would move the caret and wrap points
         // every time the cursor crossed a chip or an evaluated value changed.
-        let selection = editor.doc.selection;
-        let editing = !editor.read_only
-            && editor.focus_handle.is_focused(window)
-            && (selection.anchor.block == block_index || selection.head.block == block_index);
-        let (display_str, text_runs) = if !editing
+        let (display_str, text_runs) = if !options.editing
             && let Some(annotations) = editor
                 .variables
                 .notes
@@ -1876,15 +2074,41 @@ impl RichTextBlockElement {
 
         let mut shaped = window
             .text_system()
-            .shape_text(display_str.clone(), font_size, &text_runs, wrap_width, None)
+            .shape_text(
+                display_str.clone(),
+                font_size,
+                &text_runs,
+                options.width,
+                None,
+            )
             .unwrap_or_default();
         let wrapped = shaped.pop().unwrap_or_default();
-        let date_suggestions = editor.date_suggestions(&projected);
+        let date_suggestions = editor.date_suggestions(&projected, options.date);
+        let mut excluded = projected
+            .spans
+            .iter()
+            .filter(|span| !matches!(span.kind, DisplaySpanKind::Text(_)) && !span.range.is_empty())
+            .map(|span| span.range.clone())
+            .collect::<Vec<_>>();
+        let mut time_ranges = Vec::new();
+        if !excluded.is_empty() {
+            excluded.extend(date_suggestions.iter().map(|(range, _)| range.clone()));
+            excluded.extend(variables::literal_ranges(&projected.text));
+            excluded.sort_unstable_by_key(|range| range.start);
+            time_ranges = notatnik_core::time_nlp::extract_times_skipping(
+                &projected.without_link_labels(),
+                &excluded,
+            )
+            .into_iter()
+            .map(|matched| matched.start_byte..matched.end_byte)
+            .collect();
+        }
         MeasuredBlock {
             wrapped,
             line_height,
             projected,
             date_suggestions,
+            time_ranges,
             chips,
             display: display_str,
             is_placeholder,
@@ -1919,6 +2143,7 @@ impl Element for RichTextBlockElement {
         let colors = self.colors;
         let show_placeholder = self.show_placeholder;
         let measured_slot = self.measured.clone();
+        let date = self.date;
 
         let layout_id = window.request_measured_layout(
             style,
@@ -1927,14 +2152,14 @@ impl Element for RichTextBlockElement {
                     AvailableSpace::Definite(w) => Some(w),
                     _ => None,
                 });
-                let measured = Self::shape_for_width(
+                let measured = Self::measure(
                     editor.read(cx),
                     block_index,
                     colors,
                     show_placeholder,
                     wrap_width,
+                    date,
                     window,
-                    cx,
                 );
                 let sz = measured.wrapped.size(measured.line_height);
                 let width = wrap_width.unwrap_or(sz.width);
@@ -1957,55 +2182,59 @@ impl Element for RichTextBlockElement {
     ) -> Self::PrepaintState {
         let mut slot = self.measured.borrow_mut();
         if slot.is_none() {
-            *slot = Some(Self::shape_for_width(
+            *slot = Some(Self::measure(
                 self.editor.read(cx),
                 self.block_index,
                 self.colors,
                 self.show_placeholder,
                 Some(bounds.size.width),
+                self.date,
                 window,
-                cx,
             ));
         }
         let mut interactive_hitboxes = Vec::new();
         if let Some(m) = slot.as_ref() {
-            if !m.is_placeholder {
-                for span in &m.projected.spans {
-                    if !matches!(span.kind, DisplaySpanKind::Text(_)) && !span.range.is_empty() {
+            let viewport = window.content_mask().bounds;
+            if bounds.intersects(&viewport) {
+                if !m.is_placeholder {
+                    for span in &m.projected.spans {
+                        if !matches!(span.kind, DisplaySpanKind::Text(_)) && !span.range.is_empty()
+                        {
+                            for rect in range_rects(
+                                &m.wrapped,
+                                display_offset(&m.chips, span.range.start)
+                                    ..display_offset(&m.chips, span.range.end),
+                                bounds,
+                                m.line_height,
+                                px(2.),
+                            ) {
+                                interactive_hitboxes
+                                    .push(window.insert_hitbox(rect, HitboxBehavior::Normal));
+                            }
+                        }
+                    }
+                }
+                for (range, _) in m.chips.iter().flat_map(VariableLayout::history_targets) {
+                    for rect in
+                        range_rects(&m.wrapped, range.clone(), bounds, m.line_height, px(2.))
+                    {
+                        interactive_hitboxes
+                            .push(window.insert_hitbox(rect, HitboxBehavior::Normal));
+                    }
+                }
+                if let Some(assistance) = &self.editor.read(cx).assistance {
+                    for hint in assistance.hints(self.block_index, &m.projected.text) {
                         for rect in range_rects(
                             &m.wrapped,
-                            display_offset(&m.chips, span.range.start)
-                                ..display_offset(&m.chips, span.range.end),
+                            display_offset(&m.chips, hint.range.start)
+                                ..display_offset(&m.chips, hint.range.end),
                             bounds,
                             m.line_height,
-                            px(2.),
+                            px(0.),
                         ) {
                             interactive_hitboxes
                                 .push(window.insert_hitbox(rect, HitboxBehavior::Normal));
                         }
-                    }
-                }
-            }
-            for (range, _) in m.chips.iter().flat_map(VariableLayout::history_targets) {
-                for rect in range_rects(&m.wrapped, range.clone(), bounds, m.line_height, px(2.)) {
-                    interactive_hitboxes.push(window.insert_hitbox(rect, HitboxBehavior::Normal));
-                }
-            }
-            let editor = self.editor.read(cx);
-            if bounds.intersects(&window.content_mask().bounds)
-                && let Some(assistance) = &editor.assistance
-            {
-                for hint in assistance.hints(self.block_index, &m.projected.text) {
-                    for rect in range_rects(
-                        &m.wrapped,
-                        display_offset(&m.chips, hint.range.start)
-                            ..display_offset(&m.chips, hint.range.end),
-                        bounds,
-                        m.line_height,
-                        px(0.),
-                    ) {
-                        interactive_hitboxes
-                            .push(window.insert_hitbox(rect, HitboxBehavior::Normal));
                     }
                 }
             }
@@ -2022,12 +2251,7 @@ impl Element for RichTextBlockElement {
                     ed.block_layouts.resize(idx + 1, None);
                 }
                 if let Some(state) = &mut ed.assistance {
-                    state.viewport(
-                        idx,
-                        &block_layout,
-                        &m.projected,
-                        window.content_mask().bounds,
-                    );
+                    state.viewport(idx, &block_layout, &m.projected, viewport);
                 }
                 ed.block_layouts[idx] = Some(block_layout);
                 if ed.doc.selection.head.block == idx {
@@ -2115,7 +2339,6 @@ impl Element for RichTextBlockElement {
 
         let mut date_labels = Vec::new();
         if !measured.is_placeholder {
-            let mut date_ranges: Vec<Range<usize>> = Vec::new();
             let date_font = Font {
                 family: crate::ui::NOTE_FONT.into(),
                 weight: FontWeight::BOLD,
@@ -2123,7 +2346,6 @@ impl Element for RichTextBlockElement {
             };
             for span in &measured.projected.spans {
                 if !matches!(span.kind, DisplaySpanKind::Text(_)) && !span.range.is_empty() {
-                    date_ranges.push(span.range.clone());
                     let fragments = range_fragments(
                         &measured.wrapped,
                         display_range(span.range.clone()),
@@ -2139,12 +2361,25 @@ impl Element for RichTextBlockElement {
                         let with_icon = matches!(span.kind, DisplaySpanKind::Date(_))
                             && i == 0
                             && rect.size.width > px(28.);
-                        let web = matches!(span.kind, DisplaySpanKind::Link(NoteLink::Web { .. }))
-                            && i == 0;
+                        let web = matches!(
+                            span.kind,
+                            DisplaySpanKind::Link(NoteLink::Web { .. } | NoteLink::Feed { .. })
+                        ) && i == 0;
                         let can_expand = web
-                            && matches!(&span.kind, DisplaySpanKind::Link(link @ NoteLink::Web { url, .. })
-                                if self.editor.read(cx).link_is_compact(self.block_index, span.run_index, link)
-                                    && PreviewSource::for_url(url).is_some());
+                            && match &span.kind {
+                                DisplaySpanKind::Link(link @ NoteLink::Web { url, .. }) => {
+                                    self.editor.read(cx).link_is_compact(
+                                        self.block_index,
+                                        span.run_index,
+                                        link,
+                                    ) && PreviewSource::for_url(url).is_some()
+                                }
+                                DisplaySpanKind::Link(link @ NoteLink::Feed { .. }) => self
+                                    .editor
+                                    .read(cx)
+                                    .link_is_compact(self.block_index, span.run_index, link),
+                                _ => false,
+                            };
                         let favicon = match &span.kind {
                             DisplaySpanKind::Link(link) if web && !can_expand => {
                                 link.favicon_url().and_then(|url| {
@@ -2214,33 +2449,19 @@ impl Element for RichTextBlockElement {
                     }
                 }
             }
-            if !date_ranges.is_empty() {
-                let mut excluded = date_ranges;
-                excluded.extend(
-                    measured
-                        .date_suggestions
-                        .iter()
-                        .map(|(range, _)| range.clone()),
+            let time_bg = self.colors.time_highlight();
+            for range in &measured.time_ranges {
+                paint_padded_range_rects(
+                    &measured.wrapped,
+                    display_range(range.clone()),
+                    bounds,
+                    measured.line_height,
+                    time_bg,
+                    px(5.),
+                    px(2.5),
+                    px(2.),
+                    window,
                 );
-                excluded.extend(variables::literal_ranges(&measured.projected.text));
-                excluded.sort_unstable_by_key(|range| range.start);
-                let time_bg = self.colors.time_highlight();
-                for matched in notatnik_core::time_nlp::extract_times_skipping(
-                    &measured.projected.without_link_labels(),
-                    &excluded,
-                ) {
-                    paint_padded_range_rects(
-                        &measured.wrapped,
-                        display_range(matched.start_byte..matched.end_byte),
-                        bounds,
-                        measured.line_height,
-                        time_bg,
-                        px(5.),
-                        px(2.5),
-                        px(2.),
-                        window,
-                    );
-                }
             }
             let ignored = self
                 .editor
@@ -2433,6 +2654,7 @@ fn augment_variables(
             display.push_str("\u{a0}\u{a0}\u{2007}\u{2007}\u{a0}");
             let label_start = display.len();
             let mut occurrences = Vec::new();
+            let mut operation_range = None;
             if !chip.occurrences.is_empty() {
                 let mut cursor = 0;
                 for (occurrence, name) in chip.occurrence_ranges() {
@@ -2452,13 +2674,43 @@ fn augment_variables(
                         .collect::<String>()
                         .replace(' ', "\u{a0}"),
                 );
+                if let Some(operation) = chip.operation_label() {
+                    let operation_start = display.len();
+                    display.push('\u{a0}');
+                    display.push_str(&operation.replace(' ', "\u{a0}"));
+                    let operation_end = display.len();
+                    display.push_str("\u{a0}\u{2192}");
+                    operation_range = Some(operation_start..operation_end);
+                }
             }
             let value_start = display.len();
-            styled.push(TextRun {
-                len: value_start - whole_start,
-                color: foreground,
-                ..run.clone()
-            });
+            if let Some(operation) = operation_range {
+                styled.push(TextRun {
+                    len: operation.start - whole_start,
+                    color: foreground,
+                    ..run.clone()
+                });
+                styled.push(TextRun {
+                    len: operation.end - operation.start,
+                    font: Font {
+                        weight: FontWeight::SEMIBOLD,
+                        ..run.font.clone()
+                    },
+                    color: foreground,
+                    ..run.clone()
+                });
+                styled.push(TextRun {
+                    len: value_start - operation.end,
+                    color: foreground,
+                    ..run.clone()
+                });
+            } else {
+                styled.push(TextRun {
+                    len: value_start - whole_start,
+                    color: foreground,
+                    ..run.clone()
+                });
+            }
             let label = format!(
                 "\u{a0}\u{a0}\u{a0}{}\u{a0}\u{a0}",
                 chip.label().replace(' ', "\u{a0}")
@@ -2547,6 +2799,46 @@ mod variable_layout_tests {
             ),
         );
         assert_eq!(chips[0].names, ["ż", "b"]);
+    }
+
+    #[test]
+    fn operation_chips_show_the_applied_change_before_the_result() {
+        let body = "$cecylia = 0\n$cecylia += 111";
+        let view = variables::evaluate(&[variables::NoteSource {
+            id: "n",
+            title: "",
+            body,
+            modified: 0,
+            times: &[],
+            conflict: false,
+        }]);
+        let raw = "$cecylia += 111";
+        let annotations = variables::project_chips(raw, raw, &view.notes["n"][&1]);
+        let ink = rgb(0x222222);
+        let colors = Colors {
+            paper: ink,
+            ink,
+            dim: ink,
+            wash: ink,
+            line: ink,
+            red: ink,
+            peach: ink,
+        };
+        let runs = vec![TextRun {
+            len: raw.len(),
+            ..Default::default()
+        }];
+        let mut chips = Vec::new();
+        let (display, runs) = augment_variables(raw.into(), runs, annotations, colors, &mut chips);
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), display.len());
+        assert_eq!(
+            &*display,
+            concat!(
+                "\u{a0}\u{a0}\u{2007}\u{2007}\u{a0}cecylia\u{a0}+111\u{a0}→",
+                "\u{a0}\u{a0}\u{a0}111\u{a0}\u{a0}",
+            ),
+        );
+        assert_eq!(chips[0].names, ["cecylia"]);
     }
 
     #[test]
@@ -2683,6 +2975,30 @@ fn paint_calendar_icon(origin: Point<Pixels>, color: Hsla, window: &mut Window) 
     }
 }
 
+/// Clip multi-line fills to the wrapped rows in the scroll viewport.
+fn visible_fill_range(
+    wrapped: &WrappedLineLayout,
+    range: Range<usize>,
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+    viewport: Bounds<Pixels>,
+) -> Range<usize> {
+    let line_start = |row: usize| {
+        if row == 0 {
+            return 0;
+        }
+        wrapped
+            .wrap_boundaries
+            .get(row - 1)
+            .map_or(wrapped.len(), |boundary| {
+                wrapped.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
+            })
+    };
+    let first = ((viewport.top() - bounds.top()) / line_height).floor() as usize;
+    let end = ((viewport.bottom() - bounds.top()) / line_height).ceil() as usize;
+    range.start.max(line_start(first))..range.end.min(line_start(end))
+}
+
 fn paint_range_rects(
     wrapped: &WrappedLine,
     range: Range<usize>,
@@ -2693,6 +3009,13 @@ fn paint_range_rects(
     v_inset: Pixels,
     window: &mut Window,
 ) {
+    let range = visible_fill_range(
+        wrapped,
+        range,
+        bounds,
+        line_height,
+        window.content_mask().bounds,
+    );
     for rect in range_rects(wrapped, range, bounds, line_height, v_inset) {
         window.paint_quad(PaintQuad {
             corner_radii: Corners::all(radius),
@@ -2713,6 +3036,13 @@ fn paint_padded_range_rects(
     h_pad: Pixels,
     window: &mut Window,
 ) {
+    let range = visible_fill_range(
+        wrapped,
+        range,
+        bounds,
+        line_height,
+        window.content_mask().bounds,
+    );
     for mut rect in range_rects(wrapped, range, bounds, line_height, v_inset) {
         let min_x = bounds.origin.x - px(2.);
         let new_x = (rect.origin.x - h_pad).max(min_x);

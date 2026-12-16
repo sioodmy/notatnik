@@ -101,13 +101,21 @@ impl Notebook {
         }
     }
 
+    pub(crate) fn unified_search_size(w: &Window) -> Size<Pixels> {
+        let viewport = w.viewport_size();
+        size(
+            (viewport.width - px(44.)).min(px(832.)),
+            (viewport.height - px(200.)).clamp(px(280.), px(376.)),
+        )
+    }
+
     pub fn unified_search_modal(&self, w: &Window, cx: &Cx) -> Div {
         let (texts, photos) = self.search_counts();
         let count = texts + photos;
         let c = self.colors();
-        let size = w.viewport_size();
-        let modal_w = (size.width - px(44.)).min(px(832.));
-        let split_h = (size.height - px(200.)).clamp(px(280.), px(376.));
+        let dimensions = Self::unified_search_size(w);
+        let modal_w = dimensions.width;
+        let split_h = dimensions.height;
         let query_text = self.query.read(cx).value();
         let query_empty = query_text.trim().is_empty();
 
@@ -395,7 +403,9 @@ impl Notebook {
             &note.title
         };
         let query = self.query.read(cx).value();
-        let plain = if hit.marker_id.is_some() {
+        let plain = if query.trim().is_empty() {
+            self.recent_note_preview(note)
+        } else if hit.marker_id.is_some() {
             hit.text.trim_start_matches("§ ").to_owned()
         } else if hit.line > 0 {
             rich_doc::plain_snippet(&hit.text, &self.db.settings.language, false)
@@ -596,6 +606,18 @@ impl Notebook {
             detail = detail.child(preview_line(styled, active, c));
         }
         detail
+    }
+
+    pub(crate) fn recent_note_preview(&self, note: &Note) -> String {
+        note.body
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| self.plain_note_line(note, line))
+            .find(|preview| !preview.trim().is_empty())
+            .unwrap_or_else(|| {
+                self.book(&note.book_id)
+                    .map_or_else(String::new, |book| book.name.clone())
+            })
     }
 
     fn plain_note_line(&self, note: &Note, line: &str) -> String {

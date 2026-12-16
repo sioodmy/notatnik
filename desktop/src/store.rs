@@ -1,12 +1,11 @@
-//! The only thread that opens the database, runs the sync protocol or reads files.
+//! File preparation and database requests for the desktop UI.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use directories::ProjectDirs;
 use gpui::{Image, ImageFormat, RenderImage};
 use image::ImageDecoder;
-use notatnik_core::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sputnik_desktop::sync_service::Client;
 use std::{
     collections::HashMap,
     io::{Cursor, Write},
@@ -22,6 +21,11 @@ pub struct Snapshot {
     #[serde(default)]
     pub variables: HashMap<String, notatnik_core::variables::NotebookVariables>,
     pub notes: Vec<Note>,
+    #[serde(default)]
+    pub inbox: Vec<Note>,
+    #[serde(default)]
+    pub routines: Vec<notatnik_core::routines::Routine>,
+    pub quick_book: Option<String>,
     pub settings: Settings,
     pub created_id: Option<String>,
     #[serde(default)]
@@ -99,7 +103,7 @@ pub struct Note {
     pub revision: String,
     pub title: String,
     pub emoji: String,
-    pub body: String,
+    pub body: Arc<str>,
     pub modified: i64,
     #[serde(default)]
     pub variable_times: Vec<u64>,
@@ -111,13 +115,27 @@ pub struct Note {
 }
 
 impl Note {
-    fn save(&self) -> Value {
+    fn save_fields(&self) -> Value {
         let mut cmd = json!({"op":"saveNote", "bookId":self.book_id, "title":self.title,
-            "emoji":self.emoji,"body":self.body,"media":self.media});
+            "emoji":self.emoji,"body":self.body});
         if !self.id.is_empty() {
             cmd["id"] = json!(self.id);
             cmd["revision"] = json!(self.revision);
         }
+        cmd
+    }
+
+    fn save(&self) -> Value {
+        let mut cmd = self.save_fields();
+        cmd["media"] = json!(self.media);
+        cmd
+    }
+
+    fn save_draft(&self, base: &Note) -> Value {
+        let mut cmd = self.save();
+        cmd["base"] =
+            json!({"title":base.title,"emoji":base.emoji,"body":base.body,"media":base.media});
+        cmd["wasHidden"] = json!(base.hidden);
         cmd
     }
 }
@@ -304,12 +322,14 @@ pub enum Effect {
     Poll,
     TouchMedia,
     SetTranscript,
+    SubmitForm,
     AudioAction,
     BackgroundSync,
     LiveSave,
     Addresses,
     Finish,
     Save,
+    CreateSubnote(uuid::Uuid),
     Settings,
     Sync,
     ScanQr,
@@ -318,6 +338,11 @@ pub enum Effect {
     Invite,
     Search(u64),
     Calendar(u64),
+    Upcoming(u64),
+    CaptureQuick,
+    FileQuick,
+    HomeEdit,
+    RoutineCheck((Option<uuid::Uuid>, uuid::Uuid)),
     Attach,
     AttachPdf,
     Import,
@@ -330,6 +355,8 @@ impl Effect {
             self,
             Self::Search(_)
                 | Self::Calendar(_)
+                | Self::Upcoming(_)
+                | Self::RoutineCheck(_)
                 | Self::Poll
                 | Self::TouchMedia
                 | Self::SetTranscript
@@ -351,6 +378,7 @@ pub enum Job {
     Command(Value),
     Save(Note),
     SaveDraft(Note, Box<Note>),
+    CreateSubnote(Note, Box<Note>, uuid::Uuid, String),
     Lock { draft: Option<Note>, saving: bool },
     Import(PathBuf),
     Export(PathBuf),
@@ -590,9 +618,31 @@ fn attachments(paths: Vec<PathBuf>, album: bool) -> Result<Vec<Attachment>> {
     Ok(files)
 }
 
+enum Backend {
+    Service(Client),
+    #[cfg(test)]
+    Local(notatnik_core::Engine),
+}
+
+impl Backend {
+    fn execute(&mut self, command: Value) -> Result<Value> {
+        match self {
+            Self::Service(client) => client.execute(command),
+            #[cfg(test)]
+            Self::Local(engine) => engine.execute(command),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SnapshotRows {
+    token: Value,
+    notes: Vec<(bool, Note)>,
+}
+
 struct Store {
-    engine: Engine,
-    images: HashMap<(String, String, usize), Attachment>,
+    engine: Backend,
+    snapshot_rows: SnapshotRows,
     // A failed background save must not put the text back on a locked screen.
     recovery: Vec<Note>,
     editor_saved: bool,
@@ -627,19 +677,19 @@ fn decode_invitation(bytes: &[u8]) -> Result<String> {
 
 impl Store {
     fn open() -> Result<Self> {
-        let dirs = ProjectDirs::from("", "", "Notatnik").context("Brak katalogu danych")?;
         Ok(Self {
-            engine: Engine::open(dirs.data_local_dir())?,
-            images: HashMap::new(),
+            engine: Backend::Service(Client::new()?),
+            snapshot_rows: SnapshotRows::default(),
             recovery: Vec::new(),
             editor_saved: false,
         })
     }
 
     fn run(&mut self, effect: Effect, job: Job) -> Result<Reply> {
-        if effect == Effect::Save {
+        if matches!(effect, Effect::Save | Effect::CreateSubnote(_)) {
             self.editor_saved = false;
         }
+        let mut fallback = None;
         let command = match job {
             Job::Command(value) => value,
             Job::Save(note) => note.save(),
@@ -652,13 +702,25 @@ impl Store {
                 return Ok(Reply::ScannedQr(decode_invitation(&bytes)?));
             }
             Job::DecodeQr(bytes) => return Ok(Reply::ScannedQr(decode_invitation(&bytes)?)),
-            Job::SaveDraft(note, base) => {
-                let mut cmd = note.save();
-                cmd["base"] = json!({"title":base.title,"emoji":base.emoji,"body":base.body,"media":base.media});
+            Job::SaveDraft(note, base)
+                if !self.snapshot_rows.token.is_null() && !note.media.is_empty()
+                    && note.media == base.media =>
+            {
+                let mut cmd = note.save_fields();
+                cmd["inheritMedia"] = json!(true);
+                cmd["media"] = json!([]);
                 cmd["wasHidden"] = json!(base.hidden);
+                fallback = Some((note, base));
+                cmd
+            }
+            Job::SaveDraft(note, base) => note.save_draft(&base),
+            Job::CreateSubnote(note, base, id, title) => {
+                let mut cmd = note.save_draft(&base);
+                cmd["subnote"] = json!({"id": id, "title": title});
                 cmd
             }
             Job::Lock { draft, saving } => {
+                self.snapshot_rows = SnapshotRows::default();
                 // Focus can be lost while Save/Delete is already in flight. Never replay
                 // a committed edit with its old revision or recover a deleted note.
                 if let Some(note) = draft
@@ -707,53 +769,24 @@ impl Store {
                 return Ok(Reply::Files(attachments(paths, true)?));
             }
         };
-        let result = self.engine.execute(command)?;
-        if effect == Effect::Save {
+        let mut result = self.execute_with_snapshot_base(command)?;
+        if result.get("needsMedia").and_then(Value::as_bool) == Some(true)
+            && let Some((note, base)) = fallback
+        {
+            result = self.execute_with_snapshot_base(note.save_draft(&base))?;
+        }
+        if matches!(effect, Effect::Save | Effect::CreateSubnote(_)) {
             self.editor_saved = true;
         }
         match effect {
             Effect::Poll | Effect::BackgroundSync if result.is_null() => Ok(Reply::Touched),
             Effect::TouchMedia => Ok(Reply::Touched),
             Effect::Addresses => Ok(Reply::Addresses(serde_json::from_value(result)?)),
-            Effect::Calendar(_) | Effect::Search(_) => {
+            Effect::Calendar(_) | Effect::Upcoming(_) | Effect::Search(_) => {
                 Ok(Reply::Hits(serde_json::from_value(result)?))
             }
             _ => {
-                let mut snapshot: Snapshot = serde_json::from_value(result)?;
-                let mut visible = HashMap::new();
-                for note in &mut snapshot.notes {
-                    for block in note
-                        .media
-                        .iter_mut()
-                        .filter(|m| m.kind == "album" || m.kind == "sheet" || m.kind == "pdf")
-                    {
-                        for (i, file) in block.files.iter_mut().enumerate() {
-                            if block.kind == "sheet" && i != 1 {
-                                continue;
-                            }
-                            if block.kind == "pdf" && i != 0 {
-                                continue;
-                            }
-                            let key = (note.id.clone(), block.id.clone(), i);
-                            if let Some(old) = self.images.remove(&key).filter(|old| old == file) {
-                                *file = old;
-                            } else {
-                                if block.kind != "pdf" {
-                                    file.prepare_image(None);
-                                }
-                                file.preview_image = file
-                                    .preview
-                                    .as_ref()
-                                    .and_then(|p| STANDARD.decode(p.as_bytes()).ok())
-                                    .map(|bytes| {
-                                        Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes))
-                                    });
-                            }
-                            visible.insert(key, file.clone());
-                        }
-                    }
-                }
-                self.images = visible;
+                let snapshot = self.read_snapshot(result)?;
                 let recovered = if effect == Effect::Unlock {
                     self.recovery
                         .iter()
@@ -772,6 +805,110 @@ impl Store {
                     recovered.map(Box::new),
                     !self.recovery.is_empty(),
                 ))
+            }
+        }
+    }
+
+    fn execute_with_snapshot_base(&mut self, mut command: Value) -> Result<Value> {
+        if let Some(command) = command.as_object_mut() {
+            command.insert("snapshotBase".into(), self.snapshot_rows.token.clone());
+        }
+        self.engine.execute(command)
+    }
+
+    fn read_snapshot(&mut self, mut result: Value) -> Result<Snapshot> {
+        // A bad reply must force a full response on the next request.
+        let previous = std::mem::take(&mut self.snapshot_rows);
+        let fields = result.as_object_mut().context("Invalid snapshot")?;
+        let token = fields.remove("snapshotToken").unwrap_or(Value::Null);
+        let rows = fields.insert("notes".into(), Value::Array(Vec::new()));
+        let mut snapshot: Snapshot = serde_json::from_value(result)?;
+        let Some(Value::Array(rows)) = rows else {
+            bail!("Invalid snapshot notes");
+        };
+        let previous_by_id: HashMap<_, _> = previous
+            .notes
+            .iter()
+            .map(|(_, note)| (note.id.as_str(), note))
+            .collect();
+        let mut next = SnapshotRows {
+            token,
+            notes: Vec::with_capacity(rows.len()),
+        };
+        for mut row in rows {
+            let (inbox, note) = if let Some(index) = row.as_u64() {
+                previous
+                    .notes
+                    .get(index as usize)
+                    .context("Invalid snapshot reference")?
+                    .clone()
+            } else {
+                let inbox = row.get("inbox").and_then(Value::as_bool).unwrap_or(false);
+                // The shared protocol can also reference just the previous media.
+                let inherited = row.get("media").and_then(Value::as_u64);
+                if inherited.is_some() {
+                    row["media"] = Value::Array(Vec::new());
+                }
+                let mut note: Note = serde_json::from_value(row)?;
+                if let Some(index) = inherited {
+                    note.media.clone_from(
+                        &previous
+                            .notes
+                            .get(index as usize)
+                            .context("Invalid snapshot media reference")?
+                            .1
+                            .media,
+                    );
+                } else {
+                    let old = previous_by_id.get(note.id.as_str()).copied();
+                    Self::prepare_snapshot_images(&mut note, old);
+                }
+                (inbox, note)
+            };
+            next.notes.push((inbox, note.clone()));
+            if inbox {
+                snapshot.inbox.push(note);
+            } else {
+                snapshot.notes.push(note);
+            }
+        }
+        self.snapshot_rows = next;
+        Ok(snapshot)
+    }
+
+    fn prepare_snapshot_images(note: &mut Note, old: Option<&Note>) {
+        let old_media: HashMap<_, _> = old
+            .into_iter()
+            .flat_map(|note| &note.media)
+            .map(|block| (block.id.as_str(), block))
+            .collect();
+        for block in &mut note.media {
+            let old = old_media
+                .get(block.id.as_str())
+                .filter(|old| old.kind == block.kind);
+            let files = match block.kind.as_str() {
+                "album" => 0..block.files.len(),
+                "sheet" => 1..2.min(block.files.len()),
+                "pdf" => 0..1.min(block.files.len()),
+                _ => continue,
+            };
+            for i in files {
+                let file = &mut block.files[i];
+                if let Some(old) = old
+                    .and_then(|block| block.files.get(i))
+                    .filter(|old| *old == file)
+                {
+                    *file = old.clone();
+                    continue;
+                }
+                if block.kind != "pdf" {
+                    file.prepare_image(None);
+                }
+                file.preview_image = file
+                    .preview
+                    .as_ref()
+                    .and_then(|p| STANDARD.decode(p.as_bytes()).ok())
+                    .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes)));
             }
         }
     }
@@ -812,8 +949,8 @@ mod tests {
     fn desktop_round_trip_through_engine() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store {
-            engine: Engine::open(dir.path())?,
-            images: HashMap::new(),
+            engine: Backend::Local(notatnik_core::Engine::open(dir.path())?),
+            snapshot_rows: SnapshotRows::default(),
             recovery: vec![],
             editor_saved: false,
         };
@@ -840,10 +977,33 @@ mod tests {
         };
         assert!(note.save().get("revision").is_none());
         let created = snapshot(store.run(Effect::Save, Job::Save(note))?);
+        let repeated =
+            snapshot(store.run(Effect::Refresh, Job::Command(json!({"op":"snapshot"})))?);
+        assert!(Arc::ptr_eq(&created.notes[0].body, &repeated.notes[0].body));
+        assert!(Arc::ptr_eq(
+            &created.notes[0].media[0].files[0].data,
+            &repeated.notes[0].media[0].files[0].data,
+        ));
+        // Reconnecting to a new service invalidates any cached row positions.
+        store.snapshot_rows.token = json!(uuid::Uuid::new_v4());
+        let refreshed =
+            snapshot(store.run(Effect::Refresh, Job::Command(json!({"op":"snapshot"})))?);
+        assert_eq!(created.notes[0].body, refreshed.notes[0].body);
+        assert!(!Arc::ptr_eq(
+            &created.notes[0].body,
+            &refreshed.notes[0].body
+        ));
         let mut changed = created.notes[0].clone();
         assert_eq!(Some(&changed.id), created.created_id.as_ref());
-        changed.body = changed.body.replace("[ ]", "[x]");
-        let saved = snapshot(store.run(Effect::Save, Job::Save(changed.clone()))?);
+        changed.body = changed.body.replace("[ ]", "[x]").into();
+        let saved = snapshot(store.run(
+            Effect::Save,
+            Job::SaveDraft(changed.clone(), Box::new(created.notes[0].clone())),
+        )?);
+        assert!(Arc::ptr_eq(
+            &refreshed.notes[0].media[0].files[0].data,
+            &saved.notes[0].media[0].files[0].data
+        ));
         assert_eq!(saved.notes[0].media[0].files[0].data.as_ref(), "AQID");
         assert_ne!(saved.notes[0].revision, changed.revision);
         assert!(store.run(Effect::Save, Job::Save(changed)).is_err());
@@ -870,8 +1030,8 @@ mod tests {
     fn desktop_calendar_hits_deserialize_inline_times() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store {
-            engine: Engine::open(dir.path())?,
-            images: HashMap::new(),
+            engine: Backend::Local(notatnik_core::Engine::open(dir.path())?),
+            snapshot_rows: SnapshotRows::default(),
             recovery: vec![],
             editor_saved: false,
         };

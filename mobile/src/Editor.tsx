@@ -2,9 +2,19 @@ import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { Canvas, editableScene } from './Canvas';
 import { Kanban } from './Kanban';
 import { canvasIds, readBoard, type Board } from './kanbanData';
-import { draftSearchId, linkLabel, positionLink, resolvePosition, type NoteLink, type WebLink } from './noteLinks';
+import { Buffer } from 'buffer';
+import { FormEditor, NoteForm, type SubmitResponse } from './NoteForm';
+import { newForm, readForm, responseError, tableSources, type TableForm, type TableSource } from './formData';
+import { NoteTable, TableEditor, type TableChange, type TableEdit } from './NoteTable';
+import { maxBytes as maxTableBytes, readTable, validTable, type Table } from './tableData';
+import { draftSearchId, feedLink, linkLabel, linkMarkup, positionLink, resolvePosition, subnoteLine, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
 import { SocialPreview } from './SocialPreview';
 import { socialPreviewSource } from './socialPreviews';
+import { FlashcardEditor, Flashcards, type DeckChange, type DeckEdit } from './Flashcards';
+import { readDeck, validTitle as validDeckTitle, type Deck } from './flashcardData';
+import { FeedReader } from './FeedReader';
+import { FeedWidget } from './FeedWidget';
+import { clearPrivateFeedMemory, probeFeedUrl, type Feed, type FeedItem } from './feeds';
 import { Search, lineLabel } from './Search';
 import { headingChoices, resolveHeading } from './headingChoices';
 import { randomUUID } from 'expo-crypto';
@@ -32,12 +42,14 @@ import { useKeyboardState } from 'react-native-keyboard-controller';
 import { Playback } from './Audio';
 import { DateSheet } from './Calendar';
 import { dateDismissalsAt, hideIgnoredDates, useDateSuggestions, type DateSuggestion, type IgnoredDateSuggestions } from './dateSuggestions';
-import type { Tag } from './dates';
+import { today, type Tag } from './dates';
+import { readRoutine } from './routineData';
+import { RoutineCard, RoutineForm } from './RoutineWidget';
 import { readPdf } from './files';
 import { AlbumSheet, MediaBlock, type ShowStory } from './Media';
-import { maxBytes, mediaBytes, saveCommand, type AudioPolicy, type Book, type Draft, type Media, type Mutate, type Note } from './model';
+import { maxBytes, mediaBytes, saveCommand, type AudioPolicy, type Book, type Draft, type Media, type Mutate, type Note, type Routine, type RoutineItemEdit } from './model';
 import { execute, renderPdfPage } from './native';
-import { Paragraph } from './NoteView';
+import { NotePreviewCard, Paragraph } from './NoteView';
 import { InlineVariable, VariableHistory, variableProblem } from './VariableView';
 import { VariablePicker } from './VariablePicker';
 import { completionAt, mayContainVariableSyntax, projectVariables, spaceVariableInsertion, valueLabel, type VariableBook, type VariableChange, type VariableChip } from './variables';
@@ -49,18 +61,24 @@ import {
   cleanMarks,
   dateAtSelection,
   formatDatePill,
-  insertRichTextAt,
+  headingLevel,
+  hiddenBlocks,
   mapRawColumnToVisible,
   marksAtSelection,
   newBlockId,
   normalizeRuns,
+  parseBlockLine,
   parseDocument,
   projectBlock,
   withoutLinkLabels,
+  revealBlock,
+  replaceBlockWithSplit,
   serializeBlock,
   serializeDocument,
+  shiftBlockDepth,
   splitBlockOnEnter,
   toggleBlockKind,
+  toggleDisclosureStyle,
   toggleInlineMark,
   type Mark,
   type Marks,
@@ -68,6 +86,7 @@ import {
   type RichBlock,
   type TextBlock,
 } from './richText';
+import { transcriptParagraphs } from './transcript';
 import { caret, toggleTask, type Range } from './text';
 import { extractTimesSkipping, splitTextByTimeMatches } from './timeNlp';
 import { Action, Button, Field, Icon, Layer, Sheet, Txt, pageInset, styles, noteTypeface, typeface, useBack, useUI, type IconName } from './ui';
@@ -80,7 +99,13 @@ export type Session = {
   line?: number;
   column?: number;
   variableColumn?: number;
+  focusTitle?: boolean;
 };
+
+type PreviewLink = WebLink | FeedLink | PositionLink;
+
+const isCompact = (link: PreviewLink) => link.kind === 'position' ? !link.preview : !!link.compact;
+const previewKey = (id: string, run: number, link: PreviewLink) => JSON.stringify([id, run, linkMarkup(link)]);
 
 type BlockTarget = { blockId: string; selection: Range };
 type BlockDateSuggestions = { block: TextBlock; text: string; matches: DateSuggestion[] };
@@ -110,8 +135,8 @@ type BlockRowProps = {
   selectedVariable?: number;
   onVariable: (names: string[]) => void;
   onLink: (link: NoteLink) => void;
-  onToggleLinkPreview: (id: string, run: number, link: WebLink) => void;
-  isLinkCompact: (id: string, run: number, link: WebLink) => boolean;
+  onToggleLinkPreview: (id: string, run: number, link: PreviewLink) => void;
+  isLinkCompact: (id: string, run: number, link: PreviewLink) => boolean;
   onEditBlock: (id: string, offset: number) => void;
   onFocusedDates: (suggestions: BlockDateSuggestions) => void;
   media?: Media;
@@ -130,9 +155,18 @@ type BlockRowProps = {
   onOpenDateReadOnly?: (tag: Tag, range: Range) => void;
   onEditAlbum?: (media: Media) => void;
   onBoard: (media: Media) => void;
+  onEditDeck: (id: string, edit: DeckEdit) => void;
+  onEditRoutine: (id: string) => void;
+  onCheckRoutine: (id: string, itemId: string, day: string, checked: boolean) => void;
+  onOpenTable: (id: string) => void;
+  onEditForm: (id: string) => void;
+  formSources?: TableSource[];
+  submitResponse?: SubmitResponse;
+  onEditTable: (id: string, edit: TableEdit) => void;
+  onChangeTable: (id: string, ...args: Parameters<TableChange>) => boolean;
   onCanvas: (media: Media) => void;
   onRemoveMedia?: (media: Media) => void;
-  onConvertAudioToText?: (media: Media) => void;
+  onConvertAudioToText?: (media: Media, plain?: boolean) => void;
   onSetAudioPolicy?: (media: Media, policy: AudioPolicy | null) => void;
 };
 
@@ -172,6 +206,15 @@ const BlockRow = memo(function BlockRow({
   onOpenDateReadOnly,
   onEditAlbum,
   onBoard,
+  onEditDeck,
+  onEditRoutine,
+  onCheckRoutine,
+  onOpenTable,
+  onEditForm,
+  formSources,
+  submitResponse,
+  onEditTable,
+  onChangeTable,
   onCanvas,
   onRemoveMedia,
   onConvertAudioToText,
@@ -194,26 +237,36 @@ const BlockRow = memo(function BlockRow({
 
   if (block.type === 'media') {
     if (!media) return null;
+    const routine = readRoutine(media);
     return (
       <View
         ref={node => registerRow(block.id, node)}
         onLayout={onRowLayout}
         style={{ marginVertical: 9, backgroundColor: highlighted ? c.tint : undefined, borderRadius: 14 }}>
-        <MediaBlock
+        {routine ? <RoutineCard routine={routine} day={today()}
+          edit={readOnly ? undefined : () => onEditRoutine(media.id)}
+          check={readOnly ? undefined : (itemId, day, checked) => onCheckRoutine(media.id, itemId, day, checked)} /> : media.kind === 'flashcards' ? <Flashcards media={media}
+          edit={readOnly ? undefined : edit => onEditDeck(media.id, edit)} /> : media.kind === 'form' ? <NoteForm media={media}
+          sources={formSources ?? []} edit={readOnly ? undefined : () => onEditForm(media.id)}
+          submit={readOnly ? undefined : submitResponse} /> : media.kind === 'table' ? <NoteTable media={media}
+          open={() => onOpenTable(media.id)}
+          edit={readOnly ? undefined : edit => onEditTable(media.id, edit)}
+          update={readOnly ? undefined : (apply, title) => onChangeTable(media.id, apply, title)}
+          remove={readOnly || !onRemoveMedia ? undefined : () => onRemoveMedia(media)} /> : <MediaBlock
           block={media}
           showStory={media.kind === 'sheet' ? () => onCanvas(media) : showStory}
           onBoard={() => onBoard(media)}
           note={original}
           writable={!readOnly}
-          onConvertAudioToText={!readOnly && onConvertAudioToText ? () => onConvertAudioToText(media) : undefined}
+          onConvertAudioToText={!readOnly && onConvertAudioToText ? plain => onConvertAudioToText(media, plain) : undefined}
           onSetAudioPolicy={!readOnly && onSetAudioPolicy ? policy => onSetAudioPolicy(media, policy) : undefined}
-        />
-        {!readOnly && media.kind !== 'sheet' && media.kind !== 'kanban' && (
+        />}
+        {!readOnly && media.kind !== 'sheet' && media.kind !== 'kanban' && media.kind !== 'table' && media.kind !== 'flashcards' && media.kind !== 'form' && (
           <View style={[styles.row, { justifyContent: 'flex-end', marginTop: 4 }]}>
             {media.kind === 'album' && onEditAlbum && <Action icon="pencil-outline"
               label={t('Edytuj album', 'Edit album')} onPress={() => onEditAlbum(media)} color={c.dim} size={19} />}
             {onRemoveMedia && (
-              <Action icon="trash-outline" label={t('Usuń załącznik', 'Remove attachment')} onPress={() => onRemoveMedia(media)} color={c.dim} />
+              <Action icon="trash-outline" label={routine ? t('Usuń rutynę', 'Remove routine') : t('Usuń załącznik', 'Remove attachment')} onPress={() => onRemoveMedia(media)} color={c.dim} />
             )}
           </View>
         )}
@@ -235,6 +288,7 @@ const BlockRow = memo(function BlockRow({
           onVariable={onVariable}
           onLink={onLink}
           onExpandLink={(run, link) => onToggleLinkPreview(block.id, run, link)}
+          onResizeNoteLink={(run, link) => onToggleLinkPreview(block.id, run, link)}
           isLinkCompact={(run, link) => isLinkCompact(block.id, run, link)}
           press={!readOnly ? () => onEditBlock(block.id, projection!.text.length) : undefined}
           toggle={!readOnly ? () => onToggleTaskBlock(block.id) : undefined}
@@ -246,7 +300,7 @@ const BlockRow = memo(function BlockRow({
   }
 
   const isHeading = block.kind === 'heading';
-  const isBullet = block.kind === 'bullet';
+  const isBullet = block.kind === 'bullet' && !block.disclosure;
   const isTask = block.kind === 'task';
   const done = isTask && !!block.checked;
   const { text: projectedText, spans } = projection!;
@@ -264,8 +318,8 @@ const BlockRow = memo(function BlockRow({
 
   const baseTextStyle: TextStyle = {
     color: done ? c.dim : isHeading ? c.ink : c.copy,
-    fontSize: isHeading ? 21 : 17,
-    lineHeight: isHeading ? 29 : 27,
+    fontSize: isHeading ? (block.level === 1 ? 24 : block.level === 3 ? 18 : 21) : 17,
+    lineHeight: isHeading ? (block.level === 1 ? 32 : block.level === 3 ? 26 : 29) : 27,
     ...noteTypeface(isHeading ? '700' : '400'),
     letterSpacing: isHeading ? -0.65 : -0.25,
     includeFontPadding: false,
@@ -411,9 +465,10 @@ const BlockRow = memo(function BlockRow({
   );
 });
 
-export function Editor({ remote, acknowledge, session, book, notes, otherBytes, change, mutate, close, showStory, savedVariables }: {
+export function Editor({ remote, acknowledge, session, book, notes, otherBytes, change, mutate, close, openSubnote, showStory, savedVariables }: {
   remote?: Note; acknowledge: (sent: Session, remote: Note) => void;
   session: Session; book: Book; notes: Note[]; otherBytes: number; change: (draft: Draft) => void; mutate: Mutate; close: (saved?: string, target?: VariableChange | { noteId: string; line: number }) => void; showStory: ShowStory; savedVariables?: VariableBook;
+  openSubnote: (note: Note) => void;
 }) {
   const { t, c, language } = useUI();
   const { select } = useContext(Playback);
@@ -435,6 +490,9 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     }
   }, [draft.body]);
 
+  const blockIndices = useMemo(() => new Map(blocks.map((block, index) => [block.id, index])), [blocks]);
+  const serializedBlocks = useRef(new WeakMap<RichBlock, string>());
+
   const [focusedBlockId, setFocusedBlockId] = useState<string | undefined>(undefined);
   const focusedBlockIdRef = useRef<string | undefined>(undefined);
   focusedBlockIdRef.current = focusedBlockId;
@@ -447,7 +505,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       let changed = false;
       const next: typeof previous = {};
       for (const [id, ignored] of Object.entries(previous)) {
-        const block = blocks.find(block => block.id === id);
+        const block = blocks[blockIndices.get(id) ?? -1];
         const text = block?.type === 'text' ? projectBlock(block.runs, language).text : undefined;
         if (text === ignored.text) {
           next[id] = ignored;
@@ -459,7 +517,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       }
       return changed ? next : previous;
     });
-  }, [blocks, language]);
+  }, [blocks, blockIndices, language]);
   const selectionsRef = useRef(new Map<string, Range>());
   const [pendingMarks, setPendingMarks] = useState<Marks | undefined>(undefined);
   const pendingMarksRef = useRef<Marks | undefined>(undefined);
@@ -468,13 +526,29 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const [syncGens, setSyncGens] = useState<Record<string, number>>({});
   const keyboardHeight = useKeyboardState(state => state.height);
   const keyboardVisible = keyboardHeight > 0;
-  const [editing, setEditing] = useState(!original && !book.readOnly);
+  const [editing, setEditing] = useState((!original || !!session.focusTitle) && !book.readOnly);
+  const [contentsOpen, setContentsOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const hidden = useMemo(() => collapsed.size ? hiddenBlocks(blocks, collapsed) : [], [blocks, collapsed]);
+  const visibleRows = useMemo(() => {
+    const rows: { block: RichBlock; index: number }[] = [];
+    blocks.forEach((block, index) => {
+      if (!hidden[index]) rows.push({ block, index });
+    });
+    return rows;
+  }, [blocks, hidden]);
   const titleInputRef = useRef<TextInput>(null);
 
   const [tool, setTool] = useState<Tool>();
   const [insertOpen, setInsertOpen] = useState(false);
   const [linkTarget, setLinkTarget] = useState<BlockTarget>();
   const [boardId, setBoardId] = useState<string>();
+  const [routineEdit, setRoutineEdit] = useState<{ id: string } | { target: BlockTarget }>();
+  const [deckEdit, setDeckEdit] = useState<{ id: string; edit: DeckEdit }>();
+  const [fullTable, setFullTable] = useState<string>();
+  const [formEdit, setFormEdit] = useState<string>();
+  const [tableEdit, setTableEdit] = useState<{ id: string; edit: TableEdit }>();
+  const [reader, setReader] = useState<{ feed: Feed; item: FeedItem; privateNote: boolean }>();
   const [variablePreview, setVariablePreview] = useState<{ body: string; base?: VariableBook; view: VariableBook }>();
   const savedBody = remote?.body ?? original?.body;
   useEffect(() => {
@@ -493,10 +567,12 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const variableView = variablePreview?.body === draft.body && variablePreview.base === savedVariables
     ? variablePreview.view : savedVariables;
   const variableLines = variableView?.notes[draft.id ?? ''];
-  const rawVariableLines = useMemo(() => draft.body.split('\n'), [draft.body]);
+  const hasVariableLines = !!variableLines;
+  const rawVariableLines = useMemo(() => hasVariableLines ? draft.body.split('\n') : [], [draft.body, hasVariableLines]);
   const pendingVariableJump = useRef<VariableChange | { noteId: string; line: number } | undefined>(undefined);
-  const [finishPending, setFinishPending] = useState(false);
   const [saving, setSaving] = useState(false);
+  const creatingSubnote = useRef(false);
+  const [finishPending, setFinishPending] = useState(false);
   const [saveError, setSaveError] = useState(false);
   const [highlight, setHighlight] = useState(session.line);
   const [selectedVariable, setSelectedVariable] = useState(session.variableColumn);
@@ -511,7 +587,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     clearTimeout(ensureTimer.current);
   }, []);
 
-  const scroll = useRef<FlatList<RichBlock>>(null);
+  const scroll = useRef<FlatList<(typeof visibleRows)[number]>>(null);
   const listContainerRef = useRef<View>(null);
   const scrollOffsetRef = useRef(0);
   const inputRefs = useRef(new Map<string, TextInput>());
@@ -523,12 +599,22 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const dirty = original
     ? draft.title !== original.title || draft.body !== original.body || draft.emoji !== original.emoji || draft.media !== original.media
     : !!(draft.title.trim() || draft.body.trim() || draft.media.length);
-  const available = maxBytes - otherBytes - mediaBytes(draft.media);
+  const draftMediaBytes = useMemo(() => mediaBytes(draft.media), [draft.media]);
+  const available = maxBytes - otherBytes - draftMediaBytes;
 
   const writing = useRef<Promise<void> | undefined>(undefined);
   const pendingVoiceTranscripts = useRef(new Set<string>());
   const latest = useRef(session);
   latest.current = session;
+  const notesById = useMemo(() => new Map(notes.filter(note => note.bookId === book.id).map(note => [note.id, note])), [notes, book.id]);
+  const parent = useMemo(() => {
+    if (!original) return;
+    for (const note of notesById.values()) {
+      if (note.id === original.id || !original.hidden && note.hidden) continue;
+      const line = subnoteLine(note.body, original.id);
+      if (line !== undefined) return { note, line };
+    }
+  }, [notesById, original]);
   const live = !!original && book.connected;
 
   const transcribeSavedRecordings = useCallback((note: Note) => {
@@ -546,7 +632,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   }, [live, dirty, remote, original, draft, session, acknowledge]);
 
   useEffect(() => {
-    if (!live || !dirty || saving || book.readOnly || saveError) return;
+    if (!live || !dirty || saving || book.readOnly || saveError || linkTarget) return;
     const timer = setInterval(() => {
       if (writing.current) return;
       const sent = latest.current;
@@ -560,7 +646,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       })().finally(() => { writing.current = undefined; });
     }, 700);
     return () => clearInterval(timer);
-  }, [live, dirty, saving, book.readOnly, saveError, mutate, acknowledge, transcribeSavedRecordings]);
+  }, [live, dirty, saving, book.readOnly, saveError, linkTarget, mutate, acknowledge, transcribeSavedRecordings]);
 
   const patch = useCallback((fields: Partial<Draft>) => {
     if (book.readOnly || saving) return;
@@ -572,33 +658,43 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const safeBlocks: RichBlock[] = nextBlocks.length > 0
       ? nextBlocks
       : [{ id: newBlockId(), type: 'text', kind: 'paragraph', runs: [] }];
-    const serialized = serializeDocument(safeBlocks);
+    // Edits replace changed blocks and retain the other objects.
+    const cache = serializedBlocks.current;
+    const serialized = safeBlocks.map(block => {
+      const previous = cache.get(block);
+      if (previous !== undefined) return previous;
+      const line = serializeBlock(block);
+      cache.set(block, line);
+      return line;
+    }).join('\n');
     lastSerializedRef.current = serialized;
     blocksRef.current = safeBlocks;
     setBlocks(safeBlocks);
     patch(nextMedia !== undefined ? { body: serialized, media: nextMedia } : { body: serialized });
   }, [patch]);
 
-  const toggleLinkPreview = useCallback((id: string, index: number, expected: WebLink) => {
-    if (saving || !socialPreviewSource(expected)) return;
+  const toggleLinkPreview = useCallback((id: string, index: number, expected: PreviewLink) => {
+    if (saving) return;
+    if (expected.kind === 'web' && !socialPreviewSource(expected)) return;
     const current = blocksRef.current;
     const block = current.find(item => item.id === id);
     if (block?.type !== 'text') return;
     const run = block.runs[index];
-    if (run?.type !== 'link' || !('kind' in run.link) || run.link.kind !== 'web'
-      || run.link.url !== expected.url || !!run.link.compact !== !!expected.compact) return;
+    if (run?.type !== 'link' || linkMarkup(run.link) !== linkMarkup(expected)) return;
     if (book.readOnly) {
-      const key = JSON.stringify([id, index, expected.url, !!expected.compact]);
-      setPreviewOverrides(previous => ({ ...previous, [key]: !(previous[key] ?? expected.compact) }));
+      const key = previewKey(id, index, expected);
+      setPreviewOverrides(previous => ({ ...previous, [key]: !(previous[key] ?? isCompact(expected)) }));
       return;
     }
     const runs = block.runs.slice();
-    runs[index] = { type: 'link', link: { ...run.link, compact: !run.link.compact } };
+    runs[index] = { type: 'link', link: expected.kind === 'position'
+      ? { ...expected, preview: !expected.preview }
+      : { ...expected, compact: !expected.compact } };
     commitBlocks(current.map(item => item === block ? { ...block, runs } : item));
   }, [saving, book.readOnly, commitBlocks]);
 
-  const isLinkCompact = useCallback((id: string, index: number, link: WebLink) =>
-    previewOverrides[JSON.stringify([id, index, link.url, !!link.compact])] ?? !!link.compact, [previewOverrides]);
+  const isLinkCompact = useCallback((id: string, index: number, link: PreviewLink) =>
+    previewOverrides[previewKey(id, index, link)] ?? isCompact(link), [previewOverrides]);
 
   const ensureBlockVisible = useCallback((blockId?: string, delay = 0) => {
     const id = blockId ?? focusedBlockIdRef.current;
@@ -638,6 +734,8 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   }, []);
 
   const focusBlock = useCallback((id: string, start: number, end = start) => {
+    const current = blocksRef.current;
+    setCollapsed(previous => revealBlock(current, previous, current.findIndex(block => block.id === id)));
     setEditing(true);
     selectionsRef.current.set(id, { start, end });
     setFocusedBlockId(id);
@@ -690,8 +788,13 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
 
   const jumpToHit = useCallback(() => {
     if (!highlight || jumped.current) return;
-    seekLine(targetLine);
-  }, [highlight, seekLine, targetLine]);
+    const index = visibleRows.findIndex(row => row.index === targetLine);
+    if (index >= 0) seekLine(index);
+  }, [highlight, seekLine, targetLine, visibleRows]);
+
+  useEffect(() => {
+    if (highlight && !jumped.current) jumpToHit();
+  }, [highlight, jumpToHit]);
 
   const stopSeeking = useCallback(() => {
     targetIndex.current = undefined;
@@ -746,9 +849,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
 
     if (nextText.includes('\n') || nextText.includes('\r')) {
       const res = applyMultilineChange(block, nextText, language, hint, pendingMarksRef.current);
-      const nextBlocks = [...currentBlocks];
-      nextBlocks.splice(index, 1, ...res.blocks);
-      commitBlocks(nextBlocks);
+      commitBlocks(replaceBlockWithSplit(currentBlocks, index, res.blocks));
       const firstAfter = res.blocks[0];
       if (firstAfter.type === 'text') {
         const afterVisible = projectBlock(firstAfter.runs, language).text;
@@ -809,9 +910,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     }
 
     const res = splitBlockOnEnter(working, start, language);
-    const nextBlocks = [...currentBlocks];
-    nextBlocks.splice(index, 1, ...res.blocks);
-    commitBlocks(nextBlocks);
+    commitBlocks(replaceBlockWithSplit(currentBlocks, index, res.blocks));
 
     const targetBlock = res.blocks[res.focusIndex];
     if (targetBlock) {
@@ -833,12 +932,21 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     // First Backspace at offset 0 of a styled block resets it to plain paragraph (Apple Notes feel).
     if (block.kind !== 'paragraph') {
       const nextBlocks = [...currentBlocks];
-      nextBlocks[index] = { ...block, kind: 'paragraph', checked: undefined };
+      nextBlocks[index] = { ...block, kind: 'paragraph', checked: undefined, disclosure: undefined, level: undefined };
       commitBlocks(nextBlocks);
       return;
     }
 
+    if ((block.depth ?? 0) > 0) {
+      commitBlocks(shiftBlockDepth(currentBlocks, index, true));
+      focusBlock(id, 0);
+      return;
+    }
     if (index === 0) return;
+    if (hidden[index - 1]) {
+      setCollapsed(previous => revealBlock(currentBlocks, previous, index - 1));
+      return;
+    }
     const prev = currentBlocks[index - 1];
     if (prev.type === 'text') {
       const joinOffset = projectBlock(prev.runs, language).text.length;
@@ -851,7 +959,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       commitBlocks(nextBlocks);
       focusBlock(prev.id, joinOffset);
     }
-  }, [language, commitBlocks, focusBlock]);
+  }, [language, commitBlocks, focusBlock, hidden]);
 
   const onToggleTaskBlock = useCallback((id: string) => {
     const currentBlocks = blocksRef.current;
@@ -906,11 +1014,12 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   };
 
   const closeLinkSearch = () => {
+    if (creatingSubnote.current) return;
     if (linkTarget) focusBlock(linkTarget.blockId, linkTarget.selection.start, linkTarget.selection.end);
     setLinkTarget(undefined);
   };
 
-  const pickLink = (note: Note, line: number) => {
+  const pickLink = (note: Note, line: number, preview: boolean) => {
     if (!linkTarget || note.bookId !== book.id || readOnly) return;
     const source = blocksRef.current.find(block => block.id === linkTarget.blockId);
     if (source?.type !== 'text') {
@@ -923,13 +1032,45 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const privateTarget = note.hidden && !original?.hidden;
     const label = privateTarget ? t('Prywatna notatka', 'Private note')
       : lineLabel(note, raw, language) || note.title.trim() || t('Bez tytułu', 'Untitled');
-    const link = positionLink(local ? draft.id ?? '' : note.id, line, raw, label);
+    const link = { ...positionLink(local ? draft.id ?? '' : note.id, line, raw, label), preview };
     if (privateTarget) link.anchor = '';
     const { block, caretOffset } = applyNoteLink(source, linkTarget.selection, link, language);
     setLinkTarget(undefined);
     commitBlocks(blocksRef.current.map(item => item.id === block.id ? block : item));
     bumpSyncGen(block.id);
     focusBlock(block.id, caretOffset);
+  };
+
+  const createSubnote = async (value: string, preview: boolean) => {
+    if (!linkTarget || readOnly || creatingSubnote.current) return;
+    creatingSubnote.current = true;
+    setSaving(true);
+    try {
+      await writing.current;
+      const current = blocksRef.current;
+      const source = current.find(block => block.id === linkTarget.blockId);
+      if (source?.type !== 'text') {
+        setLinkTarget(undefined);
+        Alert.alert(t('Wybierz ponownie miejsce na link', 'Choose the link location again'));
+        return;
+      }
+      const id = randomUUID();
+      const title = Array.from(value.trim().replace(/\s+/gu, ' ')).slice(0, 200).join('');
+      const link = { ...positionLink(id, 0, '', title || t('Podnotatka', 'Subnote')), subnote: true, preview };
+      const { block } = applyNoteLink(source, caret(linkTarget.selection.end), link, language);
+      const body = serializeDocument(current.map(item => item === source ? block : item));
+      const sent = latest.current;
+      const result = await mutate(saveCommand({ ...sent.draft, body }, sent.original, { id, title }));
+      const child = result?.notes.find(note => note.id === id);
+      if (child) {
+        const parent = result?.notes.find(note => note.id === (result.createdId ?? sent.draft.id));
+        if (parent) transcribeSavedRecordings(parent);
+        openSubnote(child);
+      }
+    } finally {
+      creatingSubnote.current = false;
+      setSaving(false);
+    }
   };
 
   const activeMarks = useMemo(() => {
@@ -991,7 +1132,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     });
   }, [getActiveTarget, language, commitBlocks, focusBlock]);
 
-  const applyBlockStyle = useCallback((kind: 'heading' | 'bullet' | 'task') => {
+  const applyBlockStyle = useCallback((kind: 'heading' | 'bullet' | 'task' | 'disclosure', level?: number) => {
     const target = getActiveTarget();
     const currentBlocks = blocksRef.current;
     const index = currentBlocks.findIndex(b => b.id === target.blockId);
@@ -999,7 +1140,14 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const block = currentBlocks[index];
     if (block.type !== 'text') return;
 
-    const updated = toggleBlockKind(block, kind);
+    const updated = kind === 'disclosure' ? toggleDisclosureStyle(block) : toggleBlockKind(block, kind, level);
+    if (collapsed.has(block.id)) {
+      setCollapsed(previous => {
+        const next = new Set(previous);
+        next.delete(block.id);
+        return next;
+      });
+    }
     const nextBlocks = [...currentBlocks];
     nextBlocks[index] = updated;
     commitBlocks(nextBlocks);
@@ -1008,7 +1156,16 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     } else {
       ensureBlockVisible(block.id, 60);
     }
-  }, [getActiveTarget, commitBlocks, focusBlock, ensureBlockVisible]);
+  }, [getActiveTarget, commitBlocks, focusBlock, ensureBlockVisible, collapsed]);
+
+  const changeIndent = useCallback((outdent: boolean) => {
+    const target = getActiveTarget();
+    const current = blocksRef.current;
+    const next = shiftBlockDepth(current, current.findIndex(block => block.id === target.blockId), outdent);
+    if (next === current) return;
+    commitBlocks(next);
+    focusBlock(target.blockId, target.selection.start, target.selection.end);
+  }, [getActiveTarget, commitBlocks, focusBlock]);
 
   const openTool = useCallback((next: Tool) => {
     select();
@@ -1068,13 +1225,17 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const currentBlocks = blocksRef.current;
     const index = currentBlocks.findIndex(b => b.id === target.blockId);
     const insertAt = index === -1 ? currentBlocks.length : index + 1;
-    const mediaBlock: MediaDocBlock = { id: newBlockId(), type: 'media', mediaId: media.id };
+    const parent = currentBlocks[index];
+    const depth = (parent?.depth ?? 0) + (parent?.type === 'text' && parent.kind === 'bullet' && parent.disclosure ? 1 : 0);
+    const mediaBlock: MediaDocBlock = { id: newBlockId(), type: 'media', mediaId: media.id, depth };
     const nextBlocks = [...currentBlocks];
     nextBlocks.splice(insertAt, 0, mediaBlock);
-    if (!nextBlocks[insertAt + 1] || nextBlocks[insertAt + 1].type !== 'text') {
-      nextBlocks.splice(insertAt + 1, 0, { id: newBlockId(), type: 'text', kind: 'paragraph', runs: [] });
+    const next = nextBlocks[insertAt + 1];
+    if (next?.type !== 'text' || (next.depth ?? 0) !== depth) {
+      nextBlocks.splice(insertAt + 1, 0, { id: newBlockId(), type: 'text', kind: 'paragraph', depth, runs: [] });
     }
     commitBlocks(nextBlocks, [...latest.current.draft.media, media]);
+    setCollapsed(previous => revealBlock(nextBlocks, previous, insertAt));
   }, [commitBlocks]);
 
   const openBoard = useCallback((media: Media) => {
@@ -1088,6 +1249,162 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const media: Media = { id: randomUUID(), kind: 'kanban', title: 'Kanban', files: [], text: JSON.stringify(board) };
     insertMediaBlock(media, getActiveTarget());
     openBoard(media);
+  };
+
+  const addForm = () => {
+    const id = randomUUID();
+    insertMediaBlock({ id, kind: 'form', title: t('Formularz', 'Form'), files: [], text: JSON.stringify(newForm()) }, getActiveTarget());
+    setFormEdit(id);
+  };
+  const addTable = () => {
+    const table: Table = {
+      columns: [{ id: randomUUID(), title: t('Nazwa', 'Name'), kind: 'text' }],
+      rows: [{ id: randomUUID(), cells: {} }],
+    };
+    insertMediaBlock({ id: randomUUID(), kind: 'table', title: t('Tabela', 'Table'), files: [], text: JSON.stringify(table) }, getActiveTarget());
+    endEdit();
+  };
+
+  const editRoutine = useCallback((id: string) => {
+    endEdit();
+    setRoutineEdit({ id });
+  }, [endEdit]);
+
+  const addRoutine = () => {
+    const target = getActiveTarget();
+    endEdit();
+    setRoutineEdit({ target });
+  };
+
+  const updateRoutine = useCallback((id: string, routine: Routine) => {
+    const current = latest.current.draft.media;
+    if (readOnly || !current.some(media => media.id === id && media.kind === 'routine')) return false;
+    patch({ media: current.map(media => media.id === id ? { ...media, title: routine.title, text: JSON.stringify(routine) } : media) });
+    return true;
+  }, [patch, readOnly]);
+
+  const checkRoutine = useCallback((id: string, itemId: string, day: string, checked: boolean) => {
+    const routine = readRoutine(latest.current.draft.media.find(media => media.id === id));
+    if (!routine) return;
+    const items = new Set(routine.checks[day] ?? []);
+    if (checked) items.add(itemId);
+    else items.delete(itemId);
+    const checks = { ...routine.checks };
+    if (items.size) checks[day] = [...items];
+    else delete checks[day];
+    updateRoutine(id, { ...routine, checks });
+  }, [updateRoutine]);
+
+  async function saveRoutine(title: string, items: RoutineItemEdit[]) {
+    if (!routineEdit || readOnly) return false;
+    const previous = 'id' in routineEdit
+      ? readRoutine(latest.current.draft.media.find(media => media.id === routineEdit.id))
+      : undefined;
+    if ('id' in routineEdit && !previous) return false;
+    const routine: Routine = await execute({ op: 'previewRoutine', routine: previous, title, items, day: today() });
+    if ('id' in routineEdit) return updateRoutine(routineEdit.id, routine);
+    insertMediaBlock({ id: randomUUID(), kind: 'routine', title: routine.title, files: [], text: JSON.stringify(routine) }, routineEdit.target);
+    return true;
+  }
+
+  const editDeck = useCallback((id: string, edit: DeckEdit) => {
+    endEdit();
+    setDeckEdit({ id, edit });
+  }, [endEdit]);
+
+  const addDeck = () => {
+    const deck: Deck = { tone: 'neutral', cards: [] };
+    const id = randomUUID();
+    insertMediaBlock({ id, kind: 'flashcards', title: '', files: [], text: JSON.stringify(deck) }, getActiveTarget());
+    editDeck(id, { kind: 'card' });
+  };
+
+  const changeDeck = useCallback((id: string, ...[apply, title]: Parameters<DeckChange>) => {
+    if (readOnly) return false;
+    const current = latest.current.draft.media;
+    const media = current.find(item => item.id === id && item.kind === 'flashcards');
+    const previous = readDeck(media?.text);
+    if (!media || !previous) return false;
+    const text = JSON.stringify(apply(previous));
+    if (!readDeck(text) || (title !== undefined && !validDeckTitle(title))) {
+      Alert.alert(t('Nie udało się zapisać fiszek', 'Could not save the flashcards'),
+        t('Sprawdź długość tekstu i liczbę fiszek.', 'Check the text length and number of cards.'));
+      return false;
+    }
+    if (text !== media.text || (title !== undefined && title !== media.title)) {
+      patch({ media: current.map(item => item.id === id ? { ...item, title: title ?? item.title, text } : item) });
+    }
+    return true;
+  }, [patch, readOnly, t]);
+
+  const editTable = useCallback((id: string, edit: TableEdit) => {
+    endEdit();
+    setTableEdit({ id, edit });
+  }, [endEdit]);
+
+  const changeTable = useCallback((id: string, apply: (table: Table) => Table, title?: string) => {
+    if (readOnly) return false;
+    const current = latest.current.draft.media;
+    const media = current.find(item => item.id === id && item.kind === 'table');
+    const previous = readTable(media?.text);
+    if (!media || !previous) return false;
+    const next = apply(previous);
+    const text = JSON.stringify(next);
+    if (!validTable(next) || Buffer.byteLength(text, 'utf8') > maxTableBytes) {
+      Alert.alert(t('Nie udało się zmienić tabeli', 'Could not update the table'),
+        t('Sprawdź długość wartości i rozmiar tabeli.', 'Check the value length and table size.'));
+      return false;
+    }
+    if (text !== media.text || (title !== undefined && title !== media.title)) {
+      patch({ media: current.map(item => item.id === id ? { ...item, title: title ?? item.title, text } : item) });
+    }
+    return true;
+  }, [patch, readOnly, t]);
+
+  const formSources = useMemo(() => draft.media.some(item => item.kind === 'form')
+    ? tableSources(draft, notes, !!original?.hidden) : [], [draft, notes, original?.hidden]);
+  const editForm = useCallback((id: string) => {
+    endEdit();
+    setFormEdit(id);
+  }, [endEdit]);
+  const openTable = useCallback((id: string) => {
+    endEdit();
+    setFullTable(id);
+  }, [endEdit]);
+  const submitResponse: SubmitResponse = useCallback(async (source, form, row) => {
+    if (readOnly || form.table !== source.media.id) return false;
+    const sent = latest.current;
+    const { draft, original } = sent;
+    const savedLocal = source.local && original && draft.media === original.media && draft.body === original.body
+      && draft.title === original.title && draft.emoji === original.emoji && !writing.current;
+    if (source.local && !savedLocal) {
+      let added = false;
+      const updated = changeTable(source.media.id, table => {
+        if (responseError(table, form, row)) return table;
+        added = true;
+        return { ...table, rows: [...table.rows, row] };
+      });
+      return updated && added ? 'draft' : false;
+    }
+    if (!source.noteId) return false;
+    if (savedLocal) setSaving(true);
+    try {
+      const result = await mutate({ op: 'submitTableForm', bookId: draft.bookId, sourceNoteId: original?.id,
+        targetNoteId: source.noteId, form, row }, true);
+      if (savedLocal && result) {
+        const updated = result.notes.find(note => note.id === source.noteId);
+        if (updated) acknowledge(sent, updated);
+      }
+      return result ? 'saved' : false;
+    } finally {
+      if (savedLocal) setSaving(false);
+    }
+  }, [readOnly, changeTable, mutate, acknowledge]);
+  const saveForm = (title: string, form: TableForm) => {
+    if (readOnly || !formEdit) return;
+    patch({ media: latest.current.draft.media.map(media => media.id === formEdit
+      ? { ...media, title, text: JSON.stringify(form) } : media) });
+    setFormEdit(undefined);
   };
 
   const updateBoard = useCallback((apply: (board: Board) => Board, attached?: Media) => {
@@ -1149,51 +1466,37 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     insertMediaBlock(media, getActiveTarget());
   }, [insertMediaBlock, getActiveTarget]);
 
-  const dictatedTarget = useRef<{ target: BlockTarget; block?: RichBlock } | undefined>(undefined);
-  const handleDictationStart = useCallback(() => {
-    dictatedTarget.current = undefined;
-    if (blocksRef.current.some(block => block.type === 'text')) {
-      const target = getActiveTarget();
-      dictatedTarget.current = { target, block: blocksRef.current.find(block => block.id === target.blockId) };
+  const handleConvertAudioToText = useCallback((media: Media, plain = false) => {
+    if (readOnly || saving) return;
+    const currentMedia = latest.current.draft.media;
+    const audio = currentMedia.find(m => m.id === media.id && m.kind === 'audio');
+    if (!audio?.transcript?.trim()) return;
+    if (plain) {
+      const paragraphs = transcriptParagraphs(audio.transcript);
+      if (!paragraphs.length) return;
+      const asBlocks = (depth?: number, firstId?: string) =>
+        paragraphs.map((line, index) =>
+          parseBlockLine('\t'.repeat(depth ?? 0) + line, index === 0 ? firstId : undefined));
+      const currentBlocks = blocksRef.current;
+      const isRecording = (block: RichBlock): block is MediaDocBlock =>
+        block.type === 'media' && block.mediaId === audio.id;
+      const nextBlocks = currentBlocks.some(isRecording)
+        ? currentBlocks.flatMap(block => isRecording(block) ? asBlocks(block.depth, block.id) : [block])
+        : [...currentBlocks, ...asBlocks()];
+      commitBlocks(nextBlocks, currentMedia.filter(m => m.id !== audio.id));
+      return;
     }
-    setEditing(true);
-  }, [getActiveTarget]);
-
-  const handleDictationReady = useCallback((text: string) => {
-    const last = dictatedTarget.current;
-    const target = last && last.block && blocksRef.current.includes(last.block) ? last.target : getActiveTarget();
-    const currentBlocks = blocksRef.current;
-    const index = currentBlocks.findIndex(b => b.id === target.blockId);
-    if (index === -1) return;
-    const block = currentBlocks[index];
-    if (block.type !== 'text') return;
-    const res = insertRichTextAt(block, target.selection, text, language, true);
-    dictatedTarget.current = { target: { blockId: block.id, selection: caret(res.caretOffset) }, block: res.block };
-    const nextBlocks = [...currentBlocks];
-    nextBlocks[index] = res.block;
-    selectionsRef.current.set(block.id, caret(res.caretOffset));
-    setFocusedBlockId(block.id);
-    setActiveSelection(caret(res.caretOffset));
-    setPendingMarks(undefined);
-    pendingFocusRef.current = { id: block.id, start: res.caretOffset, end: res.caretOffset };
-    commitBlocks(nextBlocks);
-    bumpSyncGen(block.id);
-    ensureBlockVisible(block.id);
-  }, [getActiveTarget, language, commitBlocks, bumpSyncGen, ensureBlockVisible]);
-
-  const handleConvertAudioToText = useCallback((media: Media) => {
-    if (!media.transcript?.trim()) return;
     const converted: Media = {
-      id: media.id,
+      id: audio.id,
       kind: 'transcript',
-      title: media.title,
-      transcript: media.transcript,
-      durationSecs: media.durationSecs,
-      recordedAt: media.recordedAt,
+      title: audio.title,
+      transcript: audio.transcript,
+      durationSecs: audio.durationSecs,
+      recordedAt: audio.recordedAt,
       files: [],
     };
-    patch({ media: latest.current.draft.media.map(m => m.id === media.id ? converted : m) });
-  }, [patch]);
+    patch({ media: currentMedia.map(m => m.id === audio.id ? converted : m) });
+  }, [readOnly, saving, commitBlocks, patch]);
 
   const handleSetAudioPolicy = useCallback((media: Media, policy: AudioPolicy | null) => {
     const updated: Media = {
@@ -1207,8 +1510,6 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     disabled: readOnly,
     limit: available,
     onVoiceReady: handleVoiceReady,
-    onDictationStart: handleDictationStart,
-    onDictationReady: handleDictationReady,
     onActiveChange: active => { if (active) select(); },
   });
 
@@ -1252,16 +1553,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
         ...(text ? { text } : {}),
         files: [{ mime: 'application/pdf', data, ...(preview ? { preview } : {}) }],
       };
-      const currentBlocks = blocksRef.current;
-      const index = currentBlocks.findIndex(b => b.id === target.blockId);
-      const insertAt = index === -1 ? currentBlocks.length : index + 1;
-      const mediaBlock: MediaDocBlock = { id: newBlockId(), type: 'media', mediaId: pdfMedia.id };
-      const nextBlocks = [...currentBlocks];
-      nextBlocks.splice(insertAt, 0, mediaBlock);
-      if (!nextBlocks[insertAt + 1] || nextBlocks[insertAt + 1].type !== 'text') {
-        nextBlocks.splice(insertAt + 1, 0, { id: newBlockId(), type: 'text', kind: 'paragraph', runs: [] });
-      }
-      commitBlocks(nextBlocks, [...latest.current.draft.media, pdfMedia]);
+      insertMediaBlock(pdfMedia, target);
     } catch {
       Alert.alert(
         'PDF',
@@ -1271,10 +1563,14 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
         ),
       );
     }
-  }, [getActiveTarget, available, commitBlocks, t]);
+  }, [getActiveTarget, available, insertMediaBlock, t]);
 
   const removeMedia = useCallback((media: Media) => {
-    Alert.alert(t('Usunąć załącznik?', 'Delete attachment?'), media.title, [
+    const title = media.kind === 'routine' ? t('Usunąć rutynę wraz z historią?', 'Delete routine and its history?')
+      : media.kind === 'flashcards' ? t('Usunąć zestaw fiszek?', 'Delete flashcard deck?')
+      : media.kind === 'form' ? t('Usunąć formularz?', 'Delete form?')
+      : media.kind === 'table' ? t('Usunąć tabelę?', 'Delete table?') : t('Usunąć załącznik?', 'Delete attachment?');
+    Alert.alert(title, media.title || undefined, [
       { text: t('Anuluj', 'Cancel'), style: 'cancel' },
       {
         text: t('Usuń', 'Delete'),
@@ -1312,21 +1608,33 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     }
   }, [saving, endEdit, dirty, book.readOnly, close, original, t, mutate, transcribeSavedRecordings]);
 
+
+
   useEffect(() => {
     if (finishPending) { setFinishPending(false); void done(); }
   }, [finishPending, done]);
 
+  const jumpToLine = useCallback((line: number) => {
+    const current = blocksRef.current;
+    setCollapsed(previous => revealBlock(current, previous, line));
+    setHighlight(line + 1);
+    jumped.current = false;
+    stopSeeking();
+    const index = visibleRows.findIndex(row => row.index === line);
+    if (index >= 0) requestAnimationFrame(() => { if (!jumped.current) seekLine(index); });
+  }, [seekLine, stopSeeking, visibleRows]);
+
   const followLink = useCallback((link: NoteLink) => {
-    if ('kind' in link && link.kind === 'web') {
+    if ('kind' in link && (link.kind === 'web' || link.kind === 'feed')) {
       void Linking.openURL(link.url).catch(() => Alert.alert(t('Nie można otworzyć linku', 'Could not open link')));
       return;
     }
     const { draft } = latest.current;
     const local = !link.noteId || link.noteId === draft.id;
-    const note = local ? draft : notes.find(note => note.id === link.noteId && note.bookId === draft.bookId);
+    const note = local ? draft : notesById.get(link.noteId);
     const targetLine = 'heading' in link
       ? resolveHeading(link, draft, notes, language)?.line
-      : note && Math.max(0, resolvePosition(link, note.body) - 1);
+      : note && resolvePosition(link, note.body) - 1;
     if (targetLine === undefined) {
       Alert.alert(t('Miejsce w notatce jest niedostępne', 'Note location unavailable'));
       return;
@@ -1340,25 +1648,24 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     setTool(undefined);
     setBoardId(undefined);
     setSelectedVariable(undefined);
-    setHighlight(targetLine + 1);
-    jumped.current = false;
-    stopSeeking();
-    requestAnimationFrame(() => seekLine(targetLine));
-  }, [notes, language, t, done, endEdit, stopSeeking, seekLine]);
-
-  const finishEditor = async () => {
-    if (voiceCapture.dictating) {
-      await voiceCapture.finishDictation();
-      setFinishPending(true);
+    if (targetLine === -1) {
+      stopSeeking();
+      setHighlight(0);
+      scroll.current?.scrollToOffset({ offset: 0, animated: true });
     } else {
-      void done();
+      jumpToLine(targetLine);
     }
-  };
+  }, [notes, notesById, language, t, done, endEdit, jumpToLine, stopSeeking]);
 
   useBack(() => {
     if (voiceCapture.active) voiceCapture.cancel();
     else if (linkTarget) closeLinkSearch();
     else if (tool) closeTool();
+    else if (routineEdit) setRoutineEdit(undefined);
+    else if (deckEdit) setDeckEdit(undefined);
+    else if (tableEdit) setTableEdit(undefined);
+    else if (formEdit) setFormEdit(undefined);
+    else if (fullTable) setFullTable(undefined);
     else if (boardId) setBoardId(undefined);
     else if (insertOpen) setInsertOpen(false);
     else void done();
@@ -1390,9 +1697,10 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     }
   };
 
-  const activeVariableIndex = blocks.findIndex(b => b.id === focusedBlockId);
+  const activeVariableIndex = blockIndices.get(focusedBlockId ?? '') ?? -1;
   const activeVariableBlock = blocks[activeVariableIndex];
-  const variableProjection = activeVariableBlock?.type === 'text' ? projectBlock(activeVariableBlock.runs, language) : undefined;
+  const variableProjection = useMemo(() => activeVariableBlock?.type === 'text'
+    ? projectBlock(activeVariableBlock.runs, language) : undefined, [activeVariableBlock, language]);
   const variableText = variableProjection?.text ?? '';
   const variableProse = variableProjection ? withoutLinkLabels(variableProjection) : '';
   const completion = !readOnly && activeSelection.start === activeSelection.end
@@ -1450,11 +1758,106 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   };
 
   const boardMedia = boardId ? mediaById.get(boardId) : undefined;
+  const routineMedia = routineEdit && 'id' in routineEdit ? mediaById.get(routineEdit.id) : undefined;
+  const deckMedia = deckEdit ? mediaById.get(deckEdit.id) : undefined;
+  useEffect(() => {
+    if (deckEdit && (!deckMedia || readOnly)) setDeckEdit(undefined);
+  }, [readOnly, deckEdit, deckMedia]);
+  const fullTableMedia = fullTable ? mediaById.get(fullTable) : undefined;
+  const formMedia = formEdit ? mediaById.get(formEdit) : undefined;
+  const tableMedia = tableEdit ? mediaById.get(tableEdit.id) : undefined;
+  useEffect(() => {
+    if (tableEdit && (!tableMedia || readOnly)) setTableEdit(undefined);
+  }, [readOnly, tableEdit, tableMedia]);
   const boardChoices = useCallback((note: string, heading: string) =>
     headingChoices(draft, notes, note, heading, -1, t('Bez tytułu', 'Untitled'), language),
   [draft, notes, t, language]);
 
+  const probeSkipRef = useRef<Set<string> | null>(null);
+  const probedRef = useRef(new Set<string>());
+  const probingRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (probeSkipRef.current === null) {
+      const skip = new Set<string>();
+      for (const block of blocksRef.current) {
+        if (block.type !== 'text') continue;
+        for (const run of block.runs) {
+          if (run.type === 'link' && 'kind' in run.link && run.link.kind === 'web') skip.add(run.link.url);
+        }
+      }
+      probeSkipRef.current = skip;
+      return;
+    }
+    if (readOnly || saving) return;
+    const skip = probeSkipRef.current;
+    let active = true;
+    for (const block of blocks) {
+      if (block.type !== 'text') continue;
+      block.runs.forEach((run, runIndex) => {
+        if (run.type !== 'link' || !('kind' in run.link) || run.link.kind !== 'web') return;
+        const link = run.link;
+        if (socialPreviewSource(link) || probingRef.current.has(link.url) || probedRef.current.has(link.url) || skip.has(link.url)) return;
+        probingRef.current.add(link.url);
+        void probeFeedUrl(link.url, !!original?.hidden).then(canonical => {
+          probingRef.current.delete(link.url);
+          probedRef.current.add(link.url);
+          if (!active || !canonical) return;
+          const current = blocksRef.current;
+          const target = current.find(item => item.id === block.id);
+          if (!target || target.type !== 'text') return;
+          const candidate = target.runs[runIndex];
+          if (!candidate || candidate.type !== 'link' || !('kind' in candidate.link) || candidate.link.kind !== 'web'
+            || candidate.link.url !== link.url) return;
+          const replacement = feedLink(canonical);
+          if (!replacement) return;
+          const runs = target.runs.slice();
+          runs[runIndex] = { type: 'link', link: replacement };
+          commitBlocks(current.map(item => item.id === target.id ? { ...target, runs } : item));
+        });
+      });
+    }
+    return () => { active = false; };
+  }, [blocks, readOnly, saving, original?.id, original?.hidden, commitBlocks]);
+
+  useEffect(() => {
+    if (!original?.hidden) return;
+    return () => clearPrivateFeedMemory();
+  }, [original?.hidden]);
+
+  const openFeedReader = useCallback((feed: Feed, item: FeedItem) => {
+    Keyboard.dismiss();
+    setReader({ feed, item, privateNote: !!original?.hidden });
+  }, [original?.hidden]);
+
   const firstTextIndex = useMemo(() => blocks.findIndex(b => b.type === 'text'), [blocks]);
+  const hasHeadings = useMemo(() => blocks.some(block => headingLevel(block) !== undefined), [blocks]);
+  const outline = useMemo(() => {
+    const entries: { id: string; index: number; depth: number; text: string }[] = [];
+    if (!contentsOpen) return entries;
+    const levels: number[] = [];
+    blocks.forEach((block, index) => {
+      if (block.type !== 'text') return;
+      const level = headingLevel(block);
+      if (level === undefined) return;
+      while (levels.length && levels[levels.length - 1] >= level) levels.pop();
+      const depth = levels.length;
+      levels.push(level);
+      const text = projectBlock(block.runs, language).text.trim();
+      entries.push({ id: block.id, index, depth, text: text || t('Nagłówek', 'Heading') });
+    });
+    return entries;
+  }, [blocks, contentsOpen, language, t]);
+
+  const toggleDisclosure = (id: string) => {
+    const next = new Set(collapsed);
+    if (next.has(id)) next.delete(id);
+    else {
+      next.add(id);
+      const focus = blocks.findIndex(block => block.id === focusedBlockIdRef.current);
+      if (hiddenBlocks(blocks, next)[focus] === id) endEdit();
+    }
+    setCollapsed(next);
+  };
   const isOnlyEmpty = blocks.length === 1 && blocks[0].type === 'text' && blocks[0].runs.length === 0 && blocks[0].kind === 'paragraph';
 
   const highlightedDateOffset = useMemo(() => {
@@ -1473,6 +1876,10 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
             ['calendar-clear-outline', t('Data', 'Date'), chooseDate],
             ['pencil-outline', 'Canvas', () => openCanvas()],
             ['grid-outline', 'Kanban', addBoard],
+            ['list-outline', t('Tabela', 'Table'), addTable],
+            ['clipboard-outline', t('Formularz', 'Form'), addForm],
+            ['layers-outline', t('Fiszki', 'Flashcards'), addDeck],
+            ['checkbox-outline', t('Rutyna', 'Routine'), addRoutine],
             ['document-text-outline', 'PDF', () => void attachPdf()],
           ] as [IconName, string, () => void][]).map(([icon, label, action]) =>
             <Pressable key={label} accessibilityRole="button" onPress={() => { setInsertOpen(false); action(); }}
@@ -1487,17 +1894,19 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
 
   return (
     <>
-    <Layer keyboard={!tool}>
+    <Layer keyboard={!tool && !tableEdit && !fullTable && !formEdit && !deckEdit && !routineEdit} tabletMaxWidth={900}>
       <View style={styles.top}>
-        <Action icon="chevron-back" label={t('Wróć', 'Back')} onPress={finishEditor} disabled={saving} size={20} color={c.dim} />
+        <Action icon="chevron-back" label={parent ? t('Wróć do notatki nadrzędnej', 'Back to parent note') : t('Wróć', 'Back')}
+          onPress={() => parent ? followLink(positionLink(parent.note.id, parent.line, parent.note.body.split('\n')[parent.line - 1] ?? '', parent.note.title)) : void done()}
+          disabled={saving} size={20} color={c.dim} />
         {original?.hidden && <Icon name="lock-closed-outline" size={15} color={c.dim} />}
         <Txt muted numberOfLines={1} style={[styles.grow, styles.small]}>
-          {book.name}
+          {parent ? parent.note.title || t('Notatka nadrzędna', 'Parent note') : book.name}
         </Txt>
         {dirty && !book.readOnly && (
           <Action label={t('Odrzuć zmiany', 'Discard changes')} icon="arrow-undo-outline" disabled={saving} onPress={discard} />
         )}
-        <Button label={saving ? t('Zapisuję…', 'Saving…') : t('Gotowe', 'Done')} onPress={finishEditor} disabled={saving} />
+        <Button label={saving ? t('Zapisuję…', 'Saving…') : t('Gotowe', 'Done')} onPress={() => void done()} disabled={saving} />
       </View>
 
       {saveError && original && !original.hidden && (
@@ -1513,8 +1922,8 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       <View ref={listContainerRef} style={styles.grow}>
         <FlatList
           ref={scroll}
-          data={blocks}
-          keyExtractor={item => item.id}
+          data={visibleRows}
+          keyExtractor={item => item.block.id}
           initialNumToRender={16}
           maxToRenderPerBatch={10}
           windowSize={9}
@@ -1532,7 +1941,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="interactive"
           contentContainerStyle={{ paddingHorizontal: pageInset, paddingTop: 31, paddingBottom: editing ? 12 : 110 }}
-          ListHeaderComponent={
+          ListHeaderComponent={<>
             <View style={[styles.row, { marginBottom: 24, gap: 8, alignItems: 'flex-start', backgroundColor: highlight === 0 ? c.tint : undefined, borderRadius: 10 }]}>
               <Pressable
                 accessibilityRole="button"
@@ -1550,7 +1959,8 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
                 cursorColor={c.accent}
                 value={draft.title}
                 placeholder={t('Tytuł', 'Title')}
-                autoFocus={!original}
+                autoFocus={(!original || session.focusTitle) && !book.readOnly}
+                selectTextOnFocus={session.focusTitle}
                 editable={!readOnly}
                 multiline
                 submitBehavior="submit"
@@ -1572,78 +1982,155 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
                 }}
               />
             </View>
+            {hasHeadings && (
+              <View style={{ marginTop: -8, marginBottom: 12 }}>
+                <Pressable accessibilityRole="button" accessibilityState={{ expanded: contentsOpen }}
+                  onPress={() => setContentsOpen(open => !open)}
+                  style={({ pressed }) => [styles.row, { alignSelf: 'flex-start', minHeight: 34, gap: 5,
+                    paddingHorizontal: 5, opacity: pressed ? 0.55 : 1 }]}>
+                  <Icon name={contentsOpen ? 'chevron-down' : 'chevron-forward'} size={12} color={c.dim} />
+                  <Txt muted style={{ fontSize: 12, fontWeight: '600' }}>{t('Spis treści', 'Contents')}</Txt>
+                </Pressable>
+                {contentsOpen && <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled"
+                  style={{ maxHeight: 216, marginLeft: 10, borderLeftWidth: StyleSheet.hairlineWidth, borderColor: c.line }}>
+                  {outline.map(item => (
+                    <Pressable key={item.id} accessibilityRole="button" onPress={() => {
+                      endEdit();
+                      jumpToLine(item.index);
+                    }} style={({ pressed }) => ({ paddingLeft: 10 + item.depth * 14, paddingRight: 8,
+                      minHeight: 30, justifyContent: 'center', opacity: pressed ? 0.55 : 1 })}>
+                      <Txt numberOfLines={1} muted={item.depth > 0}
+                        style={{ fontSize: 13, fontWeight: item.depth === 0 ? '600' : '400' }}>{item.text}</Txt>
+                    </Pressable>
+                  ))}
+                </ScrollView>}
+              </View>
+            )}
+          </>
           }
-          renderItem={({ item, index }) => {
+          renderItem={({ item: { block: item, index } }) => {
             const media = item.type === 'media' ? mediaById.get(item.mediaId) : undefined;
             const isHighlighted = highlight === index + 1;
             const previews = item.type === 'text' ? item.runs.flatMap((run, runIndex) => {
-              if (run.type !== 'link' || !('kind' in run.link) || run.link.kind !== 'web') return [];
+              if (run.type !== 'link' || !('kind' in run.link)) return [];
               const link = run.link;
-              const source = socialPreviewSource(link);
-              if (!source) return [];
-              const key = `${runIndex}:${source.endpoint}`;
-              if (!isLinkCompact(item.id, runIndex, link)) return [<SocialPreview key={key} link={link} source={source}
-                open={() => followLink(link)}
-                collapse={!saving ? () => toggleLinkPreview(item.id, runIndex, link) : undefined} />];
-              if (focusedBlockId !== item.id || readOnly) return [];
-              return [<Pressable key={key} accessibilityRole="button"
-                accessibilityLabel={t('Rozwiń podgląd', 'Expand preview')}
-                onPress={() => toggleLinkPreview(item.id, runIndex, link)}
-                onLongPress={() => followLink(link)}
-                style={[styles.row, { alignSelf: 'flex-start', marginTop: 3, borderRadius: 8, minHeight: 28,
-                  paddingHorizontal: 8, gap: 5, backgroundColor: c.tint }]}>
-                <Icon name="expand-outline" size={13} color={c.accent} />
-                <Txt style={{ fontSize: 12, color: c.accent }}>{linkLabel(link)}</Txt>
-              </Pressable>];
+              if (link.kind === 'position') {
+                if (isLinkCompact(item.id, runIndex, link)) return [];
+                const local = !link.noteId || link.noteId === draft.id;
+                const linked = notesById.get(link.noteId);
+                const target = local ? draft : linked && (!linked.hidden || original?.hidden) ? linked : undefined;
+                return [<NotePreviewCard key={`${runIndex}:note:${link.noteId}`} link={link} target={target}
+                  open={() => followLink(link)}
+                  collapse={!saving ? () => toggleLinkPreview(item.id, runIndex, link) : undefined} />];
+              }
+              if (link.kind === 'web') {
+                const source = socialPreviewSource(link);
+                if (!source) return [];
+                const key = `${runIndex}:${source.endpoint}`;
+                if (!isLinkCompact(item.id, runIndex, link)) return [<SocialPreview key={key} link={link} source={source}
+                  open={() => followLink(link)}
+                  collapse={!saving ? () => toggleLinkPreview(item.id, runIndex, link) : undefined} />];
+                if (focusedBlockId !== item.id || readOnly) return [];
+                return [<Pressable key={key} accessibilityRole="button"
+                  accessibilityLabel={t('Rozwiń podgląd', 'Expand preview')}
+                  onPress={() => toggleLinkPreview(item.id, runIndex, link)}
+                  onLongPress={() => followLink(link)}
+                  style={[styles.row, { alignSelf: 'flex-start', marginTop: 3, borderRadius: 8, minHeight: 28,
+                    paddingHorizontal: 8, gap: 5, backgroundColor: c.tint }]}>
+                  <Icon name="expand-outline" size={13} color={c.accent} />
+                  <Txt style={{ fontSize: 12, color: c.accent }}>{linkLabel(link)}</Txt>
+                </Pressable>];
+              }
+              if (link.kind === 'feed') {
+                const key = `${runIndex}:feed:${link.url}`;
+                if (!isLinkCompact(item.id, runIndex, link)) return [<FeedWidget key={key} link={link}
+                  privateNote={!!original?.hidden}
+                  open={openFeedReader}
+                  collapse={!saving ? () => toggleLinkPreview(item.id, runIndex, link) : undefined} />];
+                if (focusedBlockId !== item.id || readOnly) return [];
+                return [<Pressable key={key} accessibilityRole="button"
+                  accessibilityLabel={t('Rozwiń kanał', 'Expand feed')}
+                  onPress={() => toggleLinkPreview(item.id, runIndex, link)}
+                  onLongPress={() => followLink(link)}
+                  style={[styles.row, { alignSelf: 'flex-start', marginTop: 3, borderRadius: 8, minHeight: 28,
+                    paddingHorizontal: 8, gap: 5, backgroundColor: c.tint }]}>
+                  <Icon name="expand-outline" size={13} color={c.accent} />
+                  <Txt style={{ fontSize: 12, color: c.accent }}>{linkLabel(link)}</Txt>
+                </Pressable>];
+              }
+              return [];
             }) : [];
+            const disclosure = item.type === 'text' && item.disclosure;
+            const closed = collapsed.has(item.id);
             return (
-              <>
-                <BlockRow
-                  block={item}
-                  index={index}
-                  isFirstText={index === firstTextIndex}
-                  isOnlyEmpty={isOnlyEmpty}
-                  readOnly={readOnly}
-                  syncGen={syncGens[item.id] ?? 0}
-                  highlighted={isHighlighted}
-                  selectedDateStart={isHighlighted ? highlightedDateOffset : undefined}
-                  ignoredDates={ignoredDates[item.id]}
-                  focused={focusedBlockId === item.id}
-                  variables={variableLines?.[index]}
-                  variableRawLine={rawVariableLines[index]}
-                  selectedVariable={isHighlighted ? selectedVariable : undefined}
-                  onVariable={openVariable}
-                  onLink={followLink}
-                  onToggleLinkPreview={toggleLinkPreview}
-                  isLinkCompact={isLinkCompact}
-                  onEditBlock={focusBlock}
-                  onFocusedDates={setFocusedDates}
-                  media={media}
-                  original={original}
-                  showStory={showStory}
-                  registerInput={registerInput}
-                  registerRow={registerRow}
-                  onFocusBlock={onFocusBlock}
-                  onSelectionChangeBlock={onSelectionChangeBlock}
-                  onChangeTextBlock={onChangeTextBlock}
-                  onSubmitBlock={onSubmitBlock}
-                  onBackspaceBlock={onBackspaceBlock}
-                  onToggleTaskBlock={readOnly ? () => { patch({ body: toggleTask(draft.body, index) }); } : onToggleTaskBlock}
-                  onGrowBlock={onGrowBlock}
-                  onRowLayout={highlight && targetLine === index && !jumped.current ? () => { jumpToHit(); jumped.current = true; } : undefined}
-                  onOpenDateReadOnly={undefined}
-                  onEditAlbum={handleEditAlbum}
-                  onBoard={openBoard}
-                  onCanvas={openCanvas}
-                  onRemoveMedia={removeMedia}
-                  onConvertAudioToText={handleConvertAudioToText}
-                  onSetAudioPolicy={handleSetAudioPolicy}
-                />
-                {previews.length > 0 && <View style={{ marginLeft: item.type === 'text' &&
-                  (item.kind === 'task' || item.kind === 'bullet') ? 28 : 0 }}>
-                  {previews}
-                </View>}
-              </>
+              <View style={[styles.row, { alignItems: 'flex-start', paddingLeft: Math.min(item.depth ?? 0, 7) * 22 }]}>
+                {disclosure && <Pressable accessibilityRole="button" accessibilityState={{ expanded: !closed }}
+                  accessibilityLabel={closed ? t('Rozwiń blok', 'Expand block') : t('Zwiń blok', 'Collapse block')}
+                  onPress={() => toggleDisclosure(item.id)}
+                  hitSlop={6} style={[styles.center, { width: 22, height: 28,
+                    marginTop: headingLevel(item) !== undefined && index > 0 ? 12 : 1 }]}>
+                  <Icon name={closed ? 'chevron-forward' : 'chevron-down'} size={14} color={c.dim} />
+                </Pressable>}
+                <View style={styles.grow}>
+                  <BlockRow
+                    block={item}
+                    index={index}
+                    isFirstText={index === firstTextIndex}
+                    isOnlyEmpty={isOnlyEmpty}
+                    readOnly={readOnly}
+                    syncGen={syncGens[item.id] ?? 0}
+                    highlighted={isHighlighted}
+                    selectedDateStart={isHighlighted ? highlightedDateOffset : undefined}
+                    ignoredDates={ignoredDates[item.id]}
+                    focused={focusedBlockId === item.id}
+                    variables={variableLines?.[index]}
+                    variableRawLine={rawVariableLines[index]}
+                    selectedVariable={isHighlighted ? selectedVariable : undefined}
+                    onVariable={openVariable}
+                    onLink={followLink}
+                    onToggleLinkPreview={toggleLinkPreview}
+                    isLinkCompact={isLinkCompact}
+                    onEditBlock={focusBlock}
+                    onFocusedDates={setFocusedDates}
+                    media={media}
+                    original={original}
+                    showStory={showStory}
+                    registerInput={registerInput}
+                    registerRow={registerRow}
+                    onFocusBlock={onFocusBlock}
+                    onSelectionChangeBlock={onSelectionChangeBlock}
+                    onChangeTextBlock={onChangeTextBlock}
+                    onSubmitBlock={onSubmitBlock}
+                    onBackspaceBlock={onBackspaceBlock}
+                    onToggleTaskBlock={readOnly ? () => { patch({ body: toggleTask(draft.body, index) }); } : onToggleTaskBlock}
+                    onGrowBlock={onGrowBlock}
+                    onRowLayout={highlight && targetLine === index && !jumped.current ? () => {
+                      jumpToHit();
+                      jumped.current = true;
+                    } : undefined}
+                    onOpenDateReadOnly={undefined}
+                    onEditAlbum={handleEditAlbum}
+                    onBoard={openBoard}
+                    onEditDeck={editDeck}
+                    onEditRoutine={editRoutine}
+                    onCheckRoutine={checkRoutine}
+                    onOpenTable={openTable}
+                    onEditForm={editForm}
+                    formSources={media?.kind === 'form' ? formSources : undefined}
+                    submitResponse={media?.kind === 'form' ? submitResponse : undefined}
+                    onEditTable={editTable}
+                    onChangeTable={changeTable}
+                    onCanvas={openCanvas}
+                    onRemoveMedia={removeMedia}
+                    onConvertAudioToText={handleConvertAudioToText}
+                    onSetAudioPolicy={handleSetAudioPolicy}
+                  />
+                  {previews.length > 0 && <View style={{ marginLeft: item.type === 'text' &&
+                    (item.kind === 'task' || (item.kind === 'bullet' && !item.disclosure)) ? 28 : 0 }}>
+                    {previews}
+                  </View>}
+                </View>
+              </View>
             );
           }}
           ListFooterComponent={
@@ -1720,17 +2207,30 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
               onPress={() => applyBlockStyle('task')}
             />
             <ToolbarToggle
-              active={activeBlock?.kind === 'bullet'}
+              active={activeBlock?.kind === 'bullet' && !activeBlock.disclosure}
               icon="list"
               label={t('Lista', 'Bullets')}
               onPress={() => applyBlockStyle('bullet')}
             />
             <ToolbarToggle
-              active={activeBlock?.kind === 'heading'}
-              label={t('Nagłówek', 'Heading')}
-              icon="text-h-two"
-              onPress={() => applyBlockStyle('heading')}
+              active={activeBlock?.kind === 'heading' && !activeBlock.disclosure && (activeBlock.level ?? 2) === 2}
+              label={t('Nagłówek 2', 'Heading 2')}
+              glyph="H2"
+              onPress={() => applyBlockStyle('heading', 2)}
             />
+            <ToolbarToggle
+              active={activeBlock?.kind === 'heading' && !activeBlock.disclosure && activeBlock.level === 3}
+              label={t('Nagłówek 3', 'Heading 3')}
+              glyph="H3"
+              onPress={() => applyBlockStyle('heading', 3)}
+            />
+            <ToolbarToggle active={!!activeBlock?.disclosure} icon="chevron-forward"
+              label={t('Zmień typ na zwijany lub zwykły', 'Convert between toggle and regular block')}
+              onPress={() => applyBlockStyle('disclosure')} />
+            <ToolbarToggle active={false} icon="arrow-forward-outline"
+              label={t('Zwiększ wcięcie', 'Indent block')} onPress={() => changeIndent(false)} />
+            <ToolbarToggle active={false} icon="arrow-back-outline"
+              label={t('Zmniejsz wcięcie', 'Outdent block')} onPress={() => changeIndent(true)} />
             <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line, marginHorizontal: 2 }} />
             <ToolbarToggle
               active={!!activeMarks.bold}
@@ -1801,8 +2301,6 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
           <ToolbarToggle active={!!linkTarget} icon="link-outline" label={t('Wstaw link', 'Insert link')} onPress={openLinkSearch} />
           <ToolbarToggle active={insertOpen} icon="add" label={t('Wstaw', 'Insert')}
             onPress={() => setInsertOpen(value => !value)} />
-          <Button icon="chatbox-ellipses-outline" quiet label={t('Dyktuj', 'Dictate')}
-            style={{ paddingHorizontal: 12, borderRadius: 22 }} onPress={voiceCapture.startDictation} />
           <Button icon="mic-outline" label={t('Nagraj', 'Record')}
             style={{ paddingHorizontal: 15, borderRadius: 22 }} onPress={voiceCapture.startVoice} />
         </View>}
@@ -1810,7 +2308,8 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       {!book.readOnly && voiceCapture.overlay}
 
       {book.readOnly && <Txt muted style={{ textAlign: 'center', padding: 12 }}>{t('Tylko odczyt', 'Read only')}</Txt>}
-      {linkTarget && <Search data={{ books: [book], notes }} book={book} destinations={{ draft, pick: pickLink }} close={closeLinkSearch} />}
+      {linkTarget && <Search data={{ books: [book], notes }} book={book}
+        destinations={{ draft, pick: pickLink, create: createSubnote, creating: saving }} close={closeLinkSearch} />}
       {tool?.type === 'variablePicker' && <VariablePicker book={book.name} values={variableView?.values} insert={applyPickedVariable} close={closeVariablePicker} />}
       {tool?.type === 'variable' && <VariableHistory view={variableView} names={tool.names} jump={jumpVariable} close={closeTool} />}
       {tool?.type === 'date' && <DateSheet value={tool.tag} allowRemove={!!tool.tag} apply={applyDate} close={closeTool} />}
@@ -1839,22 +2338,48 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
         </Sheet>
       )}
     </Layer>
+      {routineEdit && !readOnly && <RoutineForm routine={readRoutine(routineMedia)} save={saveRoutine}
+        close={() => setRoutineEdit(undefined)} />}
+      {deckEdit && deckMedia && !readOnly && <FlashcardEditor
+        key={`${deckEdit.id}:${deckEdit.edit.kind}:${deckEdit.edit.card ?? ''}`}
+        media={deckMedia} edit={deckEdit.edit} update={(apply, title) => changeDeck(deckEdit.id, apply, title)}
+        choose={edit => setDeckEdit({ id: deckEdit.id, edit })} close={() => setDeckEdit(undefined)}
+        remove={() => removeMedia(deckMedia)} />}
+      {fullTableMedia && <Layer keyboard={!tableEdit}>
+        <View style={[styles.grow, { paddingHorizontal: 12, paddingBottom: 16, gap: 8 }]}>
+          <View style={[styles.row, { minHeight: 52 }]}>
+            <Action icon="chevron-back" label={t('Wróć do notatki', 'Back to note')} onPress={() => setFullTable(undefined)} />
+            <Txt style={styles.heading}>{t('Tabela', 'Table')}</Txt>
+          </View>
+          <NoteTable key={fullTableMedia.id} media={fullTableMedia} expanded
+            edit={readOnly ? undefined : edit => editTable(fullTableMedia.id, edit)}
+            update={readOnly ? undefined : (apply, title) => changeTable(fullTableMedia.id, apply, title)} />
+        </View>
+      </Layer>}
+      {formMedia && readForm(formMedia) && !readOnly && <FormEditor media={formMedia} sources={formSources}
+        close={() => setFormEdit(undefined)} save={saveForm} remove={() => { setFormEdit(undefined); removeMedia(formMedia); }} />}
+      {tableEdit && tableMedia && !readOnly && <TableEditor key={tableEdit.id} media={tableMedia} edit={tableEdit.edit}
+        update={(apply, title) => changeTable(tableEdit.id, apply, title)} close={() => setTableEdit(undefined)} />}
       {boardMedia && <Kanban board={readBoard(boardMedia)} title={draft.title} media={draft.media} readOnly={readOnly}
         close={() => setBoardId(undefined)} update={updateBoard} choices={boardChoices} openHeading={followLink}
         openCanvas={(card, media) => openCanvas(media, card)} remove={removeBoard} />}
       {tool?.type === 'canvas' && <Canvas key={tool.media?.id ?? tool.card ?? 'new'} media={tool.media}
         scene={tool.scene} close={closeTool} save={saveCanvas} />}
+      {reader && <FeedReader key={`${reader.feed.title}:${reader.item.id}`} feed={reader.feed} item={reader.item}
+        privateNote={reader.privateNote} close={() => setReader(undefined)} />}
     </>
   );
 }
 
 function ToolbarToggle({
   icon,
+  glyph,
   label,
   active,
   onPress,
 }: {
-  icon: Parameters<typeof Icon>[0]['name'];
+  icon?: IconName;
+  glyph?: string;
   label: string;
   active: boolean;
   onPress: () => void;
@@ -1876,7 +2401,8 @@ function ToolbarToggle({
           opacity: pressed ? 0.55 : 1,
         },
       ]}>
-      <Icon name={icon} color={active ? c.accent : c.ink} size={20} />
+      {icon ? <Icon name={icon} color={active ? c.accent : c.ink} size={20} />
+        : <Txt style={{ fontSize: 14, fontWeight: '600', color: active ? c.accent : c.ink }}>{glyph}</Txt>}
     </Pressable>
   );
 }

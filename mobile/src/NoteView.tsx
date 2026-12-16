@@ -1,22 +1,23 @@
-import { faviconUrl, linkLabel, type NoteLink, type WebLink } from './noteLinks';
+import { faviconUrl, linkLabel, resolvePosition, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
 import { LinearGradient } from 'expo-linear-gradient';
-import { memo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { Image, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { formatDate, today, type Tag } from './dates';
 import { MediaBlock, type ShowStory } from './Media';
-import type { AudioPolicy, Book, Media, Note } from './model';
+import type { AudioPolicy, Book, Draft, Media, Note } from './model';
 import { parseBlockLine, projectBlock, withoutLinkLabels } from './richText';
-import { mediaPattern, type Range } from './text';
+import { mediaPattern, snippet, type Range } from './text';
 import { socialPreviewSource } from './socialPreviews';
 import { extractTimesForDateRanges, splitTextByTimeMatches } from './timeNlp';
-import { InlineVariable, variableChipContent, variableChipExtraWidth, variableChipHeight, variableChipText, variableChipValue } from './VariableView';
+import { InlineVariable, variableChipArrow, variableChipContent, variableChipExtraWidth, variableChipHeight, variableChipOperation, variableChipText, variableChipValue } from './VariableView';
 import { projectVariables, type VariableChip } from './variables';
 import { Action, Icon, Txt, styles, noteTypeface, useUI } from './ui';
 
-export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, variables, variableRawLine, selectedVariable, onVariable, onLink, onExpandLink, isLinkCompact }: {
+export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, variables, variableRawLine, selectedVariable, onVariable, onLink, onExpandLink, onResizeNoteLink, isLinkCompact }: {
   onLink?: (link: NoteLink) => void;
-  onExpandLink?: (run: number, link: WebLink) => void;
-  isLinkCompact?: (run: number, link: WebLink) => boolean;
+  onExpandLink?: (run: number, link: WebLink | FeedLink) => void;
+  onResizeNoteLink?: (run: number, link: PositionLink) => void;
+  isLinkCompact?: (run: number, link: WebLink | FeedLink) => boolean;
   variables?: VariableChip[]; variableRawLine?: string; selectedVariable?: number; onVariable?: (names: string[]) => void;
   line: string; press?: () => void; toggle?: () => void; onDate?: (tag: Tag, range: Range) => void; compact?: boolean; selectedTag?: number;
 }) {
@@ -26,7 +27,7 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, v
   const [dateWidths, setDateWidths] = useState<Record<string, number>>({});
   const parsed = parseBlockLine(line, 'p');
   if (parsed.type !== 'text') return null;
-  const { kind, checked, runs } = parsed;
+  const { kind, checked, level, runs } = parsed;
   const done = kind === 'task' && !!checked;
   const heading = kind === 'heading';
   const projection = projectBlock(runs, language);
@@ -45,22 +46,23 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, v
   }));
   const dateText = { fontSize: 14.5, letterSpacing: -0.22, includeFontPadding: false, ...noteTypeface('600') };
   const chipKey = (chip: VariableChip) => {
-    const { name, result } = variableChipContent(chip);
-    return JSON.stringify([fontScale, width, name, result]);
+    const { name, result, operation } = variableChipContent(chip);
+    return JSON.stringify([fontScale, width, name, result, operation]);
   };
   const webSamples = new Map(spans.flatMap(span => {
     const link = span.link;
-    if (!link || !('kind' in link) || link.kind !== 'web') return [];
+    if (!link || !('kind' in link) || (link.kind !== 'web' && link.kind !== 'feed')) return [];
     const key = `link:${fontScale}:${width}:${linkLabel(link)}`;
     return [[key, link] as const];
   }));
   const chipSamples = new Map(chips.filter(chip => !chip.occurrences?.length).map(chip => [chipKey(chip), chip]));
-  return <View style={[styles.row, { alignItems: 'flex-start', gap: kind === 'task' ? 10 : 6 }]}>
+  return <View style={[styles.row, { alignItems: 'flex-start', gap: kind === 'task' ? 10 : 6,
+    paddingLeft: compact ? Math.min(parsed.depth ?? 0, 7) * 22 : 0 }]}>
     {kind === 'task' ? <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: done, disabled: !toggle }}
       accessibilityLabel={text || t('Zadanie', 'Task')} onPress={toggle ?? press} hitSlop={4}
       style={[styles.center, { marginTop: 4, width: 20, height: 20, borderRadius: 10, borderWidth: 1.5, borderColor: done ? c.accent : `${c.dim}88`, backgroundColor: done ? c.accent : undefined }]}>
       {done && <Icon name="checkmark" size={14} color={c.paper} />}
-    </Pressable> : kind === 'bullet' ? <Txt muted style={{ lineHeight: 27, fontSize: 13, width: 18, textAlign: 'center' }}>•</Txt> : null}
+    </Pressable> : parsed.disclosure && compact ? <Icon name="chevron-down" size={12} color={c.dim} /> : kind === 'bullet' && !parsed.disclosure ? <Txt muted style={{ lineHeight: 27, fontSize: 13, width: 18, textAlign: 'center' }}>•</Txt> : null}
     <Pressable style={styles.grow} onPress={press} disabled={!press} onLayout={dates.size || chips.length || webSamples.size ? e => setWidth(e.nativeEvent.layout.width) : undefined}>
       {Array.from(new Set(dates.values())).map(label => {
         const key = `${fontScale}:${width}:${label}`;
@@ -85,18 +87,18 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, v
         </View>)}
       {Array.from(chipSamples, ([key, chip]) => {
         if (dateWidths[key] !== undefined) return null;
-        const { name, result } = variableChipContent(chip);
+        const { name, result, operation } = variableChipContent(chip);
         return <View key={key} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
           style={{ ...StyleSheet.absoluteFillObject, opacity: 0, alignItems: 'flex-start' }}>
           <Text style={variableChipText} onTextLayout={e => {
             const lines = e.nativeEvent.lines;
-            const measured = lines.length === 1 ? Math.ceil(lines[0].width) + variableChipExtraWidth : 0;
+            const measured = lines.length === 1 ? Math.ceil(lines[0].width) + variableChipExtraWidth(chip) : 0;
             setDateWidths(previous => previous[key] === measured ? previous : { ...previous, [key]: measured });
-          }}>{name}<Text style={variableChipValue}>{result}</Text></Text>
+          }}>{name}{operation && <><Text style={variableChipOperation}>{operation}</Text><Text style={variableChipArrow}>→</Text></>}<Text style={variableChipValue}>{result}</Text></Text>
         </View>;
       })}
       <Txt style={{
-        fontSize: heading ? (compact ? 20 : 21) : 17,
+        fontSize: heading ? (compact ? (level === 1 ? 22 : level === 3 ? 18 : 20) : (level === 1 ? 23 : level === 3 ? 19 : 21)) : 17,
         lineHeight: heading ? 29 : 27,
         ...noteTypeface(heading ? '700' : '400'),
         letterSpacing: heading ? -0.65 : -0.25,
@@ -109,17 +111,29 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, v
           if (span.link) {
             const link = span.link;
             const pillWidth = dateWidths[`link:${fontScale}:${width}:${linkLabel(link)}`];
-            const expand = 'kind' in link && link.kind === 'web' && onExpandLink &&
-              (isLinkCompact?.(span.runIndex, link) ?? link.compact) && socialPreviewSource(link)
-              ? () => onExpandLink(span.runIndex, link) : undefined;
-            if ('kind' in link && link.kind === 'web' && pillWidth && pillWidth <= width) {
-              return <WebChip key={key} link={link} width={pillWidth} height={Math.ceil(21 * fontScale)}
+            const linkKind = 'kind' in link ? link.kind : undefined;
+            const expandable = linkKind === 'feed' ||
+              (linkKind === 'web' && !!socialPreviewSource(link as WebLink));
+            const expand = linkKind && (linkKind === 'web' || linkKind === 'feed') && onExpandLink &&
+              (isLinkCompact?.(span.runIndex, link as WebLink | FeedLink) ?? (link as WebLink | FeedLink).compact) && expandable
+              ? () => onExpandLink(span.runIndex, link as WebLink | FeedLink) : undefined;
+            const resize = 'kind' in link && link.kind === 'position' && onResizeNoteLink
+              ? () => onResizeNoteLink(span.runIndex, link) : undefined;
+            if ((linkKind === 'web' || linkKind === 'feed') && pillWidth && pillWidth <= width) {
+              return <WebChip key={key} link={link as WebLink | FeedLink} width={pillWidth} height={Math.ceil(21 * fontScale)}
                 labelStyle={dateText} open={onLink} expand={expand} />;
             }
             return <Text key={key} accessibilityRole={expand ? 'button' : onLink ? 'link' : undefined}
-              accessibilityHint={expand ? t('Rozwiń podgląd', 'Expand preview') : undefined}
+              accessibilityHint={expand ? t('Rozwiń podgląd', 'Expand preview')
+                : resize ? t('Przytrzymaj, aby zmienić widok linku', 'Hold to change link display') : undefined}
+              accessibilityActions={resize ? [{ name: 'resize', label: t('Zmień widok linku', 'Change link display') }] : undefined}
+              onAccessibilityAction={resize ? event => { if (event.nativeEvent.actionName === 'resize') resize(); } : undefined}
               onPress={expand || onLink ? event => { event.stopPropagation(); if (expand) expand(); else onLink?.(link); } : undefined}
-              onLongPress={expand && onLink ? event => { event.stopPropagation(); onLink(link); } : undefined}
+              onLongPress={resize || expand && onLink ? event => {
+                event.stopPropagation();
+                if (resize) resize();
+                else onLink?.(link);
+              } : undefined}
               style={[dateText, { backgroundColor: c.tint, color: c.accent }]}>{span.text}</Text>;
           }
           const label = dates.get(span.start);
@@ -166,8 +180,45 @@ export function Paragraph({ line, press, toggle, onDate, compact, selectedTag, v
   </View>;
 }
 
+export function NotePreviewCard({ link, target, open, collapse }: {
+  link: PositionLink; target?: Draft; open?: () => void; collapse?: () => void;
+}) {
+  const { c, t, language } = useUI();
+  const excerpt = useMemo(() => {
+    if (!target) return '';
+    const start = Math.max(0, resolvePosition(link, target.body) - 1);
+    return target.body.split('\n', start + 32).slice(start).flatMap(raw => {
+      const id = mediaPattern.exec(raw)?.[1];
+      if (!id) return snippet(raw.slice(0, 1024), language) || [];
+      const media = target.media.find(item => item.id === id);
+      return media ? media.title.trim() || t('Załącznik', 'Attachment') : [];
+    }).slice(0, 3).join('\n');
+  }, [target, link, language, t]);
+  const title = target ? target.title.trim() || t('Bez tytułu', 'Untitled') : link.label;
+  return <View style={{ marginTop: 4, marginBottom: 8, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth,
+    borderColor: c.line, overflow: 'hidden' }}>
+    <Pressable accessibilityRole={open ? 'link' : undefined} onPress={open} style={({ pressed }) => ({
+      padding: 11, gap: 7, backgroundColor: pressed ? c.tint : c.wash,
+    })}>
+      <View style={[styles.row, { gap: 8, paddingRight: collapse ? 36 : 0 }]}>
+        <View style={[styles.center, { width: 31, height: 31, borderRadius: 8, backgroundColor: c.tint }]}>
+          {target?.emoji ? <Txt style={{ fontSize: 17, includeFontPadding: false }}>{target.emoji}</Txt>
+            : <Icon name="document-text-outline" size={16} color={c.accent} />}
+        </View>
+        <Txt numberOfLines={1} style={[styles.grow, { fontSize: 15, fontWeight: '700' }]}>{title}</Txt>
+        {!!open && <Icon name="open-outline" size={15} color={c.dim} />}
+      </View>
+      <Txt muted numberOfLines={3} style={{ fontSize: 13, lineHeight: 19 }}>
+        {target ? excerpt || t('Pusta notatka', 'Empty note') : t('Podgląd niedostępny', 'Preview unavailable')}
+      </Txt>
+    </Pressable>
+    {collapse && <Action icon="contract-outline" label={t('Zwiń do pigułki', 'Collapse to pill')} size={16}
+      onPress={collapse} color={c.dim} style={{ position: 'absolute', top: 5, right: 4, width: 42, height: 42 }} />}
+  </View>;
+}
+
 function WebChip({ link, width, height, labelStyle, open, expand }: {
-  link: WebLink; width: number; height: number; labelStyle: React.ComponentProps<typeof Text>['style'];
+  link: WebLink | FeedLink; width: number; height: number; labelStyle: React.ComponentProps<typeof Text>['style'];
   open?: (link: NoteLink) => void;
   expand?: () => void;
 }) {
@@ -189,7 +240,7 @@ function WebChip({ link, width, height, labelStyle, open, expand }: {
   </Pressable>;
 }
 
-export const Preview = memo(function Preview({ note, book, first, showBook, open, menu, toggle, showStory, onConvertAudioToText, onSetAudioPolicy, variables, onVariable }: {
+export const Preview = memo(function Preview({ note, book, first, showBook, open, menu, toggle, showStory, onConvertAudioToText, onSetAudioPolicy, variables, onVariable, linkedNotes, openLinkedNote }: {
   note: Note;
   variables?: Record<number, VariableChip[]>;
   onVariable?: (names: string[]) => void;
@@ -200,7 +251,9 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
   menu: () => void;
   toggle: (line: number) => void;
   showStory: ShowStory;
-  onConvertAudioToText?: (media: Media) => void;
+  linkedNotes: ReadonlyMap<string, Note>;
+  openLinkedNote: (note: Note, line: number) => void;
+  onConvertAudioToText?: (media: Media, plain?: boolean) => void;
   onSetAudioPolicy?: (media: Media, policy: AudioPolicy | null) => void;
 }) {
   const { c, t } = useUI();
@@ -230,6 +283,7 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
         {lines.slice(0, 12).map((line, i) => {
           const mediaId = mediaPattern.exec(line)?.[1];
           const media = mediaId && note.media.find(m => m.id === mediaId);
+          const block = !media && line.includes('-card|') ? parseBlockLine(line, 'card') : undefined;
           return media
             ? <View key={`${media.id}:${i}`} style={{ marginVertical: 10 }}><MediaBlock
                 compact
@@ -238,10 +292,21 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
                 showStory={showStory}
                 note={note}
                 writable={!book.readOnly}
-                onConvertAudioToText={!book.readOnly && onConvertAudioToText ? () => onConvertAudioToText(media) : undefined}
+                onConvertAudioToText={!book.readOnly && onConvertAudioToText ? plain => onConvertAudioToText(media, plain) : undefined}
                 onSetAudioPolicy={!book.readOnly && onSetAudioPolicy ? policy => onSetAudioPolicy(media, policy) : undefined}
               /></View>
-            : <Paragraph compact key={i} line={line} variables={variables?.[i]} onVariable={onVariable} press={open} toggle={book.readOnly ? undefined : () => toggle(i)} />;
+            : <View key={i}>
+                <Paragraph compact line={line} variables={variables?.[i]} onVariable={onVariable} press={open}
+                  toggle={book.readOnly ? undefined : () => toggle(i)} />
+                {block?.type === 'text' && block.runs.map((run, index) => {
+                  if (run.type !== 'link' || !('kind' in run.link) || run.link.kind !== 'position' || !run.link.preview) return null;
+                  const link = run.link;
+                  const linked = link.noteId ? linkedNotes.get(link.noteId) : note;
+                  const target = linked?.bookId === note.bookId && (!linked.hidden || note.hidden) ? linked : undefined;
+                  return <NotePreviewCard key={index} target={target} link={link}
+                    open={target ? () => openLinkedNote(target, resolvePosition(link, target.body)) : undefined} />;
+                })}
+              </View>;
         })}
       </View>
       {overflow && <LinearGradient pointerEvents="none" colors={[`${c.paper}00`, c.paper]}
@@ -252,4 +317,6 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
       <Icon name="chevron-forward" color={c.dim} size={12} />
     </Pressable>
   </View>;
-}, (prev, next) => prev.note === next.note && prev.book === next.book && prev.first === next.first && prev.showBook === next.showBook && prev.variables === next.variables);
+}, (prev, next) => prev.note === next.note && prev.book === next.book && prev.first === next.first &&
+  prev.showBook === next.showBook && prev.variables === next.variables &&
+  (!next.note.body.includes('-card|') || prev.linkedNotes === next.linkedNotes));

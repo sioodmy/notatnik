@@ -1,5 +1,5 @@
 use super::*;
-use crate::rich_doc::{DateEditTarget, DateTag, Run, parse_inline_runs};
+use crate::rich_doc::{Block, DateEditTarget, DateTag, Run, parse_block_line};
 use chrono::{Days, Months, Weekday};
 
 const MONTHS_PL_GENITIVE: [&str; 12] = [
@@ -555,7 +555,7 @@ impl Notebook {
             )
     }
 
-    fn format_agenda_heading(&self, date: NaiveDate) -> String {
+    pub(crate) fn format_agenda_heading(&self, date: NaiveDate) -> String {
         if self.db.settings.language == "en" {
             let weekday = match date.weekday() {
                 Weekday::Mon => "Monday",
@@ -605,14 +605,10 @@ impl Notebook {
 
     fn agenda_snippet(&self, raw_line: &str, c: Colors) -> StyledText {
         let lang = &self.db.settings.language;
-        let stripped = raw_line
-            .strip_prefix("- [x] ")
-            .or_else(|| raw_line.strip_prefix("- [X] "))
-            .or_else(|| raw_line.strip_prefix("- [ ] "))
-            .or_else(|| raw_line.strip_prefix("- "))
-            .or_else(|| raw_line.strip_prefix("## "))
-            .unwrap_or(raw_line);
-        let runs = parse_inline_runs(stripped);
+        let runs = match parse_block_line(raw_line) {
+            Block::Text { runs, .. } => runs,
+            Block::Media { .. } => Vec::new(),
+        };
         let mut plain = String::new();
         let mut date_ranges: Vec<Range<usize>> = Vec::new();
         let mut highlights = Vec::new();

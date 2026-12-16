@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { FlatList, Pressable, StyleSheet, View } from 'react-native';
+import { FlatList, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { advance, formatDate, monthDays, nextDates, today, type Rhythm, type Tag, type Unit } from './dates';
 import { execute } from './native';
 import type { Note, Occurrence } from './model';
@@ -7,7 +7,7 @@ import { polishCountForm, snippet } from './text';
 import { extractTimesSkipping, splitTextByTimeMatches } from './timeNlp';
 import { Action, Button, Field, Icon, Segments, Sheet, Txt, dockClearance, pageInset, styles, useUI } from './ui';
 
-function Grid({ selected, visibleDay = selected, choose, browse = choose, marks }: {
+export function Grid({ selected, visibleDay = selected, choose, browse = choose, marks }: {
   selected: string; visibleDay?: string; choose: (date: string) => void; browse?: (date: string) => void; marks?: Set<string>;
 }) {
   const { t, language, c } = useUI();
@@ -58,8 +58,9 @@ const presets: [Rhythm | undefined, Rhythm][] = [
   [{ every: 2, unit: 'w' }, { every: 1, unit: 'm' }],
 ];
 
-export function DateSheet({ value, allowRemove = !!value, apply, close }: {
+export function DateSheet({ value, allowRemove = !!value, apply, close, title, recurrence = true }: {
   value?: Tag; allowRemove?: boolean; apply: (tag?: Tag) => void; close: () => void;
+  title?: string; recurrence?: boolean;
 }) {
   const { c, t, language } = useUI();
   const [date, setDate] = useState(value?.date ?? today());
@@ -88,7 +89,7 @@ export function DateSheet({ value, allowRemove = !!value, apply, close }: {
     return t(`Co ${r.every} ${words[r.unit]}`, `Every ${r.every} ${english}`);
   };
   const upcoming = showRepeat && rhythm ? nextDates(date, rhythm, today()) : [];
-  return <Sheet title={showRepeat ? formatDate(date, language, { day: 'numeric', month: 'long', year: 'numeric' }) : t('Data w tekście', 'Inline date')}
+  return <Sheet title={showRepeat ? formatDate(date, language, { day: 'numeric', month: 'long', year: 'numeric' }) : title ?? t('Data w tekście', 'Inline date')}
     back={showRepeat ? returnToDate : undefined} close={close}
     footer={<View style={[styles.row, { gap: 4, paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line }]}>
       <Button quiet={showRepeat} label={showRepeat ? t('Zmień datę', 'Change date') : t('Dzisiaj', 'Today')}
@@ -99,13 +100,13 @@ export function DateSheet({ value, allowRemove = !!value, apply, close }: {
     </View>}>
     {!showRepeat ? <>
       <Grid selected={date} visibleDay={visibleDay} choose={choose} browse={setVisibleDay} />
-      <Pressable accessibilityRole="button" onPress={() => setShowRepeat(true)}
+      {recurrence && <Pressable accessibilityRole="button" onPress={() => setShowRepeat(true)}
         style={[styles.row, { minHeight: 44, gap: 8, paddingTop: 5, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.line }]}>
         <Icon name="sync-outline" size={18} color={c.dim} />
         <Txt style={styles.grow}>{t('Powtarzaj', 'Repeat')}</Txt>
         <Txt style={{ color: c.accent, fontSize: 14 }}>{describe(rhythm)}</Txt>
         <Icon name="chevron-forward" size={14} color={c.dim} />
-      </Pressable>
+      </Pressable>}
     </> : <>
       <View style={[styles.row, { gap: 8, marginBottom: 4 }]}>
         <Icon name="sync-outline" size={22} color={c.accent} />
@@ -157,7 +158,9 @@ export function DateSheet({ value, allowRemove = !!value, apply, close }: {
   </Sheet>;
 }
 
-export function Calendar({ notes, open }: { notes: Note[]; open: (note: Note, line: number, column: number) => void }) {
+export function Calendar({ notes, open, expanded, split }: {
+  notes: Note[]; open: (note: Note, line: number, column: number) => void; expanded: boolean; split: boolean;
+}) {
   const { c, language, t } = useUI();
   const [date, setDate] = useState(today);
   const month = date.slice(0, 7);
@@ -177,16 +180,24 @@ export function Calendar({ notes, open }: { notes: Note[]; open: (note: Note, li
     const visible = events.filter(e => byId.has(e.id) && e.date.startsWith(month));
     return [...visible.filter(e => e.date === date), ...visible.filter(e => e.date !== date)];
   }, [byId, month, date, events]);
-  return <FlatList contentContainerStyle={{ paddingHorizontal: pageInset, paddingTop: 8, paddingBottom: dockClearance }}
-    data={error ? [] : agenda} keyExtractor={(e, i) => `${e.date}:${e.id}:${e.line}:${i}`}
-    ListHeaderComponent={<>
-      <Grid selected={date} choose={setDate} marks={new Set(agenda.map(e => e.date))} />
-      {error ? <Button label={t('Nie wczytano. Ponów', 'Could not load. Retry')} onPress={() => setRetry(n => n + 1)} /> : <>
-        <Txt style={[styles.heading, { marginTop: 26, paddingTop: 22, marginBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: c.line }]}>{formatDate(date, language, { weekday: 'long', day: 'numeric', month: 'long' })}</Txt>
-        {agenda[0]?.date !== date && <Txt muted>{t('Nie ma wpisów na ten dzień.', 'No entries for this day.')}</Txt>}
+  const monthGrid = <Grid selected={date} choose={setDate} marks={new Set(agenda.map(e => e.date))} />;
+  return <View style={[styles.grow, split && calendarStyles.split]}>
+    {split && <ScrollView style={calendarStyles.month} contentContainerStyle={calendarStyles.monthContent}>
+      {monthGrid}
+    </ScrollView>}
+    <FlatList style={[styles.grow, split && { borderLeftWidth: StyleSheet.hairlineWidth, borderColor: c.line }]}
+      contentContainerStyle={{ paddingHorizontal: pageInset, paddingTop: split ? 18 : 8, paddingBottom: expanded ? 28 : dockClearance }}
+      data={error ? [] : agenda} keyExtractor={(e, i) => `${e.date}:${e.id}:${e.line}:${i}`}
+      ListHeaderComponent={<>
+        {!split && monthGrid}
+        {error ? <Button label={t('Nie wczytano. Ponów', 'Could not load. Retry')} onPress={() => setRetry(n => n + 1)} /> : <>
+          <Txt accessibilityRole="header" style={[styles.heading, { marginBottom: 8 }, !split && {
+            marginTop: 26, paddingTop: 22, borderTopWidth: StyleSheet.hairlineWidth, borderColor: c.line,
+          }]}>{formatDate(date, language, { weekday: 'long', day: 'numeric', month: 'long' })}</Txt>
+          {agenda[0]?.date !== date && <Txt muted>{t('Nie ma wpisów na ten dzień.', 'No entries for this day.')}</Txt>}
+        </>}
       </>}
-    </>}
-    renderItem={({ item: e, index: i }) => {
+      renderItem={({ item: e, index: i }) => {
         const note = byId.get(e.id)!;
         return <View>
           {e.date !== date && e.date !== agenda[i - 1]?.date &&
@@ -213,5 +224,12 @@ export function Calendar({ notes, open }: { notes: Note[]; open: (note: Note, li
             })()}
           </Pressable>
         </View>;
-    }} />;
+      }} />
+  </View>;
 }
+
+const calendarStyles = StyleSheet.create({
+  split: { flexDirection: 'row' },
+  month: { flex: 1, maxWidth: 470 },
+  monthContent: { paddingHorizontal: pageInset, paddingTop: 12, paddingBottom: 28 },
+});

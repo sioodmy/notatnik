@@ -883,17 +883,21 @@ pub fn lasso_capture_strokes(elements: &[SheetElement], lasso_pts: &[PointF]) ->
         if !b.intersects(lasso_box) {
             continue;
         }
-        let pts = element_scene_points(el);
-        if pts.is_empty() {
+        let count = el.points.len();
+        if count == 0 {
             continue;
         }
-        let inside_count = pts
-            .iter()
-            .filter(|&&p| point_in_polygon(p, lasso_pts))
-            .count();
         let centroid_inside = point_in_polygon(PointF::new(b.cx(), b.cy()), lasso_pts);
-        let ratio = inside_count as f32 / pts.len() as f32;
-        if ratio >= 0.35 || centroid_inside {
+        let mut inside = 0;
+        let mut enough_points = || {
+            scene_points(el).any(|point| {
+                if point_in_polygon(point, lasso_pts) {
+                    inside += 1;
+                }
+                inside as f32 / count as f32 >= 0.35
+            })
+        };
+        if centroid_inside || enough_points() {
             captured.push(el.id.clone());
             captured_set.insert(el.id.clone());
             captured_bounds = Some(match captured_bounds {

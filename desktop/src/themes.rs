@@ -26,9 +26,18 @@ impl From<&Palette> for Colors {
     }
 }
 
+impl Global for Colors {}
+
+pub fn active(cx: &App) -> Colors {
+    cx.try_global::<Colors>()
+        .copied()
+        .unwrap_or_else(|| selected("light").1.into())
+}
+
 pub fn apply(id: &str, window: &mut Window, cx: &mut App) {
     let (_, palette, dark) = selected(id);
     let c = Colors::from(palette);
+    cx.set_global(c);
     let font_family = Theme::global(cx).font_family.clone();
     if Theme::global(cx).is_dark() != dark {
         Theme::change(

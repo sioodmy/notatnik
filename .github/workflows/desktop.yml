@@ -7,11 +7,19 @@ on:
     paths:
       - 'desktop/**'
       - 'core/**'
+      - 'assets/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'shell.nix'
       - '.github/workflows/desktop.yml'
   pull_request:
     paths:
       - 'desktop/**'
       - 'core/**'
+      - 'assets/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'shell.nix'
       - '.github/workflows/desktop.yml'
 
 permissions:
@@ -30,6 +38,18 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  nix:
+    name: Nix package · Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - run: nix flake check --no-build
+        working-directory: .
+      - run: nix build --cores 2 -L
+        working-directory: .
+
   build:
     name: Native · ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
@@ -43,7 +63,7 @@ jobs:
             file: sputnik-desktop.tar.gz
           - os: windows-2025
             platform: windows-x86_64
-            file: sputnik-desktop.zip
+            file: sputnik-desktop-setup.exe
     steps:
       - uses: actions/checkout@v6
       - name: Install Wayland, X11, fonts and audio development libraries
@@ -66,8 +86,20 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt
       - if: runner.os == 'Linux'
         run: cargo +stable fmt --check
+      - name: Link the Windows C runtime statically
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "CARGO_BUILD_TARGET=x86_64-pc-windows-msvc" >> $env:GITHUB_ENV
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static" >> $env:GITHUB_ENV
       - run: cargo +stable build --release --locked
       - run: cargo +stable test --release --locked
+      - name: Stage Windows executables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force target/release | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/sputnik-*.exe target/release/
       - name: Save and reopen a note in GPUI
         if: runner.os == 'Linux'
         run: xvfb-run -a bash tests/smoke-linux.sh target/release/sputnik-desktop
@@ -81,12 +113,20 @@ jobs:
       - name: Include font licenses
         run: |
           python -c "import pathlib, shutil; [shutil.copy2(p, 'target/release/licenses') for p in pathlib.Path('assets/fonts').glob('*-LICENSE.txt')]"
-      - name: Archive Windows application
+      - name: Build Windows installer
         if: runner.os == 'Windows'
-        run: Compress-Archive -Path target/release/sputnik-desktop.exe,target/release/sheet,target/release/licenses -DestinationPath sputnik-desktop.zip
+        shell: pwsh
+        run: |
+          choco install innosetup --version=6.7.1 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:ChocolateyInstall/bin/ISCC.exe" "/DBuildNumber=$env:GITHUB_RUN_NUMBER" packaging/sputnik.iss
+      - name: Install, upgrade and uninstall Sputnik
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/smoke-installer.ps1 sputnik-desktop-setup.exe
       - name: Preserve Linux executable permissions
         if: runner.os == 'Linux'
-        run: tar -czf sputnik-desktop.tar.gz -C target/release sputnik-desktop sheet licenses
+        run: tar -czf sputnik-desktop.tar.gz -C target/release sputnik-desktop sputnik-sync sheet licenses
       - uses: actions/upload-artifact@v6
         with:
           name: sputnik-${{ matrix.platform }}
@@ -121,19 +161,19 @@ jobs:
           RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          sha256sum release/*.tar.gz release/*.zip > release/SHA256SUMS.txt
+          sha256sum release/*.tar.gz release/*.exe > release/SHA256SUMS.txt
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          Linux and Windows desktop builds with the native Rust/GPUI app and bundled sheet/OCR helpers.
+          Linux and Windows desktop builds with the Sputnik background sync service and bundled sheet/OCR helpers.
 
           Commit $RELEASE_SHA
 
-          Windows: download sputnik-desktop.zip, extract the whole archive and run sputnik-desktop.exe (keep the sheet folder and licenses next to the executable).
+          Windows: run sputnik-desktop-setup.exe. It installs Sputnik and starts per-user background sync at sign-in.
           Linux: download sputnik-desktop.tar.gz, extract it and run sputnik-desktop.
           EOF
           if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" release/*.tar.gz release/*.zip release/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" release/*.tar.gz release/*.exe release/SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" release/*.tar.gz release/*.zip release/SHA256SUMS.txt \
+            gh release create "$TAG" release/*.tar.gz release/*.exe release/SHA256SUMS.txt \
               --target "$RELEASE_SHA" --title "Sputnik desktop build $BUILD_NUMBER" \
               --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease
           fi

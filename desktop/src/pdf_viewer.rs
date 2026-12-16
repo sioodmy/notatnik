@@ -36,13 +36,13 @@ pub struct PageKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct PagePalette {
+pub(crate) struct PagePalette {
     ink: [u8; 3],
     paper: [u8; 3],
 }
 
 impl PagePalette {
-    fn new(colors: Colors) -> Self {
+    pub(crate) fn new(colors: Colors) -> Self {
         let channels = |c: Rgba| [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
         Self {
             ink: channels(colors.ink),
@@ -52,18 +52,21 @@ impl PagePalette {
 
     fn recolor(self, image: &mut RgbImage) {
         for pixel in image.pixels_mut() {
-            let [r, g, b] = pixel.0.map(|v| f32::from(v) / 255.0);
-            let low = r.min(g).min(b);
-            let high = r.max(g).max(b);
-            let tone = r * 0.2126 + g * 0.7152 + b * 0.0722;
-            // Keep saturated graphics recognizable while mapping neutral ink and paper.
-            let keep = (high - low).sqrt();
-            for (i, channel) in pixel.0.iter_mut().enumerate() {
-                let grayscale =
-                    f32::from(self.ink[i]) * (1.0 - tone) + f32::from(self.paper[i]) * tone;
-                *channel = (grayscale * (1.0 - keep) + f32::from(*channel) * keep).round() as u8;
-            }
+            pixel.0 = self.map_pixel(pixel.0);
         }
+    }
+
+    pub(crate) fn map_pixel(self, pixel: [u8; 3]) -> [u8; 3] {
+        let [r, g, b] = pixel.map(|v| f32::from(v) / 255.0);
+        let low = r.min(g).min(b);
+        let high = r.max(g).max(b);
+        let tone = r * 0.2126 + g * 0.7152 + b * 0.0722;
+        // Keep saturated graphics recognizable while mapping neutral ink and paper.
+        let keep = (high - low).sqrt();
+        std::array::from_fn(|i| {
+            let grayscale = f32::from(self.ink[i]) * (1.0 - tone) + f32::from(self.paper[i]) * tone;
+            (grayscale * (1.0 - keep) + f32::from(pixel[i]) * keep).round() as u8
+        })
     }
 }
 

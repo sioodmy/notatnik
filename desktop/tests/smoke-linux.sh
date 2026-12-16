@@ -6,13 +6,15 @@ unset WAYLAND_DISPLAY
 export XDG_DATA_HOME
 XDG_DATA_HOME=$(mktemp -d)
 pid=
+app=${1:?Pass the built executable}
+daemon="$(dirname "$app")/sputnik-sync"
 cleanup() {
   if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+  "$daemon" --stop
   rm -rf "$XDG_DATA_HOME"
 }
 trap cleanup EXIT
 
-app=${1:?Pass the built executable}
 library="$XDG_DATA_HOME/notatnik/library.v1"
 title="Sputnik smoke test"
 
@@ -60,6 +62,10 @@ saved_new_note() {
       done
       if [[ "$after" != "$before" ]]; then
         stop
+        if flock -n "$XDG_DATA_HOME/notatnik/sync.lock" true; then
+          echo "Sync service exited with the app" >&2
+          return 1
+        fi
         return 0
       fi
       # A slow software frame may have dropped the save shortcut.
@@ -73,6 +79,7 @@ saved_new_note() {
 for attempt in {1..4}; do
   if saved_new_note; then break; fi
   echo "Create attempt $attempt did not save the note; retrying with fresh data" >&2
+  "$daemon" --stop
   rm -rf "$XDG_DATA_HOME"
   mkdir -p "$XDG_DATA_HOME"
   if [[ "$attempt" == 4 ]]; then

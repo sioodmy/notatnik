@@ -1,8 +1,11 @@
 import { headingMarkup, headingPill, parseHeadingLink, type HeadingLink } from './headingLinks';
 
-export type PositionLink = { kind: 'position'; noteId: string; line: number; anchor: string; label: string };
+export type PositionLink = {
+  kind: 'position'; noteId: string; line: number; anchor: string; label: string; preview?: boolean; subnote?: boolean;
+};
 export type WebLink = { kind: 'web'; url: string; compact?: boolean };
-export type NoteLink = HeadingLink | PositionLink | WebLink;
+export type FeedLink = { kind: 'feed'; url: string; compact?: boolean };
+export type NoteLink = HeadingLink | PositionLink | WebLink | FeedLink;
 
 export const draftSearchId = '00000000-0000-0000-0000-000000000000';
 
@@ -16,7 +19,63 @@ export function webLink(value: string): WebLink | undefined {
   if (url.length <= 8192 && !/[\s\p{Cc}\\]/u.test(url) && webParts(url)) return { kind: 'web', url };
 }
 
-export function faviconUrl(link: WebLink) {
+function blockedHost(host: string) {
+  const clean = host.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+  if (clean === 'localhost' || clean.endsWith('.localhost') || clean.endsWith('.local') ||
+    clean.endsWith('.internal') || clean.endsWith('.lan') || clean.endsWith('.home') ||
+    clean === 'metadata.google.internal') return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) {
+    const parts = clean.split('.').map(Number);
+    if (parts.some(part => part > 255)) return true;
+    const [a, b, c] = parts;
+    return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) || (a === 198 && b === 51 && c === 100) ||
+      (a === 203 && b === 0 && c === 113) || a >= 224;
+  }
+  if (clean.includes(':')) {
+    if (clean === '::' || clean === '::1') return true;
+    const first = parseInt(clean.split(':')[0] || '0', 16);
+    if (!Number.isFinite(first)) return true;
+    return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 ||
+      (first & 0xff00) === 0xff00 || (first === 0x2001 && /^2001:0?db8:/i.test(clean)) ||
+      /^::ffff:/i.test(clean);
+  }
+  return false;
+}
+
+export function validatePublicUrl(value: string): string | undefined {
+  const raw = value.trim();
+  if (!raw || raw.length > 8192 || /[\s\p{Cc}\\]/u.test(raw) || !webParts(raw)) return;
+  if (/^https?:\/\/[^/?#]*@/i.test(raw)) return;
+  const withoutHash = raw.replace(/#.*$/s, '');
+  const match = /^(https?):\/\/(\[[\da-f:.]+\]|[\p{L}\p{N}\p{M}._~-]+)(?::(\d{1,5}))?(\/[^?#]*)?(\?[^#]*)?$/iu.exec(withoutHash);
+  if (!match) return;
+  const scheme = match[1].toLowerCase();
+  const host = match[2].toLowerCase();
+  const port = match[3];
+  if (port !== undefined) {
+    const number = Number(port);
+    if (!Number.isSafeInteger(number) || number < 1 || number > 65535) return;
+  }
+  if (blockedHost(host)) return;
+  const keepPort = port !== undefined && !((scheme === 'https' && Number(port) === 443) || (scheme === 'http' && Number(port) === 80));
+  const path = match[4] || '/';
+  const query = match[5] ?? '';
+  return `${scheme}://${host}${keepPort ? `:${Number(port)}` : ''}${path}${query}`;
+}
+
+export function normalizeFeedUrl(value: string) {
+  return validatePublicUrl(value);
+}
+
+export function feedLink(value: string): FeedLink | undefined {
+  const url = normalizeFeedUrl(value);
+  if (url) return { kind: 'feed', url };
+}
+
+export function faviconUrl(link: WebLink | FeedLink) {
   const parts = webParts(link.url);
   if (!parts) return;
   const [, scheme, hostname, port = ''] = parts;
@@ -42,6 +101,11 @@ function decodePart(value: string) {
 export function linkLabel(link: NoteLink) {
   if ('heading' in link) return link.heading;
   if (link.kind === 'position') return link.label;
+  if (link.kind === 'feed' && link.url.length > 60) {
+    const parts = webParts(link.url);
+    const host = parts?.[2].toLowerCase().replace(/^www\./, '') ?? link.url.slice(0, 60);
+    return host;
+  }
   const parts = webParts(link.url);
   if (!parts) return link.url;
   const host = parts[2].toLowerCase().replace(/^www\./, '');
@@ -79,12 +143,14 @@ export function resolvePosition(link: PositionLink, body: string) {
 export function linkMarkup(link: NoteLink) {
   if ('heading' in link) return headingMarkup(link);
   if (link.kind === 'web') return `@^<${link.compact ? 'web-chip' : 'web'}|${encode(link.url)}>`;
-  return `@^<note|${link.noteId}|${link.line}|${encode(link.anchor)}|${encode(link.label)}>`;
+  if (link.kind === 'feed') return `@^<${link.compact ? 'feed-chip' : 'feed'}|${encode(link.url)}>`;
+  const kind = link.subnote ? 'subnote' : 'note';
+  return `@^<${kind}${link.preview ? '-card' : ''}|${link.noteId}|${link.line}|${encode(link.anchor)}|${encode(link.label)}>`;
 }
 
 export function parseNoteLink(source: string): { link: NoteLink; length: number } | undefined {
   if (source.startsWith('@<')) return parseHeadingLink(source);
-  const match = /^@\^<(web|web-chip|note)\|([^>]*)>/.exec(source);
+  const match = /^@\^<(web|web-chip|feed|feed-chip|note|note-card|subnote|subnote-card)\|([^>]*)>/.exec(source);
   if (!match) return;
   const [, kind, payload] = match;
   const length = match[0].length;
@@ -92,17 +158,34 @@ export function parseNoteLink(source: string): { link: NoteLink; length: number 
     if (kind === 'web' || kind === 'web-chip') {
       const link = webLink(decodeURIComponent(payload));
       if (link) return { link: kind === 'web-chip' ? { ...link, compact: true } : link, length };
+    } else if (kind === 'feed' || kind === 'feed-chip') {
+      const link = feedLink(decodeURIComponent(payload));
+      if (link) return { link: kind === 'feed-chip' ? { ...link, compact: true } : link, length };
     } else {
       const fields = /^([\w-]*)\|(\d+)\|([^|]*)\|([^|]*)$/.exec(payload);
       if (!fields) return;
       const [, noteId, line, raw, text] = fields;
       const label = decodeURIComponent(text);
+      const subnote = kind.startsWith('subnote');
+      if (subnote && (!noteId || Number(line) !== 0)) return;
       if (label.trim() && !/[\r\n]/.test(label) && Number.isSafeInteger(Number(line))) {
-        return { link: { kind: 'position', noteId, line: Number(line), anchor: decodeURIComponent(raw), label }, length };
+        return { link: { kind: 'position', noteId, line: Number(line), anchor: decodeURIComponent(raw), label,
+          ...(kind.endsWith('-card') ? { preview: true } : {}), ...(subnote ? { subnote: true } : {}),
+        }, length };
       }
     }
   } catch {
     // Invalid escape sequences remain visible as text.
+  }
+}
+
+export function subnoteLine(body: string, id: string) {
+  if (!id || !body.includes(`subnote|${id}|`) && !body.includes(`subnote-card|${id}|`)) return;
+  for (const match of body.matchAll(/@\^<subnote(?:-card)?\|[^>]*>/g)) {
+    const parsed = parseNoteLink(match[0]);
+    if (parsed && 'kind' in parsed.link && parsed.link.kind === 'position' && parsed.link.noteId === id) {
+      return body.slice(0, match.index).split('\n').length;
+    }
   }
 }
 

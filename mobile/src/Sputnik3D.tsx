@@ -57,6 +57,7 @@ export function Sputnik3D({
   reducedMotion = false,
   size = 260,
   onPress,
+  accent,
 }: {
   phase: SputnikPhase;
   level?: number;
@@ -65,6 +66,7 @@ export function Sputnik3D({
   reducedMotion?: boolean;
   size?: number;
   onPress?: () => void;
+  accent?: string;
 }) {
   const [time, setTime] = useState(0);
 
@@ -198,10 +200,19 @@ export function Sputnik3D({
     }
   }
 
+  const ceramic = (base: string, mix = 0.36) => {
+    if (!accent || !/^#[0-9a-f]{6}$/i.test(accent) || !/^#[0-9a-f]{6}$/i.test(base)) return base;
+    const a = Number.parseInt(base.slice(1), 16);
+    const b = Number.parseInt(accent.slice(1), 16);
+    const channel = (shift: number) => Math.round(((a >> shift) & 255) * (1 - mix) + ((b >> shift) & 255) * mix);
+    return `rgb(${channel(16)},${channel(8)},${channel(0)})`;
+  };
+
   const renderAntenna = (a: (typeof antennas)[number]) => {
     const depthT = Math.max(0, Math.min(1, a.avgZ / (r * 2) + 0.5));
     const shade = Math.round((dark ? 186 : 198) + depthT * (dark ? 62 : 48));
-    const rodColor = `rgb(${shade},${shade},${Math.min(255, shade + 4)})`;
+    const hex = (value: number) => value.toString(16).padStart(2, '0');
+    const rodColor = `#${hex(shade)}${hex(shade)}${hex(Math.min(255, shade + 4))}`;
     const shadowPts = taperedRodPoints(
       a.base.x,
       a.base.y + 1.2,
@@ -221,7 +232,7 @@ export function Sputnik3D({
     return (
       <G key={a.idx}>
         {!!shadowPts && <Polygon points={shadowPts} fill={dark ? 'rgba(5,5,8,0.32)' : 'rgba(105,105,118,0.22)'} />}
-        {!!rodPts && <Polygon points={rodPts} fill={rodColor} />}
+        {!!rodPts && <Polygon points={rodPts} fill={accent ? ceramic(rodColor, 0.28) : rodColor} />}
         {a.baseZ > -r * 0.15 && (
           <>
             <Circle cx={a.base.x} cy={a.base.y} r={4.1 * a.base.p} fill={dark ? '#d2d3d9' : '#d8d9e0'} />
@@ -233,21 +244,15 @@ export function Sputnik3D({
     );
   };
 
-  return (
-    <Pressable
-      onPress={onPress}
-      accessibilityRole="button"
-      accessibilityLabel="Sputnik"
-      style={({ pressed }) => ({ alignItems: 'center', justifyContent: 'center', opacity: pressed ? 0.94 : 1 })}>
-      <View style={{ width: w, height: h }}>
+  const art = <View accessible={false} style={{ width: w, height: h }}>
         <Svg width={w} height={h} viewBox={`0 0 ${w} ${h}`}>
           <Defs>
             {/* Pure ceramic studio sphere gradient */}
             <RadialGradient id="ceramicBall" cx="35%" cy="32%" rx="68%" ry="68%" fx="33%" fy="30%">
               <Stop offset="0%" stopColor="#ffffff" stopOpacity="1" />
-              <Stop offset="42%" stopColor={dark ? '#f3f4f7' : '#fafbfd'} stopOpacity="1" />
-              <Stop offset="78%" stopColor={dark ? '#d7dae2' : '#e4e6ec'} stopOpacity="1" />
-              <Stop offset="100%" stopColor={dark ? '#b2b6c2' : '#cbd0da'} stopOpacity="1" />
+              <Stop offset="42%" stopColor={ceramic(dark ? '#f3f4f7' : '#fafbfd', 0.19)} stopOpacity="1" />
+              <Stop offset="78%" stopColor={ceramic(dark ? '#d7dae2' : '#e4e6ec')} stopOpacity="1" />
+              <Stop offset="100%" stopColor={ceramic(dark ? '#b2b6c2' : '#cbd0da', 0.56)} stopOpacity="1" />
             </RadialGradient>
             {/* Soft feathered studio contact shadow */}
             <RadialGradient id="groundShadow" cx="50%" cy="50%" rx="50%" ry="50%">
@@ -352,7 +357,7 @@ export function Sputnik3D({
           {/* 6. Foreground depth-sorted antennas */}
           {front.map(renderAntenna)}
         </Svg>
-      </View>
-    </Pressable>
-  );
+  </View>;
+  return onPress ? <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel="Sputnik"
+    style={({ pressed }) => ({ opacity: pressed ? 0.94 : 1 })}>{art}</Pressable> : art;
 }

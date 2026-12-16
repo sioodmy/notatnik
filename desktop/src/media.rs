@@ -296,53 +296,12 @@ impl Notebook {
         );
     }
 
-    pub fn start_dictation(&mut self, w: &mut Window, cx: &mut Cx) {
-        let Some(draft) = self.draft.as_ref().filter(|d| !d.read_only) else {
-            return;
-        };
-        draft.body.update(cx, |ed, cx| {
-            ed.focus(w, cx);
-            ed.set_dictating(true, cx);
-        });
-        self.dictation_seq += 1;
-        let id = self.dictation_seq;
-        self.dictation = Some(Dictation {
-            id,
-            token: std::sync::Arc::new(()),
-            language: self.db.settings.language.clone(),
-            inserted: false,
-            finish_note: false,
-        });
-        self.message = None;
-        self.player = Default::default();
-        self.mic_mode = MicUiMode::Dictating;
-        self.sound(Action::RecordDictation(id));
-    }
-
-    pub fn stop_dictation(&mut self) {
-        if self.mic_mode == MicUiMode::Dictating
-            && let Some(dictation) = &self.dictation
-        {
-            self.mic_mode = MicUiMode::FinishingDictation;
-            self.sound(Action::FinishDictation(dictation.id));
-        }
-    }
-
-    pub fn cancel_dictation(&mut self, cx: &mut Cx) {
-        if self.dictation.take().is_some() {
-            self.sound(Action::Stop);
-            if let Some(draft) = &self.draft {
-                draft.body.update(cx, |ed, cx| ed.set_dictating(false, cx));
-            }
-            self.mic_mode = MicUiMode::Idle;
-        }
-    }
-
     pub fn sound_event(&mut self, event: Event, w: &mut Window, cx: &mut Cx) {
         match event {
             Event::Status(status) => self.player = status,
             Event::Error(err) => {
-                self.cancel_dictation(cx);
+                self.home.recording = false;
+                self.home.finishing = false;
                 self.player = Default::default();
                 self.mic_mode = MicUiMode::Idle;
                 self.message = Some(format!(
@@ -366,6 +325,19 @@ impl Notebook {
                     self.t("Głosówka", "Voice note")
                 }
                 .to_owned();
+                if self.home.recording {
+                    self.home.recording = false;
+                    self.home.finishing = false;
+                    self.home.clip = Some(Media {
+                        id: uuid::Uuid::new_v4().simple().to_string(),
+                        title: default_title, kind: "audio".into(), peaks,
+                        pages: None, text: None, transcript: None,
+                        duration_secs: Some(duration_secs), recorded_at: Some(now_ms),
+                        audio_policy: None, pdf_annotations: Vec::new(), files: vec![file],
+                    });
+                    self.capture_quick(cx);
+                    return;
+                }
                 if self.panel == Panel::Voice
                     && let Some(block) = self.media.as_mut()
                 {
@@ -399,27 +371,7 @@ impl Notebook {
                     self.mic_mode = MicUiMode::Idle;
                 }
             }
-            Event::DictationChunk { id, pcm, finished } => {
-                let Some(dictation) = self.dictation.as_ref().filter(|active| active.id == id)
-                else {
-                    return;
-                };
-                let enqueue = |pcm, finished| {
-                    self.whisper.enqueue(whisper::WhisperRequest::Dictate {
-                        id,
-                        pcm,
-                        language: dictation.language.clone(),
-                        current: std::sync::Arc::downgrade(&dictation.token),
-                        finished,
-                    })
-                };
-                for chunk in pcm {
-                    enqueue(chunk, false);
-                }
-                if finished {
-                    enqueue(Vec::new(), true);
-                }
-            }
+
         }
     }
 
@@ -661,6 +613,48 @@ impl Notebook {
                 cx,
             );
         }
+        self.invalidate_note(note_id);
+        cx.notify();
+    }
+
+    fn insert_audio_transcript(&mut self, note_id: &str, media_id: &str, cx: &mut Cx) {
+        if let Some(draft) = self.draft.as_mut().filter(|d| d.original.id == note_id) {
+            if draft.read_only {
+                return;
+            }
+            let Some(pos) = draft.media.iter().position(|m| m.id == media_id && m.kind == "audio")
+            else {
+                return;
+            };
+            let transcript = draft.media[pos].transcript.as_deref().unwrap_or("");
+            let Some(body) = notatnik_core::replace_audio_with_transcript(
+                draft.body.read(cx).value_ref(),
+                media_id,
+                transcript,
+            ) else {
+                return;
+            };
+            draft.media.remove(pos);
+            draft.media_changed = true;
+            draft.body.update(cx, |editor, cx| editor.set_from_markdown(&body, cx));
+        } else if self.note(note_id).is_some_and(|n| self.writable(&n.book_id)) {
+            self.command(
+                Effect::AudioAction,
+                json!({
+                    "op": "convertAudioToText",
+                    "noteId": note_id,
+                    "mediaId": media_id,
+                    "plain": true,
+                }),
+                cx,
+            );
+        } else {
+            return;
+        }
+        if self.player.id == format!("{note_id}/{media_id}") {
+            self.sound(Action::Stop);
+        }
+        self.expanded_transcripts.remove(&(note_id.into(), media_id.into()));
         self.invalidate_note(note_id);
         cx.notify();
     }
@@ -1036,6 +1030,8 @@ impl Notebook {
             let bytes = block.files.first().map_or(0, Attachment::byte_size);
             let note_id_conv = note.id.clone();
             let media_id_conv = block.id.clone();
+            let note_id_plain = note.id.clone();
+            let media_id_plain = block.id.clone();
             let note_id_pol = note.id.clone();
             let media_id_pol = block.id.clone();
             let current_pol = block.audio_policy.clone();
@@ -1098,6 +1094,23 @@ impl Notebook {
                         move |s, _, cx| {
                             s.convert_audio_block(&note_id_conv, &media_id_conv, cx);
                         },
+                    )
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded_md()
+                    .bg(c.peach)
+                    .text_color(c.ink),
+                )
+                .child(
+                    tip_btn(
+                        cx,
+                        format!("tr-insert-text-{}", block.id),
+                        div().text_size(px(11.5)).child(self.t("Zastąp tekstem", "Replace with text")),
+                        self.t(
+                            "Usuń nagranie i wstaw transkrypcję jako tekst w notatce",
+                            "Remove the recording and insert the transcript as note text",
+                        ),
+                        move |s, _, cx| s.insert_audio_transcript(&note_id_plain, &media_id_plain, cx),
                     )
                     .h(px(26.))
                     .px(px(8.))
@@ -1168,7 +1181,7 @@ impl Notebook {
         });
     }
 
-    fn audio_controls(
+    pub(crate) fn audio_controls(
         &self,
         block: &Media,
         note: &Note,
@@ -1562,8 +1575,20 @@ impl Notebook {
 
     pub fn media_card(&self, block: &Media, note: &Note, full: bool, cx: &Cx) -> Stateful<Div> {
         let c = self.colors();
+        if block.kind == "routine" {
+            return self.note_routine_widget(block, note, false, cx);
+        }
         if block.kind == "kanban" {
             return self.board_preview(block, note, full, cx);
+        }
+        if block.kind == "flashcards" {
+            return self.flashcard_preview(block, note, cx);
+        }
+        if block.kind == "form" {
+            return self.form_preview(block, note, cx);
+        }
+        if block.kind == "table" {
+            return self.table_preview(block, note, cx);
         }
         if block.kind == "album" {
             return self.album_card(block, note, full, cx);
@@ -2339,7 +2364,6 @@ impl Notebook {
     pub fn receive_whisper_event(
         &mut self,
         event: whisper::WhisperEvent,
-        w: &mut Window,
         cx: &mut Cx,
     ) {
         match event {
@@ -2435,43 +2459,7 @@ impl Notebook {
                     self.message = Some(format!("Transkrypcja: {error}"));
                 }
             }
-            whisper::WhisperEvent::DictationResult { id, text, finished } => {
-                if let Some(active) = self.dictation.as_mut().filter(|active| active.id == id) {
-                    if !text.trim().is_empty()
-                        && let Some(draft) = &self.draft
-                    {
-                        active.inserted = true;
-                        draft
-                            .body
-                            .update(cx, |ed, cx| ed.insert_dictated_text(&text, w, cx));
-                    }
-                    if finished {
-                        let inserted = active.inserted;
-                        let finish_note = active.finish_note;
-                        self.dictation = None;
-                        self.mic_mode = MicUiMode::Idle;
-                        if let Some(draft) = &self.draft {
-                            draft.body.update(cx, |ed, cx| ed.set_dictating(false, cx));
-                        }
-                        if finish_note {
-                            self.finish(w, cx);
-                        } else if !inserted {
-                            self.message =
-                                Some(self.t("Nie rozpoznano mowy.", "No speech detected.").into());
-                        }
-                    }
-                }
-            }
-            whisper::WhisperEvent::DictationError { id, error } => {
-                if self
-                    .dictation
-                    .as_ref()
-                    .is_some_and(|active| active.id == id)
-                {
-                    self.cancel_dictation(cx);
-                    self.message = Some(format!("{}: {error}", self.t("Dyktowanie", "Dictation")));
-                }
-            }
+
         }
         cx.notify();
     }

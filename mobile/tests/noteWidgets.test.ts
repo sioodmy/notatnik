@@ -1,17 +1,31 @@
-import { linkMarkup, positionLink, resolvePosition } from '../src/noteLinks';
+import { linkMarkup, parseNoteLink, positionLink, resolvePosition, subnoteLine } from '../src/noteLinks';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { headingChoices, resolveHeading } from '../src/headingChoices';
 import { headingMarkup } from '../src/headingLinks';
 import { moveCard } from '../src/kanbanData';
+import { readDeck } from '../src/flashcardData';
 import type { Note } from '../src/model';
-import { applyNoteLink, applyVisibleEdit, parseBlockLine, projectBlock, serializeBlock } from '../src/richText';
+import { applyNoteLink, applyVisibleEdit, hiddenBlocks, parseBlockLine, parseDocument, projectBlock, revealBlock, serializeBlock, serializeDocument, shiftBlockDepth, splitBlockOnEnter, toggleDisclosureStyle } from '../src/richText';
 import { readSocialPreview, socialPreviewSource } from '../src/socialPreviews';
 
 const draft: Note = {
   id: 'one', bookId: 'space', title: 'Dziennik', revision: '1', modified: 0,
   body: '## Żółty plan\nPierwszy akapit.\n## Żółty plan\nDrugi akapit.', emoji: '', media: [], hidden: false,
 };
+
+test('note cards and subnotes round-trip through the same editor runs as pills', () => {
+  const position = positionLink('two', 2, 'zadania', 'Łódź | 10%');
+  const child = { ...positionLink('three', 0, '', 'Szczegóły'), subnote: true };
+  for (const link of [position, { ...position, preview: true }, child, { ...child, preview: true }]) {
+    const markup = linkMarkup(link);
+    assert.deepEqual(parseNoteLink(markup)?.link, link);
+    assert.equal(serializeDocument(parseDocument(`Zobacz ${markup}.\n`)), `Zobacz ${markup}.\n`);
+  }
+  assert.equal(subnoteLine(`Plan\n${linkMarkup(position)}\n${linkMarkup({ ...child, preview: true })}`, 'three'), 3);
+  assert.equal(subnoteLine(linkMarkup(position), 'two'), undefined);
+  assert.equal(parseNoteLink('@^<subnote|three|1||Szczegóły>'), undefined);
+});
 
 test('heading suggestions search one notebook and preview matching headings in context', () => {
   const other = { ...draft, id: 'two', title: 'Zespół', body: '## Łódź i zadania\n**Kontekst**\nSzczegóły\n## Następny' };
@@ -23,6 +37,30 @@ test('heading suggestions search one notebook and preview matching headings in c
   assert.equal(found[0].context, 'Kontekst Szczegóły');
   assert.deepEqual(resolveHeading(found[0].link, draft, [other], 'pl'), { local: false, line: 0 });
   assert.equal(resolveHeading(found[0].link, draft, [privateOtherBook], 'pl'), undefined);
+});
+
+test('toggle headings and nested list blocks round-trip and reveal their ancestors', () => {
+  const body = '# Tytuł\n## [>] Sekcja\n### Szczegóły\n- [>] Lista\n\t!{attachment}\n- Obok\n## Następna';
+  const blocks = parseDocument(body);
+  assert.equal(serializeDocument(blocks), body);
+  const closed = new Set([blocks[1].id, blocks[3].id]);
+  assert.deepEqual(hiddenBlocks(blocks, closed), [undefined, undefined, blocks[1].id, blocks[1].id, blocks[1].id, blocks[1].id, undefined]);
+  assert.equal(revealBlock(blocks, closed, 4).size, 0);
+  const heading = blocks[2];
+  if (heading.type !== 'text') throw new Error('Expected H3');
+  assert.equal(serializeBlock(toggleDisclosureStyle(heading)), '### [>] Szczegóły');
+  const note = { ...draft, body };
+  assert.deepEqual(headingChoices(note, [], undefined, 'sekcja', -1, 'Bez tytułu', 'pl').map(choice => choice.level), [2]);
+});
+
+test('Enter in a toggle list creates a child and outdent keeps its siblings in the list', () => {
+  const [toggle, sibling] = parseDocument('- [>] Punkt\n- Obok');
+  if (toggle.type !== 'text') throw new Error('Expected toggle list');
+  const { blocks: split } = splitBlockOnEnter(toggle, 5, 'pl');
+  assert.equal(split[1].depth, 1);
+  const children = parseDocument('\tPierwszy\n\tDrugi');
+  assert.equal(serializeDocument(shiftBlockDepth([toggle, ...children, sibling], 1, true)),
+    '- [>] Punkt\n\tDrugi\nPierwszy\n- Obok');
 });
 
 test('clickable heading chips share a lossless spelling and edit atomically', () => {
@@ -104,4 +142,14 @@ test('social link mode round-trips independently of the visible text and URL', (
       { url: 'https://pbs.twimg.com/media/photo.jpg?name=orig' },
     ] },
   } })?.image, 'https://pbs.twimg.com/media/photo.jpg?name=medium');
+});
+
+test('flashcards load multiline text and reject duplicate or oversized cards', () => {
+  const card = { id: 'one', front: 'Jak jest «źródło» po angielsku?', back: 'Source\n/soʊrs/' };
+  const deck = { tone: 'mint', cards: [card] };
+  assert.deepEqual(readDeck(JSON.stringify(deck)), deck);
+  assert.deepEqual(readDeck('{"tone":"neutral","cards":[]}'), { tone: 'neutral', cards: [] });
+  assert.equal(readDeck(JSON.stringify({ ...deck, cards: [card, card] })), undefined);
+  assert.equal(readDeck(JSON.stringify({ ...deck, cards: [{ ...card, front: 'ą'.repeat(513) }] })), undefined);
+  assert.equal(readDeck(JSON.stringify({ ...deck, cards: [{ ...card, back: ' \n ' }] })), undefined);
 });

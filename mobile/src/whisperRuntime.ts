@@ -33,16 +33,7 @@ const statusListeners = new Set<StatusListener>();
 const transcriptListeners = new Set<TranscriptListener>();
 const progressListeners = new Set<ProgressListener>();
 
-type DictateJob = {
-  kind: 'dictate';
-  pcm: ArrayBuffer;
-  signal: AbortSignal;
-  language: 'pl' | 'en';
-  resolve: (text: string) => void;
-  reject: (err: Error) => void;
-};
 type NoteJob = {
-  kind: 'note';
   noteId: string;
   mediaId: string;
   data: string;
@@ -52,7 +43,6 @@ type NoteJob = {
   urgent: boolean;
 };
 
-const dictateQueue: DictateJob[] = [];
 const urgentQueue: NoteJob[] = [];
 const lazyQueue: NoteJob[] = [];
 const queuedKeys = new Set<string>();
@@ -195,7 +185,6 @@ async function transcribeWavChunked(
 ): Promise<{ text: string; durationSecs: number }> {
   const durationSecs = await wavDurationSecs(wavPath);
   if (durationSecs <= SHORT_LIMIT_SECS) {
-    await drainDictationChunks(context);
     const { promise } = context.transcribe(wavPath, {
       language,
       maxThreads: 4,
@@ -210,7 +199,6 @@ async function transcribeWavChunked(
   const lines: string[] = [];
 
   for (let i = 0; i < totalChunks; i++) {
-    await drainDictationChunks(context);
     const offset = i * CHUNK_MS;
     const duration = Math.min(CHUNK_MS, totalMs - offset);
     const { promise } = context.transcribe(wavPath, {
@@ -238,33 +226,9 @@ async function transcribeWavChunked(
   };
 }
 
-async function decodeDictationChunk(context: WhisperContext, job: DictateJob) {
-  if (job.signal.aborted) return job.resolve('');
-  const { promise, stop } = context.transcribeData(job.pcm, { language: job.language, maxThreads: 4 });
-  const abort = () => { void stop().catch(() => {}); };
-  job.signal.addEventListener('abort', abort, { once: true });
-  try {
-    const result = await promise;
-    job.resolve(job.signal.aborted || result.isAborted ? '' : cleanWhisperTranscript(result.result ?? ''));
-  } finally {
-    job.signal.removeEventListener('abort', abort);
-  }
-}
-
-async function drainDictationChunks(context: WhisperContext) {
-  let chunk: DictateJob | undefined;
-  while ((chunk = dictateQueue.shift())) {
-    try {
-      await decodeDictationChunk(context, chunk);
-    } catch (error) {
-      chunk.reject(error instanceof Error ? error : new Error(String(error)));
-    }
-  }
-}
-
 async function drainQueue() {
   if (busy) return;
-  const job: DictateJob | NoteJob | undefined = dictateQueue.shift() ?? urgentQueue.shift() ?? lazyQueue.shift();
+  const job = urgentQueue.shift() ?? lazyQueue.shift();
   if (!job) return;
   if (idleTimer) {
     clearTimeout(idleTimer);
@@ -274,71 +238,55 @@ async function drainQueue() {
   const en = job.language === 'en';
   let wavPath: string | null = null;
   try {
-    if (job.kind === 'dictate' && job.signal.aborted) return job.resolve('');
     const context = await ensureContext(en);
-    if (job.kind === 'dictate') {
-      await decodeDictationChunk(context, job);
-      emitStatus({ kind: 'idle' });
-    } else {
-      const key = `${job.noteId}:${job.mediaId}`;
-      try {
+    if (job.urgent) {
+      emitStatus({
+        kind: 'transcribing',
+        progress: 0,
+        detail: en ? 'Transcribing voice note…' : 'Transkrypcja głosówki…',
+      });
+    }
+    wavPath = await decodeAudioToWav16k(job.data, job.mime);
+    const { text: rawTranscript, durationSecs } = await transcribeWavChunked(
+      context,
+      wavPath,
+      job.language,
+      (pct, partial) => {
         if (job.urgent) {
           emitStatus({
             kind: 'transcribing',
-            progress: 0,
-            detail: en ? 'Transcribing voice note…' : 'Transkrypcja głosówki…',
+            progress: pct,
+            detail: en ? `Transcribing · ${pct}%` : `Transkrypcja · ${pct}%`,
           });
         }
-        wavPath = await decodeAudioToWav16k(job.data, job.mime);
-        const { text: rawTranscript, durationSecs } = await transcribeWavChunked(
-          context,
-          wavPath,
-          job.language,
-          (pct, partial) => {
-            if (job.urgent) {
-              emitStatus({
-                kind: 'transcribing',
-                progress: pct,
-                detail: en ? `Transcribing · ${pct}%` : `Transkrypcja · ${pct}%`,
-              });
-            }
-            progressListeners.forEach(fn => fn(job.noteId, job.mediaId, pct, partial));
-          },
-        );
-        if (!rawTranscript) {
-          throw new Error(en ? 'No speech detected in this recording.' : 'Nie rozpoznano mowy w tym nagraniu.');
-        }
-        const snap = await execute({
-          op: 'setTranscript',
-          noteId: job.noteId,
-          mediaId: job.mediaId,
-          transcript: rawTranscript,
-          ...(durationSecs > 0 ? { durationSecs } : {}),
-          anchorDate: localYmd(job.recordedAt),
-        });
-        const savedNote = snap?.notes?.find?.((n: Note) => n.id === job.noteId);
-        const savedMedia = savedNote?.media?.find?.((m: Media) => m.id === job.mediaId);
-        const finalTranscript = typeof savedMedia?.transcript === 'string' ? savedMedia.transcript : rawTranscript;
-        transcriptListeners.forEach(fn => fn(job.noteId, job.mediaId, finalTranscript));
-        emitStatus({ kind: 'idle' });
-      } finally {
-        queuedKeys.delete(key);
-      }
+        progressListeners.forEach(fn => fn(job.noteId, job.mediaId, pct, partial));
+      },
+    );
+    if (!rawTranscript) {
+      throw new Error(en ? 'No speech detected in this recording.' : 'Nie rozpoznano mowy w tym nagraniu.');
     }
+    const snap = await execute({
+      op: 'setTranscript',
+      noteId: job.noteId,
+      mediaId: job.mediaId,
+      transcript: rawTranscript,
+      ...(durationSecs > 0 ? { durationSecs } : {}),
+      anchorDate: localYmd(job.recordedAt),
+    });
+    const savedNote = snap?.notes?.find?.((n: Note) => n.id === job.noteId);
+    const savedMedia = savedNote?.media?.find?.((m: Media) => m.id === job.mediaId);
+    const finalTranscript = typeof savedMedia?.transcript === 'string' ? savedMedia.transcript : rawTranscript;
+    transcriptListeners.forEach(fn => fn(job.noteId, job.mediaId, finalTranscript));
+    emitStatus({ kind: 'idle' });
   } catch (err) {
     const error = err instanceof Error ? err : new Error(String(err));
-    if (job.kind === 'dictate') {
+    if (job.urgent) {
       emitStatus({ kind: 'error', message: error.message });
-      job.reject(error);
     } else {
-      queuedKeys.delete(`${job.noteId}:${job.mediaId}`);
-      if (job.urgent) {
-        emitStatus({ kind: 'error', message: error.message });
-      } else {
-        emitStatus({ kind: 'idle' });
-      }
+      emitStatus({ kind: 'idle' });
     }
   } finally {
+    queuedKeys.delete(`${job.noteId}:${job.mediaId}`);
     if (wavPath) {
       void LegacyFS.deleteAsync(toFileUri(wavPath), { idempotent: true }).catch(() => {});
     }
@@ -355,13 +303,6 @@ async function drainQueue() {
   }
 }
 
-export function transcribeDictationChunk(pcm: ArrayBuffer, language: 'pl' | 'en', signal: AbortSignal): Promise<string> {
-  return new Promise((resolve, reject) => {
-    dictateQueue.push({ kind: 'dictate', pcm, language, signal, resolve, reject });
-    void drainQueue();
-  });
-}
-
 export function requestNoteTranscription(noteId: string, block: Media, language: 'pl' | 'en', urgent = true) {
   const file = block.files[0];
   if (!file || block.kind !== 'audio') return;
@@ -374,7 +315,6 @@ export function requestNoteTranscription(noteId: string, block: Media, language:
     } else if (!queuedKeys.has(key)) {
       queuedKeys.add(key);
       urgentQueue.push({
-        kind: 'note',
         noteId,
         mediaId: block.id,
         data: file.data,
@@ -387,7 +327,6 @@ export function requestNoteTranscription(noteId: string, block: Media, language:
   } else if (!queuedKeys.has(key)) {
     queuedKeys.add(key);
     lazyQueue.push({
-      kind: 'note',
       noteId,
       mediaId: block.id,
       data: file.data,

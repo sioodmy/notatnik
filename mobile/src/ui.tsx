@@ -3,7 +3,7 @@ import { isLoaded, useFonts } from 'expo-font';
 import { createContext, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import {
   AccessibilityInfo, Animated, BackHandler, Platform, Pressable, ScrollView,
-  StyleSheet, Text, TextInput, View, type TextInputProps, type TextProps, type TextStyle, type ViewStyle,
+  StyleSheet, Text, TextInput, View, useWindowDimensions, type TextInputProps, type TextProps, type TextStyle, type ViewStyle,
 } from 'react-native';
 import { KeyboardController, useGenericKeyboardHandler, type NativeEvent } from 'react-native-keyboard-controller';
 import Reanimated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
@@ -90,6 +90,13 @@ export function useBack(onBack?: () => void) {
 export const pageInset = 23;
 export const dockClearance = 104;
 
+export function useIPadLayout() {
+  const { width } = useWindowDimensions();
+  const { left, right } = useSafeAreaInsets();
+  const usableWidth = Math.max(0, width - left - right);
+  return { usableWidth, expanded: Platform.OS === 'ios' && Platform.isPad && usableWidth >= 744 };
+}
+
 export const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   grow: { flex: 1 },
@@ -175,10 +182,10 @@ export function Row({ icon, label, detail, onPress, color, end, disabled }: {
   </Pressable>;
 }
 
-export function Field({ style, ...props }: TextInputProps) {
+export function Field({ style, inputRef, ...props }: TextInputProps & { inputRef?: React.Ref<TextInput> }) {
   const { c } = useUI();
   const text = StyleSheet.flatten(style);
-  return <TextInput placeholderTextColor={c.dim} selectionColor={c.accent} {...props}
+  return <TextInput ref={inputRef} placeholderTextColor={c.dim} selectionColor={c.accent} {...props}
     style={[{ backgroundColor: c.wash, color: c.ink, fontSize: 17, borderRadius: 14, paddingHorizontal: 14, paddingVertical: 12, minHeight: 48 }, text,
       !text?.fontFamily && typeface(text?.fontWeight, text?.fontStyle === 'italic')]} />;
 }
@@ -234,18 +241,28 @@ function KeyboardSpacer({ enabled, padding = 0 }: { enabled: boolean; padding?: 
 export function Layer({
   children,
   keyboard,
+  transition,
+  tabletMaxWidth,
 }: {
   children: ReactNode;
   keyboard?: boolean;
+  transition?: Animated.Value;
+  tabletMaxWidth?: number;
 }) {
   const { c } = useUI();
-  const { top } = useSafeAreaInsets();
+  const { top, left, right } = useSafeAreaInsets();
+  const { expanded } = useIPadLayout();
+  const useTabletWidth = expanded && tabletMaxWidth !== undefined;
+  const inset = { flex: 1, paddingTop: top, paddingLeft: useTabletWidth ? left : 0, paddingRight: useTabletWidth ? right : 0 };
+  const content = <>
+    <View style={[styles.grow, styles.pane, useTabletWidth && { maxWidth: tabletMaxWidth }]}>{children}</View>
+    <KeyboardSpacer enabled={!!keyboard} />
+  </>;
   return <View accessibilityViewIsModal
-    style={[StyleSheet.absoluteFill, { backgroundColor: c.paper }]}>
-    <Reveal side style={{ flex: 1, paddingTop: top }}>
-      <View style={[styles.grow, styles.pane]}>{children}</View>
-      <KeyboardSpacer enabled={!!keyboard} />
-    </Reveal>
+    style={[StyleSheet.absoluteFill, { backgroundColor: transition ? undefined : c.paper }]}>
+    {transition && <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: c.paper, opacity: transition }]} />}
+    {transition ? <View style={inset}>{content}</View>
+      : <Reveal side style={inset}>{content}</Reveal>}
   </View>;
 }
 

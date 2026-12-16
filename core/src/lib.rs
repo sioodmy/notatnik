@@ -3,13 +3,18 @@
 mod archive;
 mod crypto;
 pub mod dates_nlp;
+pub mod feed;
+pub mod flashcards;
 mod model;
 pub mod note_links;
+pub mod note_table;
 pub mod note_widgets;
 pub mod social_preview;
 pub mod pdf;
 pub mod queries;
 mod reconcile;
+pub mod routines;
+mod inbox;
 mod storage;
 mod sync;
 #[cfg(test)]
@@ -37,6 +42,50 @@ use zeroize::Zeroizing;
 
 pub fn is_pairing_invitation(code: &str) -> bool {
     sync::Invite::parse(code).is_ok()
+}
+
+/// Replaces a recording's media marker with editable transcript paragraphs.
+/// Older notes can have attachments without a marker, so append in that case.
+pub fn replace_audio_with_transcript(body: &str, media_id: &str, transcript: &str) -> Option<String> {
+    use grep_matcher::Matcher;
+    static TIMESTAMP: std::sync::LazyLock<grep_regex::RegexMatcher> = std::sync::LazyLock::new(|| {
+        grep_regex::RegexMatcher::new(r"^\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]\s*").unwrap()
+    });
+    let paragraphs: Vec<_> = transcript
+        .lines()
+        .map(str::trim)
+        .map(|line| {
+            TIMESTAMP
+                .find(line.as_bytes())
+                .ok()
+                .flatten()
+                .map_or(line, |matched| &line[matched.end()..])
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
+    if paragraphs.is_empty() {
+        return None;
+    }
+
+    let marker = format!("!{{{media_id}}}");
+    let mut found = false;
+    let mut lines = Vec::new();
+    for line in body.split('\n') {
+        if line.trim() == marker {
+            let indent = &line[..line.len() - line.trim_start_matches('\t').len()];
+            lines.extend(paragraphs.iter().map(|text| format!("{indent}{text}")));
+            found = true;
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    if !found {
+        if lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines.extend(paragraphs.iter().map(ToString::to_string));
+    }
+    Some(lines.join("\n"))
 }
 
 #[derive(Deserialize)]
@@ -81,7 +130,48 @@ enum Command {
         emoji: String,
         body: String,
         media: Vec<Media>,
+        subnote: Option<note_links::SubnoteDraft>,
     },
+    SaveRoutine {
+        id: Option<Id>,
+        title: String,
+        items: Vec<routines::ItemEdit>,
+        day: chrono::NaiveDate,
+    },
+    PreviewRoutine {
+        routine: Option<routines::Routine>,
+        title: String,
+        items: Vec<routines::ItemEdit>,
+        day: chrono::NaiveDate,
+    },
+    SubmitTableForm {
+        book_id: Id,
+        source_note_id: Option<Id>,
+        target_note_id: Id,
+        form: note_table::Form,
+        row: note_table::Row,
+    },
+    CheckRoutine {
+        id: Id,
+        note_id: Option<Id>,
+        media_id: Option<String>,
+        item_id: Id,
+        day: chrono::NaiveDate,
+        checked: bool,
+    },
+    DeleteRoutine { id: Id },
+    CaptureQuickNote {
+        book_id: Id,
+        text: String,
+        audio: Option<Media>,
+    },
+    FileQuickNote {
+        id: Id,
+        revision: Id,
+        target_id: Option<Id>,
+        target_revision: Option<Id>,
+    },
+    Upcoming { day: chrono::NaiveDate },
     Move {
         id: Id,
         direction: i8,
@@ -180,6 +270,8 @@ enum Command {
     ConvertAudioToText {
         note_id: Id,
         media_id: String,
+        #[serde(default)]
+        plain: bool,
     },
     SetAudioPolicy {
         note_id: Id,
@@ -233,6 +325,9 @@ struct DisplayedNote {
     book: Id,
     revision: Id,
     last_media_use: u64,
+    modified: u64,
+    hidden: bool,
+    inbox: bool,
     conflict: Option<Id>,
 }
 
@@ -242,6 +337,19 @@ struct SnapshotCache {
     rows: HashMap<Id, (usize, DisplayedNote)>,
 }
 
+#[derive(PartialEq)]
+struct VariableSourceStamp {
+    id: Id,
+    revision: Id,
+    modified: u64,
+    conflict: bool,
+}
+
+struct CachedBookVariables {
+    sources: Vec<VariableSourceStamp>,
+    view: Option<Value>,
+}
+
 pub struct Engine {
     listeners: HashMap<SocketAddr, Listener>,
     repo: Arc<Mutex<Repository>>,
@@ -249,7 +357,8 @@ pub struct Engine {
     index: HashMap<Id, Indexed>,
     indexed_library: Weak<Library>,
     displayed_library: Weak<Library>,
-    mobile_cache: SnapshotCache,
+    snapshot_cache: SnapshotCache,
+    variable_cache: HashMap<Id, CachedBookVariables>,
     join_attempt: Option<(Id, [u8; 32])>,
 }
 
@@ -274,6 +383,9 @@ fn sweep_expired_audio(
         }
         let key = keys.get(&book.id);
         for entry in &mut book.data.notes {
+            if entry.inbox {
+                continue;
+            }
             let private = entry.hidden();
             if private && key.is_none() {
                 continue;
@@ -326,6 +438,7 @@ fn sweep_expired_audio(
                 });
                 let mut updated = Entry::write(entry.id, updated_content, key.filter(|_| private))?;
                 updated.conflict_of = entry.conflict_of;
+                updated.inbox = entry.inbox;
                 *entry = updated;
             }
         }
@@ -357,7 +470,8 @@ impl Engine {
             index: HashMap::new(),
             indexed_library: Weak::new(),
             displayed_library: Weak::new(),
-            mobile_cache: SnapshotCache::default(),
+            snapshot_cache: SnapshotCache::default(),
+            variable_cache: HashMap::new(),
             join_attempt: None,
         };
         // A missing Wi-Fi interface must not prevent offline startup. `sync`
@@ -367,6 +481,71 @@ impl Engine {
         }
         Ok(engine)
     }
+    /// Connected notebooks to visit on the next desktop background sync pass.
+    pub fn connected_books(&self) -> Result<Vec<Id>> {
+        Ok(self
+            .db()?
+            .library
+            .books
+            .iter()
+            .filter(|book| book.connection.is_some())
+            .map(|book| book.id)
+            .collect())
+    }
+
+    /// Sync without creating a UI snapshot or marking incoming changes as displayed.
+    pub fn sync_book(&mut self, id: Id) -> Result<()> {
+        let (mut library, generation) = {
+            let db = self.db()?;
+            (db.library.clone(), db.generation)
+        };
+        let book = library
+            .books
+            .iter()
+            .find(|book| book.id == id)
+            .context("Notebook not found")?;
+        let pairing = book.connection.as_ref().context("Notebook not paired")?;
+        if let Some(address) = pairing.address() {
+            let listening = self.listeners.contains_key(&address);
+            self.listen(address)?;
+            if !listening {
+                self.displayed_library = Weak::new();
+            }
+            return Ok(());
+        }
+        let book = Arc::make_mut(&mut library).book_mut(id)?;
+        let vault = book.data.vault.clone();
+        if !sync::exchange(book, self.keys.get(&id))? {
+            return Ok(());
+        }
+        let vault_changed = book.data.vault != vault;
+        {
+            let mut db = self.db()?;
+            ensure!(
+                generation == db.generation,
+                "A peer updated the library. Please retry."
+            );
+            db.commit(Arc::unwrap_or_clone(library))?;
+        }
+        if vault_changed {
+            self.keys.remove(&id);
+            self.index.clear();
+            self.indexed_library = Weak::new();
+        }
+        Ok(())
+    }
+
+    /// Drop all state belonging to a disconnected desktop UI session.
+    pub fn close_session(&mut self) {
+        self.keys.clear();
+        self.index.clear();
+        self.indexed_library = Weak::new();
+        self.displayed_library = Weak::new();
+        self.snapshot_cache = SnapshotCache::default();
+        self.variable_cache.clear();
+        self.join_attempt = None;
+    }
+
     fn listen(&mut self, addr: SocketAddr) -> Result<()> {
         if let std::collections::hash_map::Entry::Vacant(v) = self.listeners.entry(addr) {
             v.insert(Listener::start(addr, &self.repo)?);
@@ -404,32 +583,59 @@ impl Engine {
         self.indexed_library = Arc::downgrade(library);
         Ok(())
     }
+    fn calendar_notes<'a>(&'a self, library: &'a Library) -> impl Iterator<Item = (Id, &'a Indexed)> {
+        library.books.iter().flat_map(|b| &b.data.notes).filter(|n| !n.inbox)
+            .filter_map(|n| Some((n.id, self.index.get(&n.id)?)))
+    }
+
     fn book_variables(
         &self,
         book: &Book,
         draft: Option<(Option<Id>, &str, &str)>,
     ) -> variables::NotebookVariables {
-        let ids: Vec<_> = book.data.notes.iter().map(|n| n.id.to_string()).collect();
-        let mut sources: Vec<_> = book.data.notes.iter().zip(&ids).filter_map(|(n, id)| {
-            let c = &self.index.get(&n.id)?.content;
-            Some(variables::NoteSource {
-                id, title: &c.title, body: &c.body, modified: n.modified,
-                times: &c.variable_times, conflict: n.conflict_of.is_some(),
+        let indexed_notes: Vec<_> = book
+            .data
+            .notes
+            .iter()
+            .filter_map(|n| {
+                let i = self.index.get(&n.id)?;
+                (!n.inbox && i.has_variables && draft.is_none_or(|(id, _, _)| id != Some(n.id)))
+                    .then(|| (n, &i.content, n.id.to_string()))
             })
-        }).collect();
+            .collect();
+        let mut sources: Vec<_> = indexed_notes
+            .iter()
+            .map(|(n, c, id)| variables::NoteSource {
+                id,
+                title: &c.title,
+                body: &c.body,
+                modified: n.modified,
+                times: &c.variable_times,
+                conflict: n.conflict_of.is_some(),
+            })
+            .collect();
         let draft_id;
         let times;
         if let Some((id, title, body)) = draft {
             let now = variable_clock(book);
             let entry = book.data.notes.iter().find(|n| Some(n.id) == id);
-            let old = entry.and_then(|n| self.index.get(&n.id).map(|i| {
-                (i.content.body.as_str(), i.content.variable_times.as_slice(), n.modified)
-            }));
+            let old = entry.and_then(|n| {
+                self.index.get(&n.id).map(|i| {
+                    (
+                        i.content.body.as_str(),
+                        i.content.variable_times.as_slice(),
+                        n.modified,
+                    )
+                })
+            });
             draft_id = id.map(|id| id.to_string()).unwrap_or_default();
-            sources.retain(|n| n.id != draft_id);
             times = variables::retime(body, old.as_slice(), now);
             sources.push(variables::NoteSource {
-                id: &draft_id, title, body, modified: now, times: &times,
+                id: &draft_id,
+                title,
+                body,
+                modified: now,
+                times: &times,
                 conflict: entry.is_some_and(|n| n.conflict_of.is_some()),
             });
         }
@@ -447,13 +653,40 @@ impl Engine {
         let mut books = Vec::new();
         let mut variables = serde_json::Map::new();
         let mut notes = Vec::new();
-        let reuse = base.flatten().is_some() && base.flatten() == self.mobile_cache.token;
+        let reuse = base.flatten().is_some() && base.flatten() == self.snapshot_cache.token;
         let mut rows = HashMap::new();
+        let mut previous_variables = std::mem::take(&mut self.variable_cache);
         for b in &library.books {
-            let view = self.book_variables(b, None);
-            if !view.notes.is_empty() || !view.history.is_empty() {
-                variables.insert(b.id.to_string(), serde_json::to_value(view)?);
+            let sources = b
+                .data
+                .notes
+                .iter()
+                .filter_map(|n| {
+                    let i = self.index.get(&n.id)?;
+                    (!n.inbox && i.has_variables).then_some(VariableSourceStamp {
+                        id: n.id,
+                        revision: n.revision,
+                        modified: n.modified,
+                        conflict: n.conflict_of.is_some(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            let cached = match previous_variables.remove(&b.id) {
+                Some(cached) if cached.sources == sources => cached,
+                _ => {
+                    let view = self.book_variables(b, None);
+                    let view = if view.notes.is_empty() && view.history.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_value(view)?)
+                    };
+                    CachedBookVariables { sources, view }
+                }
+            };
+            if let Some(view) = &cached.view {
+                variables.insert(b.id.to_string(), view.clone());
             }
+            self.variable_cache.insert(b.id, cached);
             let address = b.connection.as_ref().and_then(Connection::address);
             let devices = b
                 .connection
@@ -474,10 +707,13 @@ impl Engine {
                             book: b.id,
                             revision: n.revision,
                             last_media_use,
+                            modified: n.modified,
+                            hidden: n.hidden(),
+                            inbox: n.inbox,
                             conflict,
                         };
                         let prior = self
-                            .mobile_cache
+                            .snapshot_cache
                             .rows
                             .get(&n.id)
                             .filter(|(_, old)| reuse && old == &stamp);
@@ -489,7 +725,7 @@ impl Engine {
                     }
                     let c = &i.content;
                     let media = self
-                        .mobile_cache
+                        .snapshot_cache
                         .rows
                         .get(&n.id)
                         .filter(|(_, old)| reuse && inherited == Some((n.id, old.revision)))
@@ -497,15 +733,18 @@ impl Engine {
                     let mut row = json!({"id":n.id,"bookId":b.id,"revision":n.revision,"modified":n.modified,
                         "lastMediaUse":last_media_use,"variableTimes":c.variable_times,
                         "conflictOf":conflict,"hidden":n.hidden(),"title":c.title,"emoji":c.emoji,"body":c.body});
+                    if n.inbox {
+                        row["inbox"] = json!(true);
+                    }
                     row["media"] = media;
                     notes.push(row);
                 }
             }
         }
-        let mut value = json!({"settings":library.settings});
+        let mut value = json!({"settings":library.settings,"routines":library.routines,"quickBook":library.quick_book});
         if base.is_some() {
             let token = Id::new_v4();
-            self.mobile_cache = SnapshotCache {
+            self.snapshot_cache = SnapshotCache {
                 token: Some(token),
                 rows,
             };
@@ -614,19 +853,97 @@ impl Engine {
                     .iter()
                     .filter(|b| book_id.is_none_or(|id| id == b.id))
                     .flat_map(|b| &b.data.notes)
-                    .filter(|n| draft.as_ref().is_none_or(|(id, _)| n.id != *id))
+                    .filter(|n| !n.inbox && draft.as_ref().is_none_or(|(id, _)| n.id != *id))
                     .filter_map(|n| Some((n.id, self.index.get(&n.id)?)))
                     .chain(draft.iter().map(|(id, note)| (*id, note)));
                 return queries::search(notes, &query, draft.is_some());
             }
             Calendar { month } => {
                 self.refresh(&next)?;
-                let notes = next
-                    .books
-                    .iter()
-                    .flat_map(|b| &b.data.notes)
-                    .filter_map(|n| Some((n.id, self.index.get(&n.id)?)));
-                return queries::calendar(notes, &month);
+                return queries::calendar(self.calendar_notes(&next), &month);
+            }
+            Upcoming { day } => {
+                self.refresh(&next)?;
+                return queries::upcoming(self.calendar_notes(&next), day);
+            }
+            CaptureQuickNote { book_id, text, audio } => {
+                let library = Arc::make_mut(&mut next);
+                let english = library.settings.language == "en";
+                let b = library.book_mut(book_id)?;
+                created = Some(inbox::capture(b, text, audio, english)?);
+                library.quick_book = Some(book_id);
+            }
+            FileQuickNote { id, revision, target_id, target_revision } => {
+                ensure!(target_id.is_some() == target_revision.is_some(), "Missing target revision");
+                let (book, index) = Arc::make_mut(&mut next).locate(id)?;
+                let key = self.keys.get(&book.id);
+                created = Some(inbox::file(book, index, revision, target_id.zip(target_revision), key)?);
+            }
+            SaveRoutine { id, title, items, day } => {
+                routines::edit(&mut Arc::make_mut(&mut next).routines, id, title, items, day)?;
+            }
+            PreviewRoutine { routine, title, items, day } => {
+                return Ok(serde_json::to_value(routines::Routine::edited(routine, title, items, day)?)?);
+            }
+            SubmitTableForm { book_id, source_note_id, target_note_id, form, row } => {
+                let table_id = form.table.as_deref().context("Connect a table first")?;
+                let book = Arc::make_mut(&mut next).book_mut(book_id)?;
+                book.writable()?;
+                let key = self.keys.get(&book_id);
+                let source_hidden = if let Some(source) = source_note_id {
+                    book.data.notes.iter().find(|entry| entry.id == source && !entry.inbox)
+                        .context("Form note unavailable")?.hidden()
+                } else {
+                    false
+                };
+                let entry = book.data.notes.iter_mut().find(|entry| {
+                    entry.id == target_note_id && !entry.inbox && entry.conflict_of.is_none()
+                }).context("Table note unavailable")?;
+                ensure!(source_hidden == entry.hidden(), "Form and table must have the same privacy");
+                let mut content = entry.read(key)?.context("Unlock the notebook first")?;
+                let content_mut = Arc::make_mut(&mut content);
+                ensure!(routines::is_placed(&content_mut.body, table_id), "Table is no longer in the note");
+                let media = content_mut.media.iter_mut().find(|media| media.id == table_id && media.kind == "table")
+                    .context("Table widget not found")?;
+                let mut table = media.text.as_deref().and_then(note_table::Table::parse).context("Table unavailable")?;
+                let count = table.rows.len();
+                table.append_response(&form, row)?;
+                if count != table.rows.len() {
+                    media.text = Some(serde_json::to_string(&table)?.into());
+                    let edit = (!entry.hidden()).then(|| (entry.revision, reconcile::EditSpan::between(&content.body, &content.body)));
+                    let mut updated = Entry::write(target_note_id, content, key.filter(|_| entry.hidden()))?;
+                    updated.edit = edit;
+                    *entry = updated;
+                }
+            }
+            CheckRoutine { id, note_id, media_id, item_id, day, checked } => {
+                let library = Arc::make_mut(&mut next);
+                match (note_id, media_id) {
+                    (None, None) => routines::set_check(&mut library.routines, id, item_id, day, checked)?,
+                    (Some(note_id), Some(media_id)) => {
+                        let (book, index) = library.locate(note_id)?;
+                        book.writable()?;
+                        let entry = &mut book.data.notes[index];
+                        ensure!(!entry.inbox, "Routine note unavailable");
+                        let key = self.keys.get(&book.id);
+                        let mut content = entry.read(key)?.context("Unlock the notebook first")?;
+                        let content_mut = Arc::make_mut(&mut content);
+                        ensure!(routines::is_placed(&content_mut.body, &media_id), "Routine is no longer in the note");
+                        let media = content_mut.media.iter_mut().find(|media| media.id == media_id && media.kind == "routine")
+                            .context("Routine widget not found")?;
+                        let mut routine = media.text.as_deref().and_then(routines::Routine::parse)
+                            .filter(|routine| routine.id == id).context("Routine changed")?;
+                        routine.set_checked(item_id, day, checked)?;
+                        media.text = Some(serde_json::to_string(&routine)?.into());
+                        let mut updated = Entry::write(note_id, content, key.filter(|_| entry.hidden()))?;
+                        updated.conflict_of = entry.conflict_of;
+                        *entry = updated;
+                    }
+                    _ => anyhow::bail!("Incomplete routine location"),
+                }
+            }
+            DeleteRoutine { id } => {
+                Arc::make_mut(&mut next).routines.retain(|r| r.id != id);
             }
             CreateBook { name, color } => {
                 let book = Book::local(Document::new(name.trim().to_owned(), color));
@@ -654,7 +971,16 @@ impl Engine {
                 emoji,
                 body,
                 media,
+                subnote,
             } => {
+                if let Some(subnote) = &subnote {
+                    ensure!(
+                        !subnote.id.is_nil() && !next.books.iter().any(|book| {
+                            book.id == subnote.id || book.data.notes.iter().any(|entry| entry.id == subnote.id)
+                        }),
+                        "A note with this ID already exists"
+                    );
+                }
                 let b = Arc::make_mut(&mut next).book_mut(book_id)?;
                 b.writable()?;
                 let mut media = if inherit_media {
@@ -662,7 +988,7 @@ impl Engine {
                         .data
                         .notes
                         .iter()
-                        .find(|n| Some(n.id) == id)
+                        .find(|n| Some(n.id) == id && !n.inbox)
                         .context("Note not found")?;
                     if Some(entry.revision) != revision {
                         return Ok(json!({"needsMedia":true}));
@@ -683,24 +1009,27 @@ impl Engine {
                     {
                         if m.pages.is_none() {
                             m.pages = Some(summary.pages);
+                            inherited = None;
                         }
                         if m.text.is_none() && !summary.combined_text.is_empty() {
                             m.text = Some(summary.combined_text.into());
+                            inherited = None;
                         }
                     }
                 }
                 let now = variable_clock(b);
                 let mut content = Content { title, emoji, body, media, variable_times: Vec::new() };
+                let mut private = false;
                 if let Some(id) = id {
                     let entry = b
                         .data
                         .notes
                         .iter_mut()
-                        .find(|n| n.id == id)
+                        .find(|n| n.id == id && !n.inbox)
                         .context("Note not found in this notebook")?;
                     let key = self.keys.get(&book_id);
                     let revision = revision.context("Missing revision")?;
-                    let private = entry.hidden() || was_hidden;
+                    private = entry.hidden() || was_hidden;
                     ensure!(!private || key.is_some(), "Unlock the notebook first");
                     let current = entry.read(key)?.context("Unlock the notebook first")?;
                     content.variable_times = variables::retime(
@@ -733,6 +1062,7 @@ impl Engine {
                         let mut updated = Entry::write(id, value, key.filter(|_| private))?;
                         updated.edit = edit;
                         updated.conflict_of = entry.conflict_of;
+                        updated.inbox = entry.inbox;
                         *entry = updated;
                     } else {
                         let mut variant =
@@ -748,12 +1078,29 @@ impl Engine {
                     b.data.notes.push(Entry::write(id, Arc::new(content), None)?);
                     created = Some(id);
                 }
+                if let Some(subnote) = subnote {
+                    let parent = created.or(id).and_then(|id| b.data.notes.iter().find(|entry| entry.id == id))
+                        .context("Parent note not found")?;
+                    let key = self.keys.get(&book_id);
+                    let parent = parent.read(key)?.context("Unlock the notebook first")?;
+                    ensure!(note_links::subnote_line(&parent.body, &subnote.id.to_string()).is_some(),
+                        "The parent must contain a link to the subnote");
+                    let child = Content {
+                        title: subnote.title,
+                        emoji: String::new(),
+                        body: String::new(),
+                        variable_times: Vec::new(),
+                        media: Vec::new(),
+                    };
+                    b.data.notes.push(Entry::write(subnote.id, Arc::new(child), key.filter(|_| private))?);
+                }
             }
             Move { id, direction } => {
                 ensure!(matches!(direction, -1 | 1), "Invalid direction");
                 let (b, pos) = Arc::make_mut(&mut next).locate(id)?;
                 b.writable()?;
-                let visible = |i: usize| !b.data.notes[i].hidden() || self.keys.contains_key(&b.id);
+                let visible = |i: usize| !b.data.notes[i].inbox
+                    && (!b.data.notes[i].hidden() || self.keys.contains_key(&b.id));
                 ensure!(visible(pos), "Unlock the notebook first");
                 let other = if direction < 0 {
                     (0..pos).rev().find(|&i| visible(i))
@@ -803,8 +1150,9 @@ impl Engine {
                 if keep_variant {
                     let content = variant.read(key)?.context("Unlock the notebook first")?;
                     let private = current.hidden() || variant.hidden();
-                    book.data.notes[pos] =
-                        Entry::write(original, content, key.filter(|_| private))?;
+                    let mut updated = Entry::write(original, content, key.filter(|_| private))?;
+                    updated.inbox = variant.inbox;
+                    book.data.notes[pos] = updated;
                 }
                 book.data.notes.remove(i);
             }
@@ -873,7 +1221,9 @@ impl Engine {
                 content.variable_times = variables::retime(
                     &content.body, &[(&content.body, &content.variable_times, modified)], modified,
                 );
-                b.data.notes[i] = Entry::write(id, Arc::new(content), hidden.then_some(key))?;
+                let mut updated = Entry::write(id, Arc::new(content), hidden.then_some(key))?;
+                updated.inbox = b.data.notes[i].inbox;
+                b.data.notes[i] = updated;
                 if hidden {
                     close_vault = Some(b.id);
                 }
@@ -904,6 +1254,7 @@ impl Engine {
                 let backup = Backup {
                     version: 1,
                     settings: next.settings,
+                    routines: next.routines,
                     books: next.books.into_iter().map(|b| b.data).collect(),
                 };
                 return Ok(json!({"json":serde_json::to_string(&backup)?}));
@@ -915,7 +1266,10 @@ impl Engine {
                     backup.version == 1 && !backup.books.is_empty(),
                     "Unsupported backup"
                 );
-                Arc::make_mut(&mut next).settings = backup.settings;
+                let library = Arc::make_mut(&mut next);
+                library.settings = backup.settings;
+                let existing: HashSet<_> = library.routines.iter().map(|routine| routine.id).collect();
+                library.routines.extend(backup.routines.into_iter().filter(|routine| !existing.contains(&routine.id)));
                 for mut document in backup.books {
                     document.validate()?;
                     document.detach_ids();
@@ -985,40 +1339,13 @@ impl Engine {
                     .context("Notebook not paired")?
                     .revoke(device_id)?;
             }
-            Sync {
-                book_id,
-                changes_only,
-            } => {
-                let b = next
-                    .books
-                    .iter()
-                    .find(|b| b.id == book_id)
-                    .context("Notebook not found")?;
-                let pairing = b.connection.as_ref().context("Notebook not paired")?;
-                let unchanged = |engine: &mut Self| {
-                    let current = engine.db()?.library.clone();
-                    if changes_only && engine.displayed_library.ptr_eq(&Arc::downgrade(&current)) {
-                        Ok(Value::Null)
-                    } else {
-                        engine.snapshot(&current, None, base, None)
-                    }
-                };
-                if let Some(address) = pairing.address() {
-                    let listening = self.listeners.contains_key(&address);
-                    self.listen(address)?;
-                    if !listening {
-                        self.displayed_library = Weak::new();
-                    }
-                    return unchanged(self);
+            Sync { book_id, changes_only } => {
+                self.sync_book(book_id)?;
+                let current = self.db()?.library.clone();
+                if changes_only && self.displayed_library.ptr_eq(&Arc::downgrade(&current)) {
+                    return Ok(Value::Null);
                 }
-                let b = Arc::make_mut(&mut next).book_mut(book_id)?;
-                let vault = b.data.vault.clone();
-                if !sync::exchange(b, self.keys.get(&book_id))? {
-                    return unchanged(self);
-                }
-                if b.data.vault != vault {
-                    close_vault = Some(b.id);
-                }
+                return self.snapshot(&current, None, base, None);
             }
             Disconnect { book_id } => {
                 let b = Arc::make_mut(&mut next).book_mut(book_id)?;
@@ -1094,9 +1421,14 @@ impl Engine {
                 let mut updated_entry =
                     Entry::write(note_id, updated_content, key.filter(|_| private))?;
                 updated_entry.conflict_of = b.data.notes[idx].conflict_of;
+                updated_entry.inbox = b.data.notes[idx].inbox;
                 b.data.notes[idx] = updated_entry;
             }
-            ConvertAudioToText { note_id, media_id } => {
+            ConvertAudioToText {
+                note_id,
+                media_id,
+                plain,
+            } => {
                 let (b, idx) = Arc::make_mut(&mut next).locate(note_id)?;
                 b.writable()?;
                 let key = self.keys.get(&b.id);
@@ -1109,20 +1441,35 @@ impl Engine {
                     .position(|m| m.id == media_id && m.kind == "audio")
                     .context("Audio block not found")?;
                 let mut updated_media = current.media.clone();
-                ensure!(
-                    updated_media[pos].convert_to_text_block(),
-                    "Transcribe this recording before converting it to a text block"
+                let body = if plain {
+                    let transcript = updated_media[pos].transcript.as_deref().unwrap_or("");
+                    let body = replace_audio_with_transcript(&current.body, &media_id, transcript)
+                        .context("Transcribe this recording before inserting it as text")?;
+                    updated_media.remove(pos);
+                    body
+                } else {
+                    ensure!(
+                        updated_media[pos].convert_to_text_block(),
+                        "Transcribe this recording before converting it to a text block"
+                    );
+                    current.body.clone()
+                };
+                let variable_times = variables::retime(
+                    &body,
+                    &[(&current.body, &current.variable_times, entry.modified)],
+                    entry.modified,
                 );
                 let updated_content = Arc::new(Content {
                     title: current.title.clone(),
                     emoji: current.emoji.clone(),
-                    body: current.body.clone(),
-                    variable_times: variables::retime(&current.body, &[(&current.body, &current.variable_times, entry.modified)], entry.modified),
+                    body,
+                    variable_times,
                     media: updated_media,
                 });
                 let mut updated_entry =
                     Entry::write(note_id, updated_content, key.filter(|_| private))?;
                 updated_entry.conflict_of = b.data.notes[idx].conflict_of;
+                updated_entry.inbox = b.data.notes[idx].inbox;
                 b.data.notes[idx] = updated_entry;
             }
             SetAudioPolicy {
@@ -1165,6 +1512,7 @@ impl Engine {
                 let mut updated_entry =
                     Entry::write(note_id, updated_content, key.filter(|_| private))?;
                 updated_entry.conflict_of = b.data.notes[idx].conflict_of;
+                updated_entry.inbox = b.data.notes[idx].inbox;
                 b.data.notes[idx] = updated_entry;
             }
             SweepAudioCleanup { now_ms } => {

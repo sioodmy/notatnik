@@ -1,0 +1,10 @@
+[Unit]
+Description=Sputnik background synchronization
+
+[Service]
+ExecStart=@daemon@
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

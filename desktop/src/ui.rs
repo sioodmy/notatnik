@@ -196,7 +196,7 @@ pub fn tip_btn(
         .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Colors {
     pub paper: Rgba,
     pub ink: Rgba,
@@ -374,10 +374,15 @@ impl Notebook {
 
     fn sidebar(&self, cx: &Cx) -> Div {
         let c = self.colors();
-        let mut books = col().gap_1();
+        let mut books = col().gap_1().child(
+            btn(cx, "home-nav", row().gap_3().w_full().child(icon(I::House))
+                .child(div().flex_1().child(self.t("Dzisiaj", "Today"))), |s, _, cx| s.show_home(cx))
+                .h(px(38.)).justify_start().mb_1()
+                .when(self.home.active, |b| b.bg(c.paper).shadow_sm().font_weight(FontWeight::SEMIBOLD)),
+        );
         for book in std::iter::once(None).chain(self.db.books.iter().map(Some)) {
             let selected = book.map(|b| b.id.clone());
-            let current = selected == self.selected && !self.agenda;
+            let current = selected == self.selected && !self.agenda && !self.home.active;
             let mut item = row().gap_3().w_full();
             if let Some(book) = book {
                 item = item
@@ -416,6 +421,7 @@ impl Notebook {
                             .child(icon(I::Calendar))
                             .child(div().flex_1().child(self.t("Kalendarz", "Calendar"))),
                         |s, _, cx| {
+                            s.select(None);
                             s.agenda = true;
                             s.calendar(cx);
                         },
@@ -568,6 +574,15 @@ impl Notebook {
             );
         }
         if let Some(book) = book {
+            let count = self.db.inbox.iter().filter(|n| n.book_id == book.id).count();
+            let id = book.id.clone();
+            head = head.child(btn(cx, "notebook-inbox", row().gap_1().child(icon(I::Inbox).size(px(16.)))
+                .child(if self.home.inbox { self.t("Notatki", "Notes") } else { self.t("Skrzynka", "Inbox") })
+                .when(!self.home.inbox && count > 0, |r| r.child(self.caption(count.to_string()))),
+                move |s, _, _| {
+                    if s.home.inbox { s.select(Some(id.clone())); }
+                    else { s.show_inbox(id.clone()); }
+                }).text_color(c.dim));
             head = head
                 .child(
                     btn(
@@ -696,6 +711,9 @@ impl Notebook {
 impl Render for Notebook {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let c = self.colors();
+        if self.feed.reader.is_some() {
+            return self.feed_reader_view(w, cx);
+        }
         let reduce_motion = cx.reduce_motion();
         if reduce_motion
             || self
@@ -761,10 +779,20 @@ impl Render for Notebook {
                 .bg(rgb(0xeeece9))
                 .child(self.sheet_page(session, w, cx));
         }
+        if self.panel == Panel::None && let Some(form) = self.form_settings_page(w, cx) {
+            return root.child(form);
+        }
+        if self.panel == Panel::None && let Some(table) = self.full_table_page(w, cx) {
+            return root.child(table);
+        }
         let page = if self.panel == Panel::PdfViewer {
             motion::Page::Pdf(self.pdf_seq)
         } else if let Some(d) = &self.draft {
             motion::Page::Note(d.body.entity_id())
+        } else if self.home.active {
+            motion::Page::Home
+        } else if self.home.inbox {
+            motion::Page::Inbox(self.library_revision)
         } else if self.agenda {
             motion::Page::Calendar
         } else {
@@ -786,7 +814,12 @@ impl Render for Notebook {
         if frame.animating {
             w.request_animation_frame();
         }
+        if frame.scrim == 0. || page != motion::Page::Home {
+            self.home.search_return = None;
+        }
         let content = match page {
+            motion::Page::Home => self.home_view(w.viewport_size().width - px(if show_sidebar { SIDEBAR_WIDTH } else { 0. }), cx),
+            motion::Page::Inbox(_) => col().size_full().child(self.header(cx)).child(self.inbox_view(cx)),
             motion::Page::Pdf(_) => self.pdf_viewer_view(w, cx),
             motion::Page::Note(_) => self.editor(self.draft.as_ref().unwrap(), w, cx),
             motion::Page::Library(_) | motion::Page::Calendar => {
@@ -832,6 +865,9 @@ impl Render for Notebook {
             root = root.child(self.dialog(w, cx, &frame));
         } else if frame.scrim > 0. {
             root = root.child(crate::panels::dialog_scrim(frame.scrim));
+            if let Some(origin) = self.home.search_return {
+                root = root.child(self.home_search_morph(origin, frame.scrim, w, cx));
+            }
         }
         if let Some(message) = self.message.as_ref() {
             root = root.child(

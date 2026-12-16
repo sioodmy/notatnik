@@ -178,7 +178,18 @@ pub fn sputnik_3d_stage(
     level: f32,
     dark_mode: bool,
     download_progress: Option<u8>,
-) -> impl IntoElement {
+    accent: Rgba,
+) -> impl IntoElement + Styled {
+    let ceramic = move |hex, alpha| {
+        let base = rgb(hex);
+        let tint = 0.36;
+        Hsla::from(Rgba {
+            r: base.r * (1. - tint) + accent.r * tint,
+            g: base.g * (1. - tint) + accent.g * tint,
+            b: base.b * (1. - tint) + accent.b * tint,
+            a: alpha,
+        })
+    };
     let clamped_level = level.clamp(0.0, 1.0);
     canvas(
         |_, _, _| {},
@@ -187,7 +198,7 @@ pub fn sputnik_3d_stage(
             let bh = f32::from(bounds.size.height);
             let cx = f32::from(bounds.origin.x) + bw * 0.5;
             let cy = f32::from(bounds.origin.y) + bh * 0.44;
-            let base_r = (bw.min(bh) * 0.21).clamp(38.0, 68.0);
+            let base_r = (bw.min(bh) * 0.21).clamp(19.0, 68.0);
 
             // Organic zero-gravity floating choreography
             let speed = match phase {
@@ -418,7 +429,7 @@ pub fn sputnik_3d_stage(
                     (tx, ty),
                     (2.3 * bp).max(1.5),
                     (0.68 * tp).max(0.5),
-                    hsla_rgb(rod_hex, 0.98),
+                    ceramic(rod_hex, 0.98),
                 );
                 // Subtle porcelain mounting collar cap if facing camera
                 if a.base_z > -r * 0.15 {
@@ -497,7 +508,7 @@ pub fn sputnik_3d_stage(
                 r,
                 r,
                 64,
-                hsla_rgb(if dark_mode { 0xbcc0c8 } else { 0xd0d3da }, 1.0),
+                ceramic(if dark_mode { 0xbcc0c8 } else { 0xd0d3da }, 1.0),
             );
 
             // Progressive 14-step Lambertian ceramic shading shifted smoothly toward upper-left key light
@@ -522,7 +533,7 @@ pub fn sputnik_3d_stage(
                     radius,
                     radius,
                     52,
-                    hsla_rgb(hex, 0.42 + t * 0.34),
+                    ceramic(hex, 0.42 + t * 0.34),
                 );
             }
 

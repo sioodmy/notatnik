@@ -6,18 +6,35 @@ Lokalna aplikacja do notatek na Linux i Windows (Rust/GPUI) oraz iOS i Android
 (React Native). Notatniki można udostępniać bezpośrednio w domowej sieci lub
 przez Tailscale. Każde urządzenie ma własną kopię i działa również offline.
 
-## Uruchomienie na Linuksie
+## Instalacja na desktopie
 
-Z katalogu repozytorium na NixOS:
+Na Linuksie z Nix, z katalogu repozytorium:
 
 ```sh
-nix-shell --run 'cargo run --locked --manifest-path desktop/Cargo.toml'
+nix run .                 # Uruchamia Sputnika
+nix build .               # Buduje paczkę z aplikacją i demonem
+nix develop               # Środowisko do pracy nad desktopem
 ```
+
+Na Windows uruchom `sputnik-desktop-setup.exe` z wydania desktopowego.
+Instalator dodaje skrót w menu Start i uruchamia synchronizację w tle
+od razu oraz przy każdym logowaniu.
 
 Wymagania dla pozostałych dystrybucji i Windows oraz skróty klawiaturowe
 opisuje [instrukcja desktopowa](desktop/README.md). Telefon wymaga kompilacji
 z natywnym modułem Rust. [Instrukcja mobilna](docs/mobile-build.md) opisuje
 budowanie, instalację i podpisywanie.
+
+## Kanały RSS
+
+Wklej adres kanału RSS, Atom lub JSON Feed w notatce — aplikacja sprawdzi go
+i zamieni w rozwiniętą kartę z najnowszymi pozycjami. Kliknięcie artykułu
+otwiera pełnoekranowy czytnik z oczyszczoną treścią i zdjęciami; jeśli kanał
+zawiera tylko zajawkę, treść jest pobierana i wyodrębniana ze strony artykułu.
+Odświeżanie i otwieranie oryginału są dostępne z karty oraz czytnika. Kanały
+działają bezpośrednio z urządzenia, bez serwera pośredniczącego; treść
+pobranych kanałów i artykułów jest buforowana lokalnie i nie trafia do
+notatek, synchronizacji ani kopii zapasowych.
 
 ## Synchronizacja
 
@@ -37,7 +54,8 @@ na karcie notatki. Możesz zachować oryginał albo równoległą edycję.
    adres interfejsu LAN lub Tailscale i włącz nasłuch.
 2. Utwórz zaproszenie z prawem odczytu albo edycji. Na drugim urządzeniu
    wybierz **Dołącz z kodem** i wklej zaproszenie.
-3. Otwórz obie aplikacje, aby wymieniły zmiany. Możesz również wybrać
+3. Na desktopie synchronizacja działa także po zamknięciu okna. Telefon
+   synchronizuje, gdy aplikacja jest otwarta. Możesz również wybrać
    **Synchronizuj**. Przy sprzecznych edycjach zachowają się obie wersje.
    Odłączenie u wystawcy unieważnia kody tego notatnika.
 

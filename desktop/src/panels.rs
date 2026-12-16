@@ -40,6 +40,8 @@ impl Notebook {
         self.emoji_picker.close();
         self.insert_open = false;
         self.board = None;
+        self.table_edit = None;
+        self.flashcard_edit = None;
         self.pending_files = None;
         if self.panel == Panel::Voice {
             self.sound(audio::Action::Stop);
@@ -59,9 +61,13 @@ impl Notebook {
             self.search_pending = false;
             self.matches.clear();
             self.cursor = 0;
-            self.search_scroll.set_offset(point(px(0.), px(0.)));
+            self.link_results.reset(0);
         }
+        let home_search = self.home.search_origin;
         self.panel = Panel::None;
+        self.home.reset_panel();
+        self.home.search_return = home_search;
+        self.feed.reader = None;
         self.variable_history = None;
         self.variable_picker = None;
         self.delete_target = None;
@@ -136,8 +142,8 @@ impl Notebook {
                 self.scope = self.selected.is_some();
                 let hint = if self.link_search.is_some() {
                     self.t(
-                        "Znajdź miejsce w notatniku…",
-                        "Find a place in this notebook…",
+                        "Znajdź miejsce lub wpisz tytuł…",
+                        "Find a place or enter a title…",
                     )
                 } else {
                     self.t("Szukaj tekstu lub zdjęć…", "Search text or photos…")
@@ -172,6 +178,7 @@ impl Notebook {
     pub fn apply(&mut self, w: &mut Window, cx: &mut Cx) {
         match self.panel {
             Panel::Date => self.apply_date(false, w, cx),
+            Panel::Routine => self.save_routine(w, cx),
             Panel::Search | Panel::NoteSearch if self.link_search.is_none() => {
                 self.open_search_result(None, w, cx);
             }
@@ -294,48 +301,26 @@ impl Notebook {
                 notes.push(&search.note);
             }
             notes.sort_by_key(|n| std::cmp::Reverse(n.modified));
-            let lang = self.db.settings.language.clone();
             self.matches = notes
                 .into_iter()
-                .map(|n| {
-                    let preview = n
-                        .body
-                        .lines()
-                        .find_map(|line| {
-                            if let Some(id) = rich_doc::media_id_from_line(line) {
-                                n.media
-                                    .iter()
-                                    .find(|m| m.id == id)
-                                    .map(|m| m.title.clone())
-                                    .filter(|t| !t.trim().is_empty())
-                            } else {
-                                let clean = plain_snippet(line, &lang, false);
-                                (!clean.is_empty()).then_some(clean)
-                            }
-                        })
-                        .unwrap_or_else(|| {
-                            self.book(&n.book_id)
-                                .map_or_else(String::new, |b| b.name.clone())
-                        });
-                    Hit {
-                        id: n.id.clone(),
-                        line: 0,
-                        text: preview,
-                        column: None,
-                        length: None,
-                        date: String::new(),
-                        start_time: None,
-                        end_time: None,
-                        time_label: None,
-                        media_id: None,
-                        marker_id: None,
-                        marker_y: None,
-                    }
+                .map(|note| Hit {
+                    id: note.id.clone(),
+                    line: 0,
+                    text: String::new(),
+                    column: None,
+                    length: None,
+                    date: String::new(),
+                    start_time: None,
+                    end_time: None,
+                    time_label: None,
+                    media_id: None,
+                    marker_id: None,
+                    marker_y: None,
                 })
                 .collect();
             self.cursor = 0;
             self.scroll_link_preview();
-            self.search_scroll.set_offset(point(px(0.), px(0.)));
+            self.link_results.reset(self.matches.len());
         } else {
             self.search_pending = true;
             let mut cmd = json!({"op":"search","query":query.as_str()});
@@ -343,6 +328,7 @@ impl Notebook {
                 cmd["bookId"] = json!(book_id);
             }
             self.matches.clear();
+            self.link_results.reset(0);
             self.cursor = 0;
             if let Some(search) = &self.link_search {
                 let note = &search.note;
@@ -351,6 +337,110 @@ impl Notebook {
             self.command(Effect::Search(self.search_id), cmd, cx);
         }
         cx.notify();
+    }
+
+    fn link_result_row(&self, i: usize, query_empty: bool, cx: &Cx) -> Div {
+        let c = self.colors();
+        let Some(hit) = self.matches.get(i) else {
+            return div();
+        };
+        let Some(note) = self.search_result_note(&hit.id) else {
+            return div();
+        };
+        let selected = i == self.cursor;
+        let is_marker = hit.marker_id.is_some();
+        let hit_preview = if query_empty {
+            self.recent_note_preview(note)
+        } else if is_marker || hit.line == 0 {
+            hit.text.clone()
+        } else {
+            plain_snippet(&hit.text, &self.db.settings.language, false)
+        };
+        let subtitle = if is_marker {
+            row()
+                .gap_1()
+                .text_size(px(13.))
+                .text_color(c.red)
+                .child(icon(I::Bookmark).size(px(12.)).text_color(c.red))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(hit_preview.trim_start_matches("§ ").to_owned()),
+                )
+        } else {
+            div()
+                .text_size(px(13.))
+                .line_height(px(19.))
+                .text_color(c.dim)
+                .truncate()
+                .child(hit_preview)
+        };
+        let title_str = if note.title.is_empty() {
+            self.t("Bez tytułu", "Untitled").to_owned()
+        } else {
+            note.title.clone()
+        };
+        let lead = if note.emoji.is_empty() {
+            row()
+                .w(px(26.))
+                .h(px(24.))
+                .justify_center()
+                .child(icon(I::FileText).size(px(16.)).text_color(c.dim))
+        } else {
+            row()
+                .w(px(26.))
+                .h(px(24.))
+                .justify_center()
+                .text_size(px(19.))
+                .child(note.emoji.clone())
+        };
+        let content = row()
+            .w_full()
+            .items_start()
+            .gap(px(10.))
+            .child(lead)
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.ink)
+                            .truncate()
+                            .child(title_str),
+                    )
+                    .child(subtitle),
+            )
+            .when(!query_empty && hit.line > 0, |r| {
+                r.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(if selected { c.red } else { c.dim })
+                        .child(format!("L{}", hit.line)),
+                )
+            });
+        div().pb(px(2.)).child(
+            btn_plain(cx, ("hit", i), content, move |s, _, cx| {
+                s.cursor = i;
+                s.scroll_link_preview();
+                cx.notify();
+            })
+            .w_full()
+            .h_auto()
+            .px(px(10.))
+            .py(px(9.))
+            .rounded(px(12.))
+            .justify_start()
+            .border_1()
+            .border_color(if selected { c.line } else { rgba(0x00000000) })
+            .when(selected, |b| b.bg(c.wash))
+            .when(!selected, |b| b.hover(|h| h.bg(c.wash.opacity(0.6)))),
+        )
     }
 
     fn link_search_modal(&self, w: &Window, cx: &Cx) -> Stateful<Div> {
@@ -448,15 +538,7 @@ impl Notebook {
                 .text_color(c.dim),
             );
 
-        let mut list = col()
-            .id("results")
-            .w(relative(0.46))
-            .h(split_h)
-            .p(px(8.))
-            .gap(px(2.))
-            .overflow_y_scroll()
-            .track_scroll(&self.search_scroll);
-
+        let mut list = col().w(relative(0.46)).h(split_h).p(px(8.));
         if !self.matches.is_empty() {
             let summary = if query_empty {
                 format!("{} · {}", self.t("Notatki", "Notes"), self.matches.len())
@@ -475,101 +557,16 @@ impl Notebook {
             );
         }
 
-        for (i, hit) in self.matches.iter().enumerate() {
-            let Some(note) = self.search_result_note(&hit.id) else {
-                continue;
-            };
-            let selected = i == self.cursor;
-            let is_marker = hit.marker_id.is_some();
-            let hit_preview = if is_marker || hit.line == 0 {
-                hit.text.clone()
-            } else {
-                plain_snippet(&hit.text, &self.db.settings.language, false)
-            };
-            let subtitle = if is_marker {
-                row()
-                    .gap_1()
-                    .text_size(px(13.))
-                    .text_color(c.red)
-                    .child(icon(I::Bookmark).size(px(12.)).text_color(c.red))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(hit_preview.trim_start_matches("§ ").to_owned()),
-                    )
-            } else {
-                div()
-                    .text_size(px(13.))
-                    .line_height(px(19.))
-                    .text_color(c.dim)
-                    .truncate()
-                    .child(hit_preview)
-            };
-            let title_str = if note.title.is_empty() {
-                self.t("Bez tytułu", "Untitled").to_owned()
-            } else {
-                note.title.clone()
-            };
-            let lead = if note.emoji.is_empty() {
-                row()
-                    .w(px(26.))
-                    .h(px(24.))
-                    .justify_center()
-                    .child(icon(I::FileText).size(px(16.)).text_color(c.dim))
-            } else {
-                row()
-                    .w(px(26.))
-                    .h(px(24.))
-                    .justify_center()
-                    .text_size(px(19.))
-                    .child(note.emoji.clone())
-            };
-            let content = row()
-                .w_full()
-                .items_start()
-                .gap(px(10.))
-                .child(lead)
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .line_height(px(20.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c.ink)
-                                .truncate()
-                                .child(title_str),
-                        )
-                        .child(subtitle),
-                )
-                .when(!query_empty && hit.line > 0, |r| {
-                    r.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(if selected { c.red } else { c.dim })
-                            .child(format!("L{}", hit.line)),
-                    )
-                });
+        if !self.matches.is_empty() {
             list = list.child(
-                btn_plain(cx, ("hit", i), content, move |s, _, cx| {
-                    s.cursor = i;
-                    s.scroll_link_preview();
-                    cx.notify();
-                })
-                .w_full()
-                .h_auto()
-                .px(px(10.))
-                .py(px(9.))
-                .rounded(px(12.))
-                .justify_start()
-                .border_1()
-                .border_color(if selected { c.line } else { rgba(0x00000000) })
-                .when(selected, |b| b.bg(c.wash))
-                .when(!selected, |b| b.hover(|h| h.bg(c.wash.opacity(0.6)))),
+                gpui::list(
+                    self.link_results.clone(),
+                    cx.processor(move |s, i, _, cx| {
+                        s.link_result_row(i, query_empty, cx).into_any_element()
+                    }),
+                )
+                .flex_1()
+                .min_h_0(),
             );
         }
 
@@ -663,6 +660,31 @@ impl Notebook {
             );
         }
 
+        let format = row().gap_1().p(px(3.)).rounded_md().bg(c.wash).children(
+            [
+                (false, I::Link2, self.t("Pigułka", "Pill")),
+                (true, I::FileText, self.t("Karta", "Card")),
+            ]
+            .into_iter()
+            .map(|(preview, glyph, title)| {
+                btn_plain(
+                    cx,
+                    ("link-format", usize::from(preview)),
+                    row().gap_1().child(icon(glyph).size(px(14.))).child(title),
+                    move |s, _, cx| {
+                        if let Some(search) = &mut s.link_search {
+                            search.preview = preview;
+                        }
+                        cx.notify();
+                    },
+                )
+                .h(px(27.))
+                .when(link.preview == preview, |button| {
+                    button.bg(c.paper).text_color(c.ink)
+                })
+                .hover(|button| button.text_color(c.ink))
+            }),
+        );
         let footer = row()
             .px(px(20.))
             .py(px(11.))
@@ -671,11 +693,7 @@ impl Notebook {
             .border_color(c.line)
             .text_size(px(12.))
             .text_color(c.dim)
-            .child(kbd("↑"))
-            .child(kbd("↓"))
-            .child(self.t("Nawigacja", "Navigate"))
-            .child(div().ml(px(6.)).child(kbd("esc")))
-            .child(self.t("Zamknij", "Close"))
+            .child(format)
             .child(space())
             .when(!self.matches.is_empty(), |r| {
                 r.child(
@@ -696,6 +714,49 @@ impl Notebook {
                 )
             });
 
+        let create = btn_plain(
+            cx,
+            "create-subnote",
+            row()
+                .w_full()
+                .gap_2()
+                .child(
+                    row()
+                        .size(px(29.))
+                        .justify_center()
+                        .rounded_md()
+                        .bg(c.peach)
+                        .child(icon(I::Plus).size(px(17.)).text_color(c.red)),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.t("Utwórz podnotatkę", "Create subnote")),
+                        )
+                        .child(div().truncate().text_xs().text_color(c.dim).child(
+                            if query_empty {
+                                self.t(
+                                    "Nowa notatka z linkiem w bieżącej",
+                                    "A new note linked here",
+                                )
+                                .to_owned()
+                            } else {
+                                query_text.trim().to_owned()
+                            },
+                        )),
+                )
+                .child(icon(I::ArrowRight).size(px(15.)).text_color(c.dim)),
+            |s, w, cx| s.create_subnote(w, cx),
+        )
+        .h(px(53.))
+        .w_full()
+        .hover(|button| button.bg(c.wash));
+
         col()
             .id("link-search-modal")
             .w(modal_w)
@@ -706,6 +767,14 @@ impl Notebook {
             .border_color(c.line)
             .overflow_hidden()
             .child(top)
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(c.line)
+                    .child(create),
+            )
             .child(row().items_stretch().child(list).child(detail))
             .child(footer)
     }
@@ -1292,6 +1361,14 @@ impl Notebook {
             .child(dialog_scrim(frame.scrim))
             .occlude();
         let surface = frame.panel_enter;
+        if matches!(self.panel, Panel::Routine | Panel::QuickDestination | Panel::FileQuick) {
+            return overlay.items_center().child(dialog_surface(self.home_panel(cx), surface, false));
+        }
+        if self.panel == Panel::Search && surface < 1.
+            && let Some(origin) = self.home.search_origin
+        {
+            return overlay.child(self.home_search_morph(origin, surface, w, cx));
+        }
         if self.panel == Panel::Gallery {
             return overlay.child(dialog_surface(self.gallery(w, cx), surface, true));
         }

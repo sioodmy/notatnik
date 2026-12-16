@@ -4,32 +4,39 @@ import { FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 import { advance, today } from './dates';
 import { Action, Button, Field, Icon, Layer, Sheet, Txt, noteTypeface, styles, useBack, useUI } from './ui';
 import { VariableChart } from './VariableChart';
-import { valueLabel, variableNameLabel, type VariableBook, type VariableChange, type VariableChip, type VariableProblem } from './variables';
+import { valueLabel, variableNameLabel, variableOperationLabel, type VariableBook, type VariableChange, type VariableChip, type VariableProblem } from './variables';
 
 export const variableChipText = { fontSize: 14, includeFontPadding: false, ...noteTypeface('500') };
 export const variableChipValue = { ...noteTypeface('700') };
+export const variableChipOperation = { fontSize: 12.5, includeFontPadding: false, ...noteTypeface('600') };
+export const variableChipArrow = { fontSize: 13, includeFontPadding: false, ...noteTypeface('500') };
 export const variableChipHeight = 26;
 const chipPadding = 10;
 const chipGap = 7;
 const brainSize = 15;
-export const variableChipExtraWidth = chipPadding * 2 + chipGap * 2 + brainSize;
 
 export function variableChipContent(chip: VariableChip) {
   return {
     result: chip.value != null ? valueLabel(chip.value) : chip.problem === 'undefined' ? '…' : '!',
     name: variableNameLabel(chip),
+    operation: chip.occurrences?.length ? undefined : variableOperationLabel(chip),
   };
+}
+
+export function variableChipExtraWidth(chip: VariableChip) {
+  return chipPadding * 2 + brainSize + chipGap * (variableChipContent(chip).operation ? 4 : 2);
 }
 
 export function InlineVariable({ chip, open, selected, inline, width, height }: {
   chip: VariableChip; selected?: boolean; open?: (names: string[]) => void; inline?: boolean; width?: number; height?: number;
 }) {
   const { c, t } = useUI();
-  const { name, result } = variableChipContent(chip);
+  const { name, result, operation } = variableChipContent(chip);
   const color = selected ? c.onButton : c.accent;
   const backgroundColor = selected ? c.button : c.tint;
+  const badgeBackground = selected ? `${c.onButton}2e` : `${c.accent}22`;
   const hint = t('Pokaż historię zmiennych', 'Show variable history');
-  const label = `${name}, ${result}`;
+  const label = operation ? `${name}, ${operation} → ${result}` : `${name}, ${result}`;
   const onPress = open ? () => open(chip.groupNames?.length ? chip.groupNames : chip.names) : undefined;
   const brain = <MaterialCommunityIcons name="brain" size={brainSize} color={color} accessible={false} allowFontScaling={false} />;
   if (chip.occurrences?.length) {
@@ -56,7 +63,9 @@ export function InlineVariable({ chip, open, selected, inline, width, height }: 
     <Text accessibilityLabel={label} accessibilityRole={open ? 'button' : undefined} accessibilityHint={open ? hint : undefined}
       onPress={onPress ? event => { event.stopPropagation(); onPress(); } : undefined}
       style={[variableChipText, { color, backgroundColor }]}>
-      {'\u00a0\u00a0'}{brain}{'\u00a0\u00a0'}{name}{'\u00a0\u00a0'}<Text style={variableChipValue}>{result}</Text>{'\u00a0\u00a0'}
+      {'\u00a0\u00a0'}{brain}{'\u00a0\u00a0'}{name}
+      {operation && <>{'\u00a0'}<Text style={[variableChipOperation, { color, backgroundColor: badgeBackground }]}>{operation}</Text>{'\u00a0→'}</>}
+      {'\u00a0\u00a0'}<Text style={variableChipValue}>{result}</Text>{'\u00a0\u00a0'}
     </Text>
   );
   return <Pressable accessibilityLabel={label} accessibilityRole={open ? 'button' : undefined} accessibilityHint={open ? hint : undefined}
@@ -67,6 +76,12 @@ export function InlineVariable({ chip, open, selected, inline, width, height }: 
     }]}>
     {brain}
     <Text numberOfLines={1} style={[variableChipText, { color, flexShrink: 1 }]}>{name}</Text>
+    {operation && <>
+      <View style={{ borderRadius: 5, paddingHorizontal: 5, paddingVertical: 1, backgroundColor: badgeBackground }}>
+        <Text numberOfLines={1} style={[variableChipOperation, { color }]}>{operation}</Text>
+      </View>
+      <Text numberOfLines={1} style={[variableChipArrow, { color, opacity: 0.65 }]}>→</Text>
+    </>}
     <Text numberOfLines={1} style={[variableChipText, variableChipValue, { color, maxWidth: '65%' }]}>{result}</Text>
   </Pressable>;
 }

@@ -12,6 +12,8 @@ use super::model::{
     EraserMode, FontKind, NibKind, PaperStyle, PointF, RectF, ShapeKind, StabilizerLevel,
     StrokeStyle, ToolKind,
 };
+use super::tablet::StylusAction;
+use crate::{Colors, themes};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{prelude::*, *};
 use gpui_component::Icon;
@@ -142,6 +144,7 @@ fn icon_btn_toned(
     h_px: f32,
     action: impl Fn(&mut CanvasEditor, &mut Window, &mut Context<CanvasEditor>) + 'static,
 ) -> Stateful<Div> {
+    let c = themes::active(cx);
     let base = div()
         .id(id)
         .relative()
@@ -155,19 +158,19 @@ fn icon_btn_toned(
         .child(content);
 
     if disabled {
-        return base.opacity(0.32).text_color(rgb(0x6c655f));
+        return base.opacity(0.32).text_color(c.dim);
     }
 
     let styled = if danger {
-        base.text_color(rgb(0x4a433d))
-            .hover(|b| b.bg(rgb(0xf5eaf2)).text_color(rgb(0x853e67)))
+        base.text_color(c.ink)
+            .hover(|b| b.bg(c.peach).text_color(c.red))
     } else if active {
-        base.bg(rgb(0xedf0fb))
-            .text_color(rgb(0x484f86))
-            .hover(|b| b.bg(rgb(0xe1e6f8)))
+        base.bg(c.peach)
+            .text_color(c.red)
+            .hover(|b| b.bg(c.peach.blend(c.red.opacity(0.10))))
     } else {
-        base.text_color(rgb(0x4a433d))
-            .hover(|b| b.bg(rgba(0x2624230d)).text_color(rgb(0x1f1c1a)))
+        base.text_color(c.ink)
+            .hover(|b| b.bg(c.wash).text_color(c.ink))
     };
 
     styled
@@ -180,17 +183,17 @@ fn icon_btn_toned(
         }))
 }
 
-fn divider_v(h_px: f32) -> Div {
+fn divider_v(c: Colors, h_px: f32) -> Div {
     div()
         .flex_none()
         .w(px(1.))
         .h(px(h_px))
         .mx(px(3.))
-        .bg(rgb(0xe8e2da))
+        .bg(c.line)
 }
 
-fn divider_h() -> Div {
-    div().w_full().h(px(1.)).my(px(4.)).bg(rgb(0xede7df))
+fn divider_h(c: Colors) -> Div {
+    div().w_full().h(px(1.)).my(px(4.)).bg(c.line)
 }
 
 enum JumpTarget {
@@ -208,11 +211,13 @@ struct JumpItem {
 
 impl Render for CanvasEditor {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = themes::active(cx);
         v_col()
             .id("sheet-editor-root")
+            .text_color(c.ink)
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(rgb(0xeeece9))
+            .bg(c.wash)
             .font_family(APP_FONT_SANS)
             .on_key_up(cx.listener(|s, e: &KeyUpEvent, _, cx| {
                 if e.keystroke.key == "space" && s.space_held {
@@ -262,6 +267,7 @@ impl CanvasEditor {
     // -----------------------------------------------------------------------
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> Div {
+        let c = themes::active(cx);
         let can_undo = !self.read_only && self.history.can_undo();
         let can_redo = !self.read_only && self.history.can_redo();
         let paper_tip_title = match self.scene.paper {
@@ -296,7 +302,7 @@ impl CanvasEditor {
                     .w(px(5.))
                     .h(px(5.))
                     .rounded_full()
-                    .bg(rgb(0x484f86)),
+                    .bg(c.red),
             )
         })
         .tooltip(sheet_tooltip(
@@ -316,21 +322,21 @@ impl CanvasEditor {
                 .child(
                     h_row()
                         .gap(px(4.))
-                        .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(rgb(0x4a433d)))
-                        .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(rgb(0x4a433d))),
+                        .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(c.ink))
+                        .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(c.ink)),
                 )
                 .child(
                     h_row()
                         .gap(px(4.))
-                        .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(rgb(0x4a433d)))
-                        .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(rgb(0x4a433d))),
+                        .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(c.ink))
+                        .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(c.ink)),
                 ),
             PaperStyle::Grid => div()
                 .w(px(14.))
                 .h(px(14.))
                 .rounded(px(3.))
                 .border_1()
-                .border_color(rgb(0x6c655f))
+                .border_color(c.dim)
                 .relative()
                 .child(
                     div()
@@ -339,7 +345,7 @@ impl CanvasEditor {
                         .top_0()
                         .bottom_0()
                         .w(px(1.))
-                        .bg(rgb(0x8e867e)),
+                        .bg(c.dim),
                 )
                 .child(
                     div()
@@ -348,21 +354,21 @@ impl CanvasEditor {
                         .left_0()
                         .right_0()
                         .h(px(1.))
-                        .bg(rgb(0x8e867e)),
+                        .bg(c.dim),
                 ),
             PaperStyle::Ruled => v_col()
                 .w(px(14.))
                 .h(px(12.))
                 .justify_between()
-                .child(div().w_full().h(px(1.5)).rounded_full().bg(rgb(0x5c544e)))
-                .child(div().w_full().h(px(1.5)).rounded_full().bg(rgb(0x5c544e)))
-                .child(div().w_full().h(px(1.5)).rounded_full().bg(rgb(0x5c544e))),
+                .child(div().w_full().h(px(1.5)).rounded_full().bg(c.ink))
+                .child(div().w_full().h(px(1.5)).rounded_full().bg(c.ink))
+                .child(div().w_full().h(px(1.5)).rounded_full().bg(c.ink)),
             PaperStyle::Blank => div()
                 .w(px(13.))
                 .h(px(14.))
                 .rounded(px(3.))
                 .border_1()
-                .border_color(rgb(0x7c746c)),
+                .border_color(c.dim),
         };
 
         let paper_btn = icon_btn(
@@ -439,14 +445,10 @@ impl CanvasEditor {
             .w(px(34.))
             .h(px(30.))
             .rounded(px(9.))
-            .bg(if self.saving {
-                rgb(0xa9afc8)
-            } else {
-                rgb(0x484f86)
-            })
-            .text_color(rgb(0xffffff))
+            .bg(if self.saving { c.line } else { c.red })
+            .text_color(c.paper)
             .cursor_pointer()
-            .hover(|b| b.bg(rgb(0x383e72)))
+            .hover(|b| b.bg(c.red))
             .active(|b| b.opacity(0.8))
             .child(ic(if self.read_only { I::X } else { I::Check }, 16.))
             .tooltip(sheet_tooltip(
@@ -470,9 +472,9 @@ impl CanvasEditor {
             .flex_none()
             .px(px(12.))
             .gap(px(6.))
-            .bg(rgba(0xfcfbfaf6))
+            .bg(c.paper)
             .border_b_1()
-            .border_color(rgb(0xe8e2da))
+            .border_color(c.line)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(toc_btn)
             .child(div().w(px(230.)).min_w(px(120.)).child(if self.read_only {
@@ -481,7 +483,7 @@ impl CanvasEditor {
                     .truncate()
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x242120))
+                    .text_color(c.ink)
                     .child(self.active_title(cx))
                     .into_any_element()
             } else {
@@ -499,9 +501,9 @@ impl CanvasEditor {
                         .px(px(9.))
                         .py(px(3.))
                         .rounded(px(999.))
-                        .bg(rgb(0xedf0fb))
+                        .bg(c.peach)
                         .text_size(px(11.5))
-                        .text_color(rgb(0x484f86))
+                        .text_color(c.red)
                         .truncate()
                         .child(msg),
                 )
@@ -538,7 +540,7 @@ impl CanvasEditor {
                         None,
                     )),
                 )
-                .child(divider_v(16.))
+                .child(divider_v(c, 16.))
             })
             .child(
                 icon_btn(
@@ -575,7 +577,7 @@ impl CanvasEditor {
                     .px(px(3.))
                     .gap(px(1.))
                     .rounded(px(9.))
-                    .bg(rgb(0xf3efe9))
+                    .bg(c.wash)
                     .child(
                         icon_btn(
                             cx,
@@ -603,8 +605,8 @@ impl CanvasEditor {
                             .rounded(px(6.))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x4a433d))
-                            .hover(|b| b.bg(rgba(0xffffffc0)).text_color(rgb(0x1f1c1a)))
+                            .text_color(c.ink)
+                            .hover(|b| b.bg(c.wash).text_color(c.ink))
                             .cursor_pointer()
                             .child(format!("{zoom_pct}%"))
                             .tooltip(sheet_tooltip("Dopasuj szerokość A4", Some("Ctrl+0"), None))
@@ -629,7 +631,7 @@ impl CanvasEditor {
                         )),
                     ),
             )
-            .child(divider_v(16.))
+            .child(divider_v(c, 16.))
             .child(done_btn)
     }
 
@@ -638,6 +640,7 @@ impl CanvasEditor {
     // -----------------------------------------------------------------------
 
     pub fn render_canvas_overlays(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = themes::active(cx);
         let mut out = Vec::new();
         let vp = self.viewport();
         let stage_w = f32::from(self.last_stage_bounds.size.width).max(320.0);
@@ -677,7 +680,7 @@ impl CanvasEditor {
                 .rounded(px(5.))
                 .bg(hex_to_rgba(&hex, 232))
                 .border_1()
-                .border_color(rgba(0xffffffcc))
+                .border_color(c.wash)
                 .shadow_sm()
                 .flex()
                 .items_center()
@@ -687,7 +690,7 @@ impl CanvasEditor {
                 } else {
                     CursorStyle::ResizeUpDown
                 })
-                .child(div().w(px(4.)).h(px(4.)).rounded_full().bg(rgb(0xfffefa)))
+                .child(div().w(px(4.)).h(px(4.)).rounded_full().bg(c.paper))
                 .tooltip(sheet_tooltip(
                     crumb,
                     None,
@@ -765,9 +768,9 @@ impl CanvasEditor {
                 .py(px(4.))
                 .gap(px(2.))
                 .rounded(px(12.))
-                .bg(rgba(0xfcfbfaf6))
+                .bg(c.paper)
                 .border_1()
-                .border_color(rgba(0x3a32271e))
+                .border_color(c.line)
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
@@ -832,7 +835,7 @@ impl CanvasEditor {
                             None,
                         )),
                     )
-                    .child(divider_v(16.));
+                    .child(divider_v(c, 16.));
             }
 
             if let Some(math_el) = single_math {
@@ -856,7 +859,7 @@ impl CanvasEditor {
                             None,
                         )),
                     )
-                    .child(divider_v(16.));
+                    .child(divider_v(c, 16.));
             }
 
             if has_recolorable {
@@ -864,6 +867,7 @@ impl CanvasEditor {
                     let active = first_color.eq_ignore_ascii_case(hex);
                     let hex_s = (*hex).to_owned();
                     bar = bar.child(swatch_dot(
+                        c,
                         ("sel-col", i),
                         hex,
                         name,
@@ -875,7 +879,7 @@ impl CanvasEditor {
                         }),
                     ));
                 }
-                bar = bar.child(divider_v(16.));
+                bar = bar.child(divider_v(c, 16.));
             }
 
             bar = bar
@@ -955,7 +959,7 @@ impl CanvasEditor {
             let bw = f32::from(box_rect.size.width).clamp(180.0, (stage_w - bx - 12.0).max(180.0));
             let fk = FontKind::from_code(d.font_family);
             let fs = (d.font_size * vp.zoom).clamp(11.0, 72.0);
-            let text_col = hex_to_rgba(&d.color, 255);
+            let text_col = self.canvas_ink(&d.color, 4.5);
 
             let toolbar = h_row()
                 .id("sheet-inline-text-tools")
@@ -967,9 +971,9 @@ impl CanvasEditor {
                 .py(px(3.))
                 .gap(px(2.))
                 .rounded(px(10.))
-                .bg(rgba(0xfcfbfaf6))
+                .bg(c.paper)
                 .border_1()
-                .border_color(rgba(0x3a32271e))
+                .border_color(c.line)
                 .shadow_md()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(font_switch_pill(
@@ -993,7 +997,7 @@ impl CanvasEditor {
                     fk == FontKind::Mono,
                     Some(FontKind::Mono.code()),
                 ))
-                .child(divider_v(14.))
+                .child(divider_v(c, 14.))
                 .child(
                     icon_btn(
                         cx,
@@ -1030,7 +1034,7 @@ impl CanvasEditor {
                     )
                     .tooltip(sheet_tooltip("Większa czcionka", None, None)),
                 )
-                .child(divider_v(14.))
+                .child(divider_v(c, 14.))
                 .child(
                     icon_btn(
                         cx,
@@ -1076,9 +1080,9 @@ impl CanvasEditor {
                 .px(px(6.))
                 .py(px(2.))
                 .rounded(px(8.))
-                .bg(rgba(0xfffefaea))
+                .bg(c.paper)
                 .border_1()
-                .border_color(rgba(0x484f8666))
+                .border_color(c.red.opacity(0.40))
                 .shadow_sm()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -1119,13 +1123,9 @@ impl CanvasEditor {
                 .p(px(10.))
                 .gap(px(7.))
                 .rounded(px(14.))
-                .bg(rgba(0xfcfbfaf8))
+                .bg(c.paper)
                 .border_1()
-                .border_color(if d.error.is_some() {
-                    rgb(0x9b5279)
-                } else {
-                    rgb(0xe2dbd2)
-                })
+                .border_color(if d.error.is_some() { c.red } else { c.line })
                 .shadow_xl()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
@@ -1232,12 +1232,12 @@ impl CanvasEditor {
                             .px(px(7.))
                             .py(px(2.))
                             .rounded(px(6.))
-                            .bg(rgb(0xf2ede6))
-                            .hover(|b| b.bg(rgb(0xedf0fb)).text_color(rgb(0x484f86)))
+                            .bg(c.wash)
+                            .hover(|b| b.bg(c.peach).text_color(c.red))
                             .cursor_pointer()
                             .text_size(px(11.5))
                             .font_family("DejaVu Sans Mono")
-                            .text_color(rgb(0x4a433d))
+                            .text_color(c.ink)
                             .child(sym.clone())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |_, _, w, cx| {
@@ -1253,12 +1253,7 @@ impl CanvasEditor {
             }
 
             if !hint_str.is_empty() {
-                card = card.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(0x7c746c))
-                        .child(hint_str),
-                );
+                card = card.child(div().text_size(px(11.)).text_color(c.dim).child(hint_str));
             }
 
             if let Some(err) = &d.error {
@@ -1267,9 +1262,9 @@ impl CanvasEditor {
                         .px(px(8.))
                         .py(px(4.))
                         .rounded(px(8.))
-                        .bg(rgb(0xf5eaf2))
+                        .bg(c.peach)
                         .text_size(px(11.5))
-                        .text_color(rgb(0x484f86))
+                        .text_color(c.red)
                         .child(err.clone()),
                 );
             }
@@ -1285,11 +1280,11 @@ impl CanvasEditor {
                             .px(px(8.))
                             .py(px(4.))
                             .rounded(px(8.))
-                            .bg(rgb(0xf5f1eb))
-                            .hover(|b| b.bg(rgb(0xedf0fb)).text_color(rgb(0x484f86)))
+                            .bg(c.wash)
+                            .hover(|b| b.bg(c.peach).text_color(c.red))
                             .cursor_pointer()
                             .text_size(px(11.5))
-                            .text_color(rgb(0x3a342f))
+                            .text_color(c.ink)
                             .child(*lbl)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |_, _, w, cx| {
@@ -1334,20 +1329,20 @@ impl CanvasEditor {
                         .py(px(6.))
                         .gap(px(8.))
                         .rounded(px(999.))
-                        .bg(rgba(0xf9fafff8))
+                        .bg(c.paper)
                         .border_1()
-                        .border_color(rgb(0xdce1f4))
-                        .text_color(rgb(0x333958))
+                        .border_color(c.line)
+                        .text_color(c.ink)
                         .shadow_md()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(ic(I::WandSparkles, 14.).text_color(rgb(0x484f86)))
+                        .child(ic(I::WandSparkles, 14.).text_color(c.red))
                         .child(div().text_size(px(12.)).child(detail))
                         .child(
                             div()
                                 .id("ocr-cancel-btn")
                                 .cursor_pointer()
-                                .text_color(rgb(0x6a728c))
-                                .hover(|b| b.text_color(rgb(0x333958)))
+                                .text_color(c.dim)
+                                .hover(|b| b.text_color(c.ink))
                                 .child(ic(I::X, 13.))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     cx.stop_propagation();
@@ -1375,22 +1370,10 @@ impl CanvasEditor {
                         .py(px(6.))
                         .gap(px(8.))
                         .rounded(px(999.))
-                        .bg(if toast.is_error {
-                            rgb(0xf8f1f7)
-                        } else {
-                            rgb(0xf9faff)
-                        })
+                        .bg(if toast.is_error { c.wash } else { c.paper })
                         .border_1()
-                        .border_color(if toast.is_error {
-                            rgb(0xe6d3e2)
-                        } else {
-                            rgb(0xdce1f4)
-                        })
-                        .text_color(if toast.is_error {
-                            rgb(0x853e67)
-                        } else {
-                            rgb(0x333958)
-                        })
+                        .border_color(if toast.is_error { c.line } else { c.line })
+                        .text_color(if toast.is_error { c.red } else { c.ink })
                         .shadow_md()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
@@ -1404,7 +1387,7 @@ impl CanvasEditor {
                             el.child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0x626980))
+                                    .text_color(c.dim)
                                     .truncate()
                                     .child(toast.summary.clone()),
                             )
@@ -1429,6 +1412,7 @@ impl CanvasEditor {
     // -----------------------------------------------------------------------
 
     fn render_bottom_dock(&self, cx: &mut Context<Self>) -> Div {
+        let c = themes::active(cx);
         let shape_icon = match self.last_shape {
             ShapeKind::Rectangle => I::Square,
             ShapeKind::Ellipse => I::Circle,
@@ -1441,7 +1425,7 @@ impl CanvasEditor {
         } else if self.ocr_state.status == "ready" {
             Some(rgb(0x356e4d))
         } else if self.ocr_state.status == "error" {
-            Some(rgb(0x853e67))
+            Some(c.red)
         } else {
             None
         };
@@ -1453,9 +1437,9 @@ impl CanvasEditor {
             .py(px(5.))
             .gap(px(2.))
             .rounded(px(16.))
-            .bg(rgba(0xfcfbfaf4))
+            .bg(c.paper)
             .border_1()
-            .border_color(rgba(0x3a32271a))
+            .border_color(c.line)
             .shadow_xl()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
@@ -1523,8 +1507,8 @@ impl CanvasEditor {
                         .h(px(6.))
                         .rounded_full()
                         .border_1()
-                        .border_color(rgb(0xfffefa))
-                        .bg(hex_to_rgba(self.active_ink_color(), 255)),
+                        .border_color(c.paper)
+                        .bg(self.canvas_ink(self.active_ink_color(), 4.5)),
                 )
                 .tooltip(sheet_tooltip(
                     "Pióro",
@@ -1589,7 +1573,7 @@ impl CanvasEditor {
                     Some("Prawy przycisk myszy też maże · kliknij ponownie dla trybu".into()),
                 )),
             )
-            .child(divider_v(20.))
+            .child(divider_v(c, 20.))
             .child(
                 icon_btn(
                     cx,
@@ -1680,6 +1664,28 @@ impl CanvasEditor {
                     None,
                     Some("Obraz z pliku, znacznik na kartce lub zadania PDF".into()),
                 )),
+            )
+            .child(divider_v(c, 20.))
+            .child(
+                icon_btn(
+                    cx,
+                    "dock-stylus",
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Rysik"),
+                    self.dock_menu == Some(DockMenu::Stylus),
+                    false,
+                    54.,
+                    34.,
+                    |s, _, cx| {
+                        s.stylus_detected = None;
+                        s.dock_menu =
+                            (s.dock_menu != Some(DockMenu::Stylus)).then_some(DockMenu::Stylus);
+                        cx.notify();
+                    },
+                )
+                .tooltip(sheet_tooltip("Przyciski rysika", None, None)),
             );
 
         div()
@@ -1693,19 +1699,84 @@ impl CanvasEditor {
     }
 
     fn render_dock_popover(&self, menu: DockMenu, cx: &mut Context<Self>) -> Div {
+        let c = themes::active(cx);
         let mut pop = v_col()
             .id("sheet-dock-popover")
             .occlude()
             .p(px(8.))
             .gap(px(5.))
             .rounded(px(14.))
-            .bg(rgba(0xfcfbfaf8))
+            .bg(c.paper)
             .border_1()
-            .border_color(rgba(0x3a32271e))
+            .border_color(c.line)
             .shadow_xl()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         match menu {
+            DockMenu::Stylus => {
+                let options = [
+                    (StylusAction::Erase, "Gumka"),
+                    (StylusAction::Pan, "Przesuwanie kartki"),
+                    (StylusAction::Pen, "Pióro"),
+                    (StylusAction::Select, "Zaznaczanie i ruch"),
+                    (StylusAction::Lasso, "Magiczne lasso"),
+                    (StylusAction::None, "Bez skrótu"),
+                ];
+                let mut columns = h_row().items_start().gap(px(8.));
+                for (secondary, title, active) in [
+                    (false, "Przycisk 1", self.stylus_bindings.primary),
+                    (true, "Przycisk 2", self.stylus_bindings.secondary),
+                ] {
+                    let mut column = v_col()
+                        .gap(px(2.))
+                        .p(px(4.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if self.stylus_detected == Some(secondary) {
+                            c.red
+                        } else {
+                            c.line
+                        })
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_size(px(12.))
+                                .text_color(c.dim)
+                                .child(title),
+                        );
+                    for (index, (action, label)) in options.into_iter().enumerate() {
+                        column = column.child(icon_btn(
+                            cx,
+                            (title, index),
+                            h_row()
+                                .w_full()
+                                .px_2()
+                                .gap_1()
+                                .text_size(px(12.))
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .when(active == action, |el| el.child(ic(I::Check, 12.))),
+                                )
+                                .child(label),
+                            active == action,
+                            false,
+                            136.,
+                            27.,
+                            move |s, _, cx| s.bind_stylus_button(secondary, action, cx),
+                        ));
+                    }
+                    columns = columns.child(column);
+                }
+                pop = pop
+                    .child(div().px_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Przyciski rysika"))
+                    .child(columns)
+                    .child(
+                        div().px_1().max_w(px(310.)).text_size(px(11.)).text_color(c.dim)
+                            .child("Naciśnij przycisk nad kartką, aby go rozpoznać. Przytrzymaj go podczas pracy, aby użyć przypisanego narzędzia."),
+                    );
+            }
             DockMenu::Pen => {
                 let nibs = [
                     (
@@ -1756,7 +1827,7 @@ impl CanvasEditor {
                         )),
                     );
                 }
-                pop = pop.child(nib_row).child(divider_h());
+                pop = pop.child(nib_row).child(divider_h(c));
 
                 let mut col_row = h_row().gap(px(6.)).justify_center().px(px(4.));
                 if self.nib == NibKind::Highlighter {
@@ -1764,6 +1835,7 @@ impl CanvasEditor {
                         let active = self.highlight_color.eq_ignore_ascii_case(hex);
                         let hex_s = (*hex).to_owned();
                         col_row = col_row.child(swatch_dot(
+                            c,
                             ("hl-col", i),
                             hex,
                             name,
@@ -1781,6 +1853,7 @@ impl CanvasEditor {
                         let active = self.pen_color.eq_ignore_ascii_case(hex);
                         let hex_s = (*hex).to_owned();
                         col_row = col_row.child(swatch_dot(
+                            c,
                             ("pen-col", i),
                             hex,
                             name,
@@ -1797,7 +1870,7 @@ impl CanvasEditor {
                 pop = pop.child(col_row);
 
                 if self.nib != NibKind::Highlighter {
-                    pop = pop.child(divider_h());
+                    pop = pop.child(divider_h(c));
                     let mut opts_row = h_row().gap(px(3.)).justify_center().items_center();
                     for (i, (w_val, label)) in PEN_WIDTHS.iter().enumerate() {
                         let dot_sz = (*w_val * 2.2 + 2.5).clamp(4.0, 14.0);
@@ -1811,7 +1884,7 @@ impl CanvasEditor {
                                     .w(px(dot_sz))
                                     .h(px(dot_sz))
                                     .rounded_full()
-                                    .bg(if active { rgb(0x484f86) } else { rgb(0x3a342f) }),
+                                    .bg(if active { c.red } else { c.ink }),
                                 active,
                                 false,
                                 28.,
@@ -1824,7 +1897,7 @@ impl CanvasEditor {
                             .tooltip(sheet_tooltip(*label, None, None)),
                         );
                     }
-                    opts_row = opts_row.child(divider_v(16.));
+                    opts_row = opts_row.child(divider_v(c, 16.));
                     let stabs = [
                         (StabilizerLevel::Off, "Stabilizacja: Wył.", 3.5),
                         (StabilizerLevel::Light, "Stabilizacja: Lekka", 6.5),
@@ -1839,20 +1912,8 @@ impl CanvasEditor {
                                 h_row()
                                     .gap(px(1.5))
                                     .items_end()
-                                    .child(
-                                        div()
-                                            .w(px(2.5))
-                                            .h(px(3.5))
-                                            .rounded_full()
-                                            .bg(rgb(0x4a433d)),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(2.5))
-                                            .h(px(bar_h))
-                                            .rounded_full()
-                                            .bg(rgb(0x4a433d)),
-                                    ),
+                                    .child(div().w(px(2.5)).h(px(3.5)).rounded_full().bg(c.ink))
+                                    .child(div().w(px(2.5)).h(px(bar_h)).rounded_full().bg(c.ink)),
                                 active,
                                 false,
                                 26.,
@@ -1959,7 +2020,7 @@ impl CanvasEditor {
                             Some("Maże tylko odręczne pociągnięcia".into()),
                         )),
                     );
-                pop = pop.child(row1).child(divider_h());
+                pop = pop.child(row1).child(divider_h(c));
 
                 let mut row2 = h_row().gap(px(4.)).justify_center();
                 for (i, (sz, lbl)) in ERASER_SIZES.iter().enumerate() {
@@ -1975,7 +2036,7 @@ impl CanvasEditor {
                                 .h(px(dot))
                                 .rounded_full()
                                 .border(px(1.5))
-                                .border_color(if active { rgb(0x484f86) } else { rgb(0x4a433d) }),
+                                .border_color(if active { c.red } else { c.ink }),
                             active,
                             false,
                             28.,
@@ -1988,7 +2049,7 @@ impl CanvasEditor {
                         .tooltip(sheet_tooltip(*lbl, None, None)),
                     );
                 }
-                row2 = row2.child(divider_v(16.)).child(
+                row2 = row2.child(divider_v(c, 16.)).child(
                     danger_icon_btn(
                         cx,
                         "er-clear-all",
@@ -2033,13 +2094,14 @@ impl CanvasEditor {
                         .tooltip(sheet_tooltip(title, sc, None)),
                     );
                 }
-                pop = pop.child(r1).child(divider_h());
+                pop = pop.child(r1).child(divider_h(c));
 
                 let mut r2 = h_row().gap(px(5.)).justify_center().px(px(2.));
                 for (i, (hex, name)) in PEN_COLORS.iter().enumerate() {
                     let active = self.pen_color.eq_ignore_ascii_case(hex);
                     let hex_s = (*hex).to_owned();
                     r2 = r2.child(swatch_dot(
+                        c,
                         ("sh-scol", i),
                         hex,
                         name,
@@ -2052,11 +2114,12 @@ impl CanvasEditor {
                         }),
                     ));
                 }
-                r2 = r2.child(divider_v(14.));
+                r2 = r2.child(divider_v(c, 14.));
                 for (i, (hex, name)) in FILL_COLORS.iter().take(4).enumerate() {
                     let active = self.shape_fill.eq_ignore_ascii_case(hex);
                     let hex_s = (*hex).to_owned();
                     r2 = r2.child(swatch_dot(
+                        c,
                         ("sh-fcol", i),
                         hex,
                         name,
@@ -2069,7 +2132,7 @@ impl CanvasEditor {
                         }),
                     ));
                 }
-                pop = pop.child(r2).child(divider_h());
+                pop = pop.child(r2).child(divider_h(c));
 
                 let styles = [
                     (StrokeStyle::Solid, "Linia ciągła"),
@@ -2079,18 +2142,16 @@ impl CanvasEditor {
                 let mut r3 = h_row().gap(px(4.)).justify_center();
                 for (i, (st, lbl)) in styles.into_iter().enumerate() {
                     let glyph = match st {
-                        StrokeStyle::Solid => {
-                            div().w(px(16.)).h(px(2.)).rounded_full().bg(rgb(0x3a342f))
-                        }
+                        StrokeStyle::Solid => div().w(px(16.)).h(px(2.)).rounded_full().bg(c.ink),
                         StrokeStyle::Dashed => h_row()
                             .gap(px(2.))
-                            .child(div().w(px(6.)).h(px(2.)).bg(rgb(0x3a342f)))
-                            .child(div().w(px(6.)).h(px(2.)).bg(rgb(0x3a342f))),
+                            .child(div().w(px(6.)).h(px(2.)).bg(c.ink))
+                            .child(div().w(px(6.)).h(px(2.)).bg(c.ink)),
                         StrokeStyle::Dotted => h_row()
                             .gap(px(2.))
-                            .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(rgb(0x3a342f)))
-                            .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(rgb(0x3a342f)))
-                            .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(rgb(0x3a342f))),
+                            .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(c.ink))
+                            .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(c.ink))
+                            .child(div().w(px(2.5)).h(px(2.5)).rounded_full().bg(c.ink)),
                     };
                     r3 = r3.child(
                         icon_btn(
@@ -2196,6 +2257,7 @@ impl CanvasEditor {
     // -----------------------------------------------------------------------
 
     fn render_toc_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let c = themes::active(cx);
         let query = self.toc_filter.read(cx).value().to_string();
         let active_id = self.active_marker_id();
         let rows = flatten_visible_tree(&self.marker_tree, &self.collapsed_markers, &query);
@@ -2215,7 +2277,7 @@ impl CanvasEditor {
                     .items_center()
                     .py(px(32.))
                     .gap(px(8.))
-                    .text_color(rgb(0x9a9188))
+                    .text_color(c.dim)
                     .child(ic(I::Bookmark, 22.))
                     .child(
                         div()
@@ -2247,18 +2309,8 @@ impl CanvasEditor {
                     .gap(px(4.))
                     .rounded(px(8.))
                     .when(!row_item.matched, |el| el.opacity(0.55))
-                    .bg(if is_active {
-                        rgb(0xedf0fb)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(|b| {
-                        b.bg(if is_active {
-                            rgb(0xe1e6f8)
-                        } else {
-                            rgba(0x26242309)
-                        })
-                    })
+                    .bg(if is_active { c.peach } else { rgba(0x00000000) })
+                    .hover(|b| b.bg(if is_active { c.peach } else { c.wash }))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener({
@@ -2343,11 +2395,11 @@ impl CanvasEditor {
                             FontWeight::NORMAL
                         })
                         .text_color(if m.done {
-                            rgb(0x9a9188)
+                            c.dim
                         } else if is_active {
-                            rgb(0x484f86)
+                            c.red
                         } else {
-                            rgb(0x2a2522)
+                            c.ink
                         })
                         .when(m.done, |d| d.line_through())
                         .child(m.title.clone());
@@ -2475,9 +2527,9 @@ impl CanvasEditor {
             .w(px(238.))
             .h_full()
             .flex_none()
-            .bg(rgb(0xfcfbfa))
+            .bg(c.paper)
             .border_r_1()
-            .border_color(rgb(0xe8e2da))
+            .border_color(c.line)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
@@ -2485,8 +2537,8 @@ impl CanvasEditor {
                     .p(px(8.))
                     .gap(px(4.))
                     .border_b_1()
-                    .border_color(rgb(0xefeae3))
-                    .child(ic(I::Search, 13.).text_color(rgb(0x8e867e)))
+                    .border_color(c.wash)
+                    .child(ic(I::Search, 13.).text_color(c.dim))
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.toc_filter)
@@ -2526,12 +2578,13 @@ impl CanvasEditor {
     // -----------------------------------------------------------------------
 
     fn render_pdf_drawer(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let c = themes::active(cx);
         let hdr = h_row()
             .px(px(8.))
             .py(px(6.))
             .gap(px(4.))
             .border_b_1()
-            .border_color(rgb(0xefeae3))
+            .border_color(c.wash)
             .child(
                 icon_btn(
                     cx,
@@ -2573,7 +2626,7 @@ impl CanvasEditor {
                 .child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(rgb(0x8e867e))
+                        .text_color(c.dim)
                         .child(format!("/{}", self.pdf.page_count)),
                 )
                 .child(
@@ -2670,7 +2723,7 @@ impl CanvasEditor {
                 .py(px(5.))
                 .gap(px(4.))
                 .border_b_1()
-                .border_color(rgb(0xefeae3));
+                .border_color(c.wash);
             for (i, npdf) in self.pdf.note_pdfs.iter().enumerate() {
                 let id = npdf.id.clone();
                 let active = self.pdf.bytes.is_some() && self.pdf.title == npdf.title;
@@ -2680,9 +2733,9 @@ impl CanvasEditor {
                         .px(px(8.))
                         .py(px(3.))
                         .rounded(px(7.))
-                        .bg(if active { rgb(0xedf0fb) } else { rgb(0xf2ede6) })
-                        .text_color(if active { rgb(0x484f86) } else { rgb(0x4a433d) })
-                        .hover(|b| b.bg(rgb(0xe1e6f8)))
+                        .bg(if active { c.peach } else { c.wash })
+                        .text_color(if active { c.red } else { c.ink })
+                        .hover(|b| b.bg(c.peach))
                         .cursor_pointer()
                         .text_size(px(11.5))
                         .max_w(px(150.))
@@ -2712,7 +2765,7 @@ impl CanvasEditor {
                 .child(
                     div()
                         .text_size(px(12.5))
-                        .text_color(rgb(0x484f86))
+                        .text_color(c.red)
                         .child(err.clone()),
                 )
                 .into_any_element()
@@ -2723,7 +2776,7 @@ impl CanvasEditor {
                 .justify_center()
                 .p(px(16.))
                 .gap(px(10.))
-                .text_color(rgb(0x8e867e))
+                .text_color(c.dim)
                 .child(ic(I::FileText, 26.))
                 .child(
                     div()
@@ -2765,9 +2818,9 @@ impl CanvasEditor {
                 .w(px(disp_w))
                 .h(px(disp_h))
                 .flex_none()
-                .bg(rgb(0xffffff))
+                .bg(c.paper)
                 .border_1()
-                .border_color(rgb(0xe0d9d0))
+                .border_color(c.line)
                 .shadow_md()
                 .cursor(if self.read_only {
                     CursorStyle::Arrow
@@ -2855,9 +2908,9 @@ impl CanvasEditor {
                         .w(px(sw))
                         .h(px(sh))
                         .rounded(px(3.))
-                        .bg(rgba(0x484f861c))
+                        .bg(c.red.opacity(0.11))
                         .border_1()
-                        .border_color(rgb(0x484f86)),
+                        .border_color(c.red),
                 );
                 if !self.pdf.dragging_sel && sw > 16.0 && sh > 12.0 {
                     let bx = (sx + sw - 92.0).clamp(4.0, (disp_w - 96.0).max(4.0));
@@ -2876,14 +2929,14 @@ impl CanvasEditor {
                             .p(px(3.))
                             .gap(px(2.))
                             .rounded(px(9.))
-                            .bg(rgba(0x1f1c1af2))
+                            .bg(c.paper)
                             .shadow_lg()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 icon_btn(
                                     cx,
                                     "pdf-snip-only",
-                                    ic(I::Scissors, 13.).text_color(rgb(0xfaf8f5)),
+                                    ic(I::Scissors, 13.),
                                     false,
                                     self.pdf.cropping,
                                     26.,
@@ -2900,7 +2953,7 @@ impl CanvasEditor {
                                 icon_btn(
                                     cx,
                                     "pdf-snip-pin",
-                                    ic(I::Bookmark, 13.).text_color(rgb(0xbfc9ff)),
+                                    ic(I::Bookmark, 13.).text_color(c.red),
                                     false,
                                     self.pdf.cropping,
                                     26.,
@@ -2917,7 +2970,7 @@ impl CanvasEditor {
                                 icon_btn(
                                     cx,
                                     "pdf-snip-cancel",
-                                    ic(I::X, 13.).text_color(rgb(0xb2a89d)),
+                                    ic(I::X, 13.),
                                     false,
                                     false,
                                     24.,
@@ -2943,7 +2996,7 @@ impl CanvasEditor {
                 .min_h_0()
                 .overflow_scroll()
                 .p(px(12.))
-                .bg(rgb(0xf3efe9))
+                .bg(c.wash)
                 .child(div().w_full().flex().justify_center().child(page_box))
                 .into_any_element()
         };
@@ -2954,7 +3007,7 @@ impl CanvasEditor {
             .h_full()
             .flex_none()
             .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|b| b.bg(rgba(0x484f8633)))
+            .hover(|b| b.bg(c.red.opacity(0.20)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| {
@@ -2972,9 +3025,9 @@ impl CanvasEditor {
             .w(px(self.pdf.width))
             .h_full()
             .flex_none()
-            .bg(rgb(0xfcfbfa))
+            .bg(c.paper)
             .border_l_1()
-            .border_color(rgb(0xe8e2da))
+            .border_color(c.line)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(resize_strip)
@@ -3075,6 +3128,7 @@ impl CanvasEditor {
     }
 
     fn render_quick_jump_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let c = themes::active(cx);
         let items = self.quick_jump_results(cx);
         let cur = if items.is_empty() {
             0
@@ -3095,7 +3149,7 @@ impl CanvasEditor {
                     .p(px(18.))
                     .text_center()
                     .text_size(px(12.5))
-                    .text_color(rgb(0x8e867e))
+                    .text_color(c.dim)
                     .child("Brak pasujących znaczników ani treści"),
             );
         } else {
@@ -3108,12 +3162,8 @@ impl CanvasEditor {
                         .py(px(7.))
                         .gap(px(8.))
                         .rounded(px(9.))
-                        .bg(if selected {
-                            rgb(0xedf0fb)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .hover(|b| b.bg(rgb(0xf5f1eb)))
+                        .bg(if selected { c.peach } else { rgba(0x00000000) })
+                        .hover(|b| b.bg(c.wash))
                         .cursor_pointer()
                         .child(if let Some(hex) = item.dot_hex {
                             div()
@@ -3124,9 +3174,7 @@ impl CanvasEditor {
                                 .bg(hex_to_rgba(&hex, 255))
                                 .into_any_element()
                         } else {
-                            ic(item.kind_icon, 13.)
-                                .text_color(rgb(0x8e867e))
-                                .into_any_element()
+                            ic(item.kind_icon, 13.).text_color(c.dim).into_any_element()
                         })
                         .child(
                             v_col()
@@ -3136,11 +3184,7 @@ impl CanvasEditor {
                                         .truncate()
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if selected {
-                                            rgb(0x484f86)
-                                        } else {
-                                            rgb(0x242120)
-                                        })
+                                        .text_color(if selected { c.red } else { c.ink })
                                         .child(item.title),
                                 )
                                 .when(!item.subtitle.is_empty(), |el| {
@@ -3148,7 +3192,7 @@ impl CanvasEditor {
                                         div()
                                             .truncate()
                                             .text_size(px(11.))
-                                            .text_color(rgb(0x8e867e))
+                                            .text_color(c.dim)
                                             .child(item.subtitle),
                                     )
                                 }),
@@ -3188,9 +3232,9 @@ impl CanvasEditor {
                     .w(px(450.))
                     .max_w(px(450.))
                     .rounded(px(16.))
-                    .bg(rgba(0xfcfbfaf8))
+                    .bg(c.paper)
                     .border_1()
-                    .border_color(rgba(0x3a322720))
+                    .border_color(c.line)
                     .shadow_xl()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
@@ -3199,8 +3243,8 @@ impl CanvasEditor {
                             .py(px(9.))
                             .gap(px(8.))
                             .border_b_1()
-                            .border_color(rgb(0xefeae3))
-                            .child(ic(I::Search, 15.).text_color(rgb(0x8e867e)))
+                            .border_color(c.wash)
+                            .child(ic(I::Search, 15.).text_color(c.dim))
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Input::new(&self.quick_jump.input)
@@ -3255,6 +3299,7 @@ impl CanvasEditor {
 }
 
 fn swatch_dot(
+    c: Colors,
     id: impl Into<ElementId>,
     hex: &str,
     name: &'static str,
@@ -3273,18 +3318,14 @@ fn swatch_dot(
         .items_center()
         .justify_center()
         .bg(if is_transparent {
-            rgb(0xfaf8f5)
+            c.paper
         } else {
             hex_to_rgba(hex, 255)
         })
         .border(px(if active { 2.0 } else { 1.0 }))
-        .border_color(if active {
-            rgb(0x484f86)
-        } else {
-            rgba(0x3a32272e)
-        })
+        .border_color(if active { c.red } else { c.dim })
         .when(is_transparent, |d| {
-            d.child(ic(I::Slash, sz * 0.56).text_color(rgb(0x8e867e)))
+            d.child(ic(I::Slash, sz * 0.56).text_color(c.dim))
         })
         .cursor_pointer()
         .hover(|b| b.opacity(0.86))

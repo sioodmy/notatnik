@@ -8,17 +8,20 @@ import { Playback } from './src/Audio';
 import { Calendar } from './src/Calendar';
 import { DevicesSheet, JoinSheet, UnlockSheet } from './src/Devices';
 import { Editor, type Session } from './src/Editor';
-import { BookSheet, Library, NoteMenu, SettingsSheet, type Panel } from './src/Library';
+import { clearFeedMemory } from './src/feeds';
+import { BookSheet, Library, LibrarySidebar, NoteMenu, SettingsSheet, type LibraryMode, type Panel } from './src/Library';
 import { SheetPreview, Story } from './src/Media';
 import { mediaBytes, notesIn, saveCommand, type Media, type Note, type Snapshot } from './src/model';
 import { Preview } from './src/NoteView';
 import { VariableHistory } from './src/VariableView';
 import { PdfViewer } from './src/PdfViewer';
-import { Search } from './src/Search';
+import { Search, type SearchAnchor } from './src/Search';
+import { Today } from './src/Today';
+import { Inbox } from './src/Inbox';
 import { toggleTask } from './src/text';
 import { appearance } from './src/themes';
 import {
-  Action, Button, Icon, Preferences, ReducedMotion, Reveal, Row, Sheet, Txt, defaults, dockClearance, pageInset, styles, useInterfaceFonts, useMotionPreference, useUI, type IconName,
+  Action, Button, Icon, Preferences, ReducedMotion, Reveal, Row, Sheet, Txt, defaults, dockClearance, pageInset, styles, useInterfaceFonts, useIPadLayout, useMotionPreference, useUI, type IconName,
 } from './src/ui';
 import { useCore } from './src/useCore';
 import { enqueueLazyVoiceNotes, onWhisperTranscript, releaseWhisper } from './src/whisperRuntime';
@@ -35,6 +38,7 @@ export default function App() {
   const privateDraft = useRef<Session | undefined>(undefined);
   const core = useCore(() => {
     Keyboard.dismiss();
+    clearFeedMemory();
     select(undefined);
     search(false);
     navigate(undefined);
@@ -123,30 +127,48 @@ type WorkspaceProps = {
 
 function Workspace({ data, core, panel, close, navigate, searching, search, session, acknowledge, change, edit, resume, showStory }: WorkspaceProps) {
   const { t, c, language } = useUI();
+  const { expanded, usableWidth } = useIPadLayout();
   const [selected, setSelected] = useState<string | null>(null);
-  const [mode, setMode] = useState<'notes' | 'calendar'>('notes');
+  const [mode, setMode] = useState<LibraryMode>('today');
+  const [sidebarCollapsed, collapseSidebar] = useState(false);
+  const [contentBlocked, setContentBlocked] = useState(false);
+  const [anchor, setAnchor] = useState<SearchAnchor>();
   const [refreshing, setRefreshing] = useState(false);
   const [variable, setVariable] = useState<{ bookId: string; names: string[] }>();
   const list = useRef<FlatList<Note>>(null);
   const { mutate, lock, syncErrors } = core;
-  const { books, notes } = data;
+  const { books } = data;
+  const booksById = useMemo(() => new Map(books.map(book => [book.id, book])), [books]);
+  const notes = useMemo(() => data.notes.filter(note => !note.inbox), [data.notes]);
+  const linkedNotes = useMemo(() => new Map(notes.map(note => [note.id, note])), [notes]);
+  const entries = useMemo(() => data.notes.filter(note => note.inbox), [data.notes]);
   const variableBook = variable && data.variables?.[variable.bookId];
   useEffect(() => { if (!variableBook) setVariable(undefined); }, [variableBook]);
   const calendar = mode === 'calendar';
+  const home = mode === 'today';
+  const inbox = mode === 'inbox';
   const book = selected === null ? books[0] : books.find(b => b.id === selected);
   const shown = useMemo(() => notesIn(notes, book?.id), [notes, book?.id]);
   const writable = books.filter(b => !b.readOnly);
   const section = calendar
     ? t('Kalendarz', 'Calendar')
-    : book?.name ?? t('Wszystkie', 'All notes');
+    : inbox ? t('Skrzynka', 'Inbox') : book?.name ?? t('Wszystkie', 'All notes');
   const panelBook = panel && 'bookId' in panel ? books.find(b => b.id === panel.bookId) : undefined;
-  const menuNote = panel?.kind === 'note' ? notes.find(n => n.id === panel.id) : undefined;
+  const menuNote = panel?.kind === 'note' ? linkedNotes.get(panel.id) : undefined;
   const noteBook = books.find(b => b.id === menuNote?.bookId);
   const editingBook = books.find(b => b.id === session?.draft.bookId);
   const anyUnlocked = books.some(b => b.unlocked);
   const locked = !book || calendar ? !anyUnlocked : !book.unlocked;
-  const before = useMemo(() => notes.reduce((size, note) => note.bookId === editingBook?.id && note.id !== session?.draft.id
-    ? size + mediaBytes(note.media) : size, 0), [notes, editingBook?.id, session?.draft.id]);
+  const sidebarVisible = expanded && !sidebarCollapsed;
+  const sidebarWidth = usableWidth >= 1000 ? 240 : 212;
+  const paneWidth = Math.min(usableWidth - (sidebarVisible ? sidebarWidth : 0), expanded ? tabletPaneMaxWidth : 760);
+  const splitPane = expanded && paneWidth >= 700;
+  const hasOverlay = !!(session || searching || panel || variableBook);
+  const libraryLabel = expanded
+    ? sidebarVisible ? t('Ukryj pasek boczny', 'Hide sidebar') : t('Pokaż pasek boczny', 'Show sidebar')
+    : t('Biblioteka', 'Library');
+  const before = useMemo(() => data.notes.reduce((size, note) => note.bookId === editingBook?.id && note.id !== session?.draft.id
+    ? size + mediaBytes(note.media) : size, 0), [data.notes, editingBook?.id, session?.draft.id]);
 
   // Lazy background Whisper transcription for un-transcribed voice notes (once model cached)
   useEffect(() => {
@@ -161,9 +183,38 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
   }, [mutate]);
 
   function select(id?: string) {
+    Keyboard.dismiss();
     close();
     setSelected(id ?? '');
     setMode('notes');
+  }
+  function openInbox(bookId: string) {
+    Keyboard.dismiss();
+    close();
+    setSelected(bookId);
+    setMode('inbox');
+  }
+  function showToday() {
+    Keyboard.dismiss();
+    close();
+    setMode('today');
+  }
+  function showCalendar() {
+    Keyboard.dismiss();
+    close();
+    setMode('calendar');
+  }
+  function openLibrary() {
+    if (expanded) collapseSidebar(current => !current);
+    else navigate({ kind: 'library' });
+  }
+  function launchSearch(origin?: SearchAnchor) {
+    setAnchor(expanded ? undefined : origin);
+    search(true);
+  }
+  function dismissSearch() {
+    search(false);
+    setAnchor(undefined);
   }
   function open(note: Note, line?: number, column?: number, variableColumn?: number) {
     const resumed = resume(note);
@@ -186,62 +237,85 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
     }
   }
   return <>
-    <SafeAreaView style={styles.grow} accessibilityElementsHidden={!!(session || searching || panel)} importantForAccessibility={session || searching || panel ? 'no-hide-descendants' : 'auto'}>
-      <View style={[styles.pane, styles.grow]}>
-        <View style={styles.top}>
-          <Action icon="sidebar" label={t('Biblioteka', 'Library')} onPress={() => navigate({ kind: 'library' })} size={24} />
-          {calendar ? <Txt numberOfLines={1} accessibilityRole="header" style={[styles.heading, styles.grow]}>{section}</Txt> :
-            <Pressable accessibilityRole="button" onPress={() => navigate({ kind: 'library' })}
-              style={[styles.row, styles.grow, { gap: 6, minHeight: 44 }]}>
-              <Txt numberOfLines={1} style={[styles.heading, { flexShrink: 1 }]}>{section}</Txt>
-              <Icon name="chevron-down" color={c.dim} size={13} />
-            </Pressable>}
-          {(!locked || (book && !calendar && (!book.readOnly || book.protected))) && <Action
-            icon={locked ? 'lock-closed-outline' : 'lock-open-outline'} color={locked ? c.ink : c.accent}
-            label={locked ? t('Odblokuj prywatne', 'Unlock private notes') : t('Zablokuj prywatne', 'Lock private notes')}
-            onPress={() => { if (!locked) lock(); else if (book) navigate({ kind: 'unlock', bookId: book.id }); }} />}
-          {book && !calendar && <Action icon="people-outline"
-            color={book.connected ? c.accent : c.ink} label={t('Synchronizacja', 'Sync')} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />}
-          {calendar && <Action icon="create-outline" label={t('Nowa notatka', 'New note')} onPress={add} />}
+    <SafeAreaView edges={['left', 'right']} style={workspaceStyles.layout}
+      accessibilityElementsHidden={hasOverlay} importantForAccessibility={hasOverlay ? 'no-hide-descendants' : 'auto'}>
+      {sidebarVisible && <LibrarySidebar data={data} width={sidebarWidth} bookId={book?.id} mode={mode}
+        today={showToday} calendar={showCalendar} select={select} blocked={contentBlocked}
+        navigate={next => { Keyboard.dismiss(); navigate(next); }} />}
+      <SafeAreaView edges={['top', 'bottom']} style={[styles.grow, workspaceStyles.main]}>
+        <View style={[styles.grow, styles.pane, expanded && { maxWidth: tabletPaneMaxWidth }]}>
+          {home ? <Today data={data} notes={notes} mutate={mutate}
+            library={openLibrary} libraryLabel={libraryLabel} search={launchSearch} inbox={target => openInbox(target.id)}
+            calendar={showCalendar} open={open} paneWidth={paneWidth} expanded={expanded} split={splitPane} onNavigationBlocked={setContentBlocked} /> : <>
+            <View style={[styles.top, expanded && [workspaceStyles.toolbar, { borderColor: c.line }]]}>
+              <Action icon="sidebar" label={libraryLabel} onPress={openLibrary} size={24} />
+              {inbox ? <View style={[styles.grow, { justifyContent: 'center' }]}>
+                <Txt numberOfLines={1} accessibilityRole="header" style={styles.heading}>{section}</Txt>
+                <Txt muted numberOfLines={1} style={{ fontSize: 12 }}>{book?.name}</Txt>
+              </View> : calendar || expanded ? <Txt numberOfLines={1} accessibilityRole="header" style={[styles.heading, styles.grow]}>{section}</Txt> :
+                <Pressable accessibilityRole="button" onPress={openLibrary}
+                  style={[styles.row, styles.grow, { gap: 6, minHeight: 44 }]}>
+                  <Txt numberOfLines={1} style={[styles.heading, { flexShrink: 1 }]}>{section}</Txt>
+                  <Icon name="chevron-down" color={c.dim} size={13} />
+                </Pressable>}
+              {book && !calendar && !inbox && <Action icon="file-tray-outline" color={entries.some(n => n.bookId === book.id) ? c.accent : c.dim}
+                label={t('Skrzynka', 'Inbox')} onPress={() => openInbox(book.id)} />}
+              {inbox && <Action icon="albums-outline" label={t('Pokaż notatki', 'Show notes')} onPress={() => setMode('notes')} />}
+              {!inbox && (!locked || (book && !calendar && (!book.readOnly || book.protected))) && <Action
+                icon={locked ? 'lock-closed-outline' : 'lock-open-outline'} color={locked ? c.ink : c.accent}
+                label={locked ? t('Odblokuj prywatne', 'Unlock private notes') : t('Zablokuj prywatne', 'Lock private notes')}
+                onPress={() => { if (!locked) lock(); else if (book) navigate({ kind: 'unlock', bookId: book.id }); }} />}
+              {book && !calendar && !inbox && <Action icon="people-outline"
+                color={book.connected ? c.accent : c.ink} label={t('Synchronizacja', 'Sync')} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />}
+              {expanded && book && !calendar && !inbox && !book.readOnly && <Action icon="pencil-outline" color={c.dim}
+                label={t('Edytuj notatnik', 'Edit notebook')} onPress={() => navigate({ kind: 'rename', bookId: book.id })} />}
+              {expanded && <Action icon="search-outline" label={t('Szukaj', 'Search')} onPress={() => launchSearch()} />}
+              {(calendar || (expanded && !inbox)) && (expanded && paneWidth >= 660
+                ? <Button solid icon="create-outline" label={t('Nowa notatka', 'New note')} onPress={add} style={{ borderRadius: 12, marginLeft: 6 }} />
+                : <Action icon="create-outline" active={expanded} label={t('Nowa notatka', 'New note')} onPress={add} />)}
+            </View>
+            {book?.readOnly && !calendar && <Txt muted style={[styles.small, { paddingHorizontal: pageInset }]}>{t('Tylko odczyt', 'Read only')}</Txt>}
+            {book && syncErrors.includes(book.id) && !calendar && !inbox && <Button icon="sync-outline" active
+              label={t('Brak połączenia · ponów', 'Offline · retry')} onPress={refresh} disabled={refreshing} style={{ marginHorizontal: 20 }} />}
+            {inbox && book ? <Inbox key={book.id} book={book} entries={entries} notes={notes} mutate={mutate} onNavigationBlocked={setContentBlocked} />
+              : calendar ? <Reveal style={styles.grow}><Calendar notes={notes} open={open} expanded={expanded} split={splitPane} /></Reveal>
+              : <Reveal key={book?.id ?? 'all'} style={expanded ? workspaceStyles.noteFeed : styles.grow}>
+                <FlatList ref={list} data={shown} keyExtractor={note => note.id} contentContainerStyle={{ paddingHorizontal: pageInset, flexGrow: 1, paddingBottom: expanded ? 28 : dockClearance }}
+                  refreshing={refreshing} onRefresh={refresh} initialNumToRender={5} maxToRenderPerBatch={4} windowSize={5}
+                  ListEmptyComponent={<View style={[styles.center, { paddingVertical: 58 }]}>
+                    <Txt muted>{t('Tutaj jest jeszcze pusto.', 'No notes here yet.')}</Txt>
+                    {!book?.readOnly && <Button label={t('Napisz pierwszą notatkę', 'Write your first note')} onPress={add} />}
+                  </View>}
+                  renderItem={({ item, index }) => {
+                    const owner = book ?? booksById.get(item.bookId);
+                    return owner ? <Preview note={item} book={owner} linkedNotes={linkedNotes} openLinkedNote={open}
+                      variables={data.variables?.[owner.id]?.notes[item.id]}
+                      onVariable={names => setVariable({ bookId: owner.id, names })} first={index === 0} showBook={!book} open={() => open(item)}
+                      menu={() => navigate({ kind: 'note', id: item.id })} showStory={showStory}
+                      toggle={index => void mutate(saveCommand({ ...item, body: toggleTask(item.body, index) }))}
+                      onConvertAudioToText={(media, plain) => void mutate({ op: 'convertAudioToText', noteId: item.id, mediaId: media.id, plain })}
+                      onSetAudioPolicy={(media, policy) => void mutate({ op: 'setAudioPolicy', noteId: item.id, mediaId: media.id, policy })} /> : null;
+                  }} />
+              </Reveal>}
+            {!expanded && !inbox && <View pointerEvents="box-none" style={[styles.row, { position: 'absolute', left: 0, right: 0, bottom: 0, paddingHorizontal: 22, paddingTop: 24, paddingBottom: 12, justifyContent: 'center', gap: 12 }]}>
+              <LinearGradient pointerEvents="none" colors={[`${c.paper}00`, c.paper]} locations={[0, 0.62]} style={StyleSheet.absoluteFill} />
+              <View style={[styles.row, styles.capsule, { gap: 0, flex: calendar ? 1 : undefined, flexShrink: 1, borderColor: c.line, backgroundColor: c.sheet }]}>
+                <DockButton fill={calendar} label={t('Szukaj', 'Search')} icon="search-outline" onPress={() => launchSearch()} />
+                <View style={{ width: StyleSheet.hairlineWidth, height: 20, backgroundColor: c.line }} />
+                <DockButton fill={calendar} label={calendar ? t('Notatki', 'Notes') : t('Kalendarz', 'Calendar')}
+                  icon={calendar ? 'albums-outline' : 'calendar-clear-outline'} onPress={() => setMode(calendar ? 'notes' : 'calendar')} />
+              </View>
+              {!calendar && <Action icon="create-outline" size={25} label={t('Nowa notatka', 'New note')} color={c.onButton} onPress={add}
+                style={{ ...styles.capsule, marginLeft: 'auto', width: 54, height: 54, borderColor: c.line, backgroundColor: c.button }} />}
+            </View>}
+          </>}
         </View>
-        {book?.readOnly && !calendar && <Txt muted style={[styles.small, { paddingHorizontal: pageInset }]}>{t('Tylko odczyt', 'Read only')}</Txt>}
-        {book && syncErrors.includes(book.id) && !calendar && <Button icon="sync-outline" active
-          label={t('Brak połączenia · ponów', 'Offline · retry')} onPress={refresh} disabled={refreshing} style={{ marginHorizontal: 20 }} />}
-        {calendar ? <Reveal style={{ flex: 1 }}><Calendar notes={notes} open={open} /></Reveal>
-          : <Reveal key={book?.id ?? 'all'} style={{ flex: 1 }}>
-            <FlatList ref={list} data={shown} keyExtractor={note => note.id} contentContainerStyle={{ paddingHorizontal: pageInset, flexGrow: 1, paddingBottom: dockClearance }}
-              refreshing={refreshing} onRefresh={refresh} initialNumToRender={5} maxToRenderPerBatch={4} windowSize={5}
-              ListEmptyComponent={<View style={[styles.center, { paddingVertical: 58 }]}>
-                <Txt muted>{t('Tutaj jest jeszcze pusto.', 'No notes here yet.')}</Txt>
-                {!book?.readOnly && <Button label={t('Napisz pierwszą notatkę', 'Write your first note')} onPress={add} />}
-              </View>}
-              renderItem={({ item, index }) => {
-                const owner = book ?? books.find(b => b.id === item.bookId);
-                return owner ? <Preview note={item} book={owner}
-                  variables={data.variables?.[owner.id]?.notes[item.id]}
-                  onVariable={names => setVariable({ bookId: owner.id, names })} first={index === 0} showBook={!book} open={() => open(item)}
-                  menu={() => navigate({ kind: 'note', id: item.id })} showStory={showStory}
-                  toggle={index => void mutate(saveCommand({ ...item, body: toggleTask(item.body, index) }))}
-                  onConvertAudioToText={media => void mutate({ op: 'convertAudioToText', noteId: item.id, mediaId: media.id })}
-                  onSetAudioPolicy={(media, policy) => void mutate({ op: 'setAudioPolicy', noteId: item.id, mediaId: media.id, policy })} /> : null;
-              }} />
-          </Reveal>}
-        <View pointerEvents="box-none" style={[styles.row, { position: 'absolute', left: 0, right: 0, bottom: 0, paddingHorizontal: 22, paddingTop: 24, paddingBottom: 12, justifyContent: 'center', gap: 12 }]}>
-          <LinearGradient pointerEvents="none" colors={[`${c.paper}00`, c.paper]} locations={[0, 0.62]} style={StyleSheet.absoluteFill} />
-          <View style={[styles.row, styles.capsule, { gap: 0, flex: calendar ? 1 : undefined, flexShrink: 1, borderColor: c.line, backgroundColor: c.sheet }]}>
-            <DockButton fill={calendar} label={t('Szukaj', 'Search')} icon="search-outline" onPress={() => search(true)} />
-            <View style={{ width: StyleSheet.hairlineWidth, height: 20, backgroundColor: c.line }} />
-            <DockButton fill={calendar} label={calendar ? t('Notatki', 'Notes') : t('Kalendarz', 'Calendar')}
-              icon={calendar ? 'albums-outline' : 'calendar-clear-outline'} onPress={() => setMode(calendar ? 'notes' : 'calendar')} />
-          </View>
-          {!calendar && <Action icon="create-outline" size={25} label={t('Nowa notatka', 'New note')} color={c.onButton} onPress={add}
-            style={{ ...styles.capsule, marginLeft: 'auto', width: 54, height: 54, borderColor: c.line, backgroundColor: c.button }} />}
-        </View>
-      </View>
+      </SafeAreaView>
     </SafeAreaView>
-    {searching && <Search data={data} book={calendar ? undefined : book} open={open} close={() => search(false)} />}
+    {searching && <Search data={data} book={calendar || home ? undefined : book} anchor={anchor}
+      open={(note, line) => { dismissSearch(); open(note, line); }} close={dismissSearch} />}
     {session && editingBook && (!session.original?.hidden || editingBook.unlocked) && <Editor key={session.draft.id ?? "new"} savedVariables={data.variables?.[editingBook.id]} remote={notes.find(n=>n.conflictOf===session.draft.id && n.revision===session.original?.revision) ?? notes.find(n=>n.id===session.draft.id)} acknowledge={acknowledge} session={session} book={editingBook} notes={notes} otherBytes={before} change={draft => change({ ...session, draft })}
-      mutate={mutate} showStory={showStory} close={(createdId, target) => {
+      mutate={mutate} showStory={showStory} openSubnote={note => edit({ draft: note, original: note, focusTitle: true })} close={(createdId, target) => {
         const note = target && notes.find(n => n.id === target.noteId);
         if (note && target) { open(note, target.line + 1, undefined, ('chip' in target ? target.chip.start : undefined)); return; }
         edit(undefined);
@@ -254,7 +328,8 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
         const note = notes.find(n => n.id === entry.noteId);
         if (note) open(note, entry.line + 1, undefined, entry.chip.start);
       }} />}
-    {panel?.kind === 'library' && <Library data={data} bookId={book?.id} select={select} close={close} navigate={navigate} />}
+    {panel?.kind === 'library' && <Library data={data} bookId={!home && !calendar ? book?.id : undefined} onToday={home} today={showToday}
+      select={select} close={close} navigate={navigate} />}
     {panel?.kind === 'settings' && <SettingsSheet mutate={mutate} close={close} />}
     {panel?.kind === 'join' && <JoinSheet mutate={mutate} close={close} select={select} />}
     {panel?.kind === 'sync' && panelBook && <DevicesSheet key={panelBook.id} book={panelBook} mutate={mutate} close={close} />}
@@ -267,6 +342,14 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
       close={close} movable={!!book} first={shown[0]?.id === menuNote.id} last={shown[shown.length - 1]?.id === menuNote.id} />}
   </>;
 }
+
+const tabletPaneMaxWidth = 1060;
+const workspaceStyles = StyleSheet.create({
+  layout: { flex: 1, flexDirection: 'row' },
+  main: { minWidth: 0 },
+  toolbar: { height: 62, paddingHorizontal: 12, paddingBottom: 0, borderBottomWidth: StyleSheet.hairlineWidth },
+  noteFeed: { flex: 1, width: '100%', maxWidth: 820, alignSelf: 'center' },
+});
 
 function DockButton({ icon, label, fill, onPress }: { icon: IconName; label: string; fill: boolean; onPress: () => void }) {
   const { c } = useUI();

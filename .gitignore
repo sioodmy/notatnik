@@ -13,3 +13,5 @@ mobile/ios/
 *.jks
 *.p12
 *.mobileprovision
+
+/desktop/sputnik-desktop-setup.exe

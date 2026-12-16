@@ -1,4 +1,4 @@
-use crate::rich_doc::{Block, BlockKind, Run, parse_block_line};
+use crate::rich_doc::{Block, Run, parse_block_line};
 use crate::*;
 use notatnik_core::note_widgets::{HeadingLink, HeadingQuery, match_rank};
 use std::collections::HashMap;
@@ -14,16 +14,15 @@ fn headings(body: &str, note_id: &str, note_title: &str) -> Vec<HeadingChoice> {
     let mut occurrences = HashMap::new();
     let mut results = Vec::new();
     for (line, raw) in body.lines().enumerate() {
-        if !raw.starts_with('#') {
+        if !raw.trim_start_matches('\t').starts_with('#') {
             continue;
         }
-        let Block::Text {
-            kind: BlockKind::Heading,
-            runs,
-        } = parse_block_line(raw)
-        else {
+        let Block::Text { kind, runs, .. } = parse_block_line(raw) else {
             continue;
         };
+        if kind.heading_level().is_none() {
+            continue;
+        }
         let label: String = runs
             .into_iter()
             .map(|run| match run {
@@ -115,7 +114,7 @@ impl Notebook {
         } else {
             self.note(&link.note_id)
                 .filter(|n| n.book_id == draft.original.book_id)
-                .map(|n| n.body.as_str())
+                .map(|n| n.body.as_ref())
         };
         let line = body.and_then(|body| {
             headings(body, &link.note_id, "")

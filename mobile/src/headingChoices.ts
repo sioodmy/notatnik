@@ -2,17 +2,19 @@ import { linkLabel } from './noteLinks';
 import type { Draft, Note } from './model';
 import { matchRank, type HeadingLink } from './headingLinks';
 import { tagText } from './dates';
-import { parseBlockLine, projectBlock } from './richText';
+import { headingLevel, parseBlockLine, projectBlock } from './richText';
 
-export type HeadingChoice = { link: HeadingLink; title: string; line: number; context: string };
+export type HeadingChoice = { link: HeadingLink; title: string; line: number; level: number; context: string };
 
 export function headings(body: string, noteId: string, title: string, language: 'pl' | 'en'): HeadingChoice[] {
   const lines = body.split('\n');
   const seen = new Map<string, number>();
   return lines.flatMap((raw, line) => {
-    if (!/^#{1,3} /.test(raw)) return [];
+    if (!/^\t*#{1,3} /.test(raw)) return [];
     const block = parseBlockLine(raw, 'heading');
     if (block.type !== 'text') return [];
+    const level = headingLevel(block);
+    if (level === undefined) return [];
     const heading = block.runs.map(run => run.type === 'text' ? run.text : run.type === 'link' ? linkLabel(run.link) : tagText(run.tag)).join('').trim();
     if (!heading || heading.length > 1024) return [];
     const occurrence = seen.get(heading) ?? 0;
@@ -26,7 +28,7 @@ export function headings(body: string, noteId: string, title: string, language: 
         if (label) context.push(label);
       }
     }
-    return [{ link: { noteId, occurrence, heading }, title, line, context: context.join(' ').slice(0, 180) }];
+    return [{ link: { noteId, occurrence, heading }, title, line, level, context: context.join(' ').slice(0, 180) }];
   });
 }
 

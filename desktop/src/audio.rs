@@ -1,6 +1,6 @@
 //! Audio devices and codecs stay on a dedicated thread, including on Windows.
 //! Supports multi-hour lecture recordings via disk-backed 16 kHz PCM staging,
-//! adaptive aggressive speech compression, real-time level metering, and zero-encode dictation.
+//! adaptive speech compression and real-time level metering.
 use crate::store::Attachment;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -45,8 +45,6 @@ pub enum Action {
     Record,
     PauseRecording,
     Finish,
-    RecordDictation(u64),
-    FinishDictation(u64),
     Stop,
 }
 
@@ -75,11 +73,6 @@ pub enum Event {
         peaks: Vec<u8>,
         duration_secs: u32,
     },
-    DictationChunk {
-        id: u64,
-        pcm: Vec<Vec<i16>>,
-        finished: bool,
-    },
     Error(String),
 }
 
@@ -93,7 +86,7 @@ struct CaptureBuffer {
 struct Recorder {
     stream: Option<Stream>,
     capture: Arc<Mutex<CaptureBuffer>>,
-    file: Option<BufWriter<File>>,
+    file: BufWriter<File>,
     total_samples: u64,
     peak_bits: Arc<AtomicU32>,
     failed: Arc<AtomicBool>,
@@ -101,7 +94,7 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn new(save_audio: bool) -> Result<Self> {
+    fn new() -> Result<Self> {
         let device = cpal::default_host()
             .default_input_device()
             .context("Brak mikrofonu")?;
@@ -205,13 +198,8 @@ impl Recorder {
             SampleFormat::I32 => record!(i32),
             _ => bail!("Nieobsługiwany format mikrofonu"),
         };
-        let file = if save_audio {
-            Some(BufWriter::new(
-                tempfile::tempfile().context("Nie można utworzyć bufora audio")?,
-            ))
-        } else {
-            None
-        };
+        let file =
+            BufWriter::new(tempfile::tempfile().context("Nie można utworzyć bufora audio")?);
         stream.play()?;
         Ok(Self {
             stream: Some(stream),
@@ -234,17 +222,15 @@ impl Recorder {
     fn drain_to_disk(&mut self) -> Result<f32> {
         let level = f32::from_bits(self.peak_bits.swap(0, Ordering::Relaxed));
         let batch = self.take_samples();
-        if let Some(file) = &mut self.file {
-            let room = MAX_RECORD_SAMPLES.saturating_sub(self.total_samples) as usize;
-            let take = batch.len().min(room);
-            if take > 0 {
-                let mut bytes = Vec::with_capacity(take * 2);
-                for &s in &batch[..take] {
-                    bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                file.write_all(&bytes)?;
-                self.total_samples += take as u64;
+        let room = MAX_RECORD_SAMPLES.saturating_sub(self.total_samples) as usize;
+        let take = batch.len().min(room);
+        if take > 0 {
+            let mut bytes = Vec::with_capacity(take * 2);
+            for &s in &batch[..take] {
+                bytes.extend_from_slice(&s.to_le_bytes());
             }
+            self.file.write_all(&bytes)?;
+            self.total_samples += take as u64;
         }
         Ok(level)
     }
@@ -252,9 +238,8 @@ impl Recorder {
     fn finalize_file(mut self) -> Result<(File, u64)> {
         drop(self.stream.take());
         self.drain_to_disk()?;
-        let mut buffer = self.file.take().context("Brak bufora nagrania")?;
-        buffer.flush()?;
-        let mut file = buffer.into_inner().map_err(|e| e.into_error())?;
+        self.file.flush()?;
+        let mut file = self.file.into_inner().map_err(|e| e.into_error())?;
         file.seek(SeekFrom::Start(0))?;
         ensure!(self.total_samples > 0, "Puste nagranie. Sprawdź mikrofon.");
         Ok((file, self.total_samples))
@@ -271,63 +256,6 @@ impl Recorder {
             peaks,
             duration_secs,
         ))
-    }
-}
-
-#[derive(Default)]
-struct DictationAudio {
-    samples: Vec<i16>,
-    scanned: usize,
-    voiced: usize,
-    quiet: usize,
-}
-
-impl DictationAudio {
-    fn push(&mut self, pcm: Vec<i16>, finished: bool) -> Vec<Vec<i16>> {
-        const FRAME: usize = RECORD_SAMPLE_RATE as usize / 50;
-        const LEAD: usize = FRAME * 8;
-        const PAUSE: usize = FRAME * 15;
-        const MIN: usize = FRAME * 50;
-        const MAX: usize = FRAME * 160;
-        const SPEECH: usize = FRAME * 4;
-        self.samples.extend(pcm);
-        let mut chunks = Vec::new();
-        while self.scanned < self.samples.len() {
-            let from = self.scanned;
-            let to = (from + FRAME).min(self.samples.len());
-            if !finished && to - from < FRAME {
-                break;
-            }
-            let level = self.samples[from..to]
-                .iter()
-                .map(|sample| u32::from(sample.unsigned_abs()))
-                .sum::<u32>()
-                / (to - from) as u32;
-            self.scanned = to;
-            if level > 150 {
-                self.voiced += to - from;
-                self.quiet = 0;
-            } else {
-                self.quiet += to - from;
-            }
-            if self.voiced == 0 && self.scanned > LEAD {
-                let drop = self.scanned - LEAD;
-                self.samples.drain(..drop);
-                self.scanned -= drop;
-                self.quiet = self.scanned;
-            }
-            if self.scanned >= MAX || (self.scanned >= MIN && self.quiet >= PAUSE) {
-                let chunk: Vec<_> = self.samples.drain(..self.scanned).collect();
-                if self.voiced >= SPEECH {
-                    chunks.push(chunk);
-                }
-                (self.scanned, self.voiced, self.quiet) = (0, 0, 0);
-            }
-        }
-        if finished && self.voiced >= SPEECH {
-            chunks.push(std::mem::take(&mut self.samples));
-        }
-        chunks
     }
 }
 
@@ -538,7 +466,6 @@ pub fn compress_imported_audio(
 struct Audio {
     playback: Option<Playback>,
     recorder: Option<Recorder>,
-    dictation: Option<(u64, DictationAudio)>,
     status: Status,
 }
 
@@ -639,7 +566,7 @@ impl Audio {
             Action::Stop => *self = Self::default(),
             Action::Record => {
                 *self = Self::default();
-                self.recorder = Some(Recorder::new(true)?);
+                self.recorder = Some(Recorder::new()?);
                 self.status.recording = true;
                 self.status.live_bars = vec![0.0; LIVE_BAR_COUNT];
             }
@@ -651,28 +578,6 @@ impl Audio {
                         file,
                         peaks,
                         duration_secs,
-                    });
-                }
-            }
-            Action::RecordDictation(id) => {
-                *self = Self::default();
-                self.recorder = Some(Recorder::new(false)?);
-                self.dictation = Some((id, DictationAudio::default()));
-            }
-            Action::FinishDictation(id) => {
-                if self
-                    .dictation
-                    .as_ref()
-                    .is_some_and(|(active, _)| *active == id)
-                    && let Some(mut rec) = self.recorder.take()
-                    && let Some((_, mut dictation)) = self.dictation.take()
-                {
-                    drop(rec.stream.take());
-                    let pcm = dictation.push(rec.take_samples(), true);
-                    return Ok(Event::DictationChunk {
-                        id,
-                        pcm,
-                        finished: true,
                     });
                 }
             }
@@ -746,17 +651,6 @@ impl Audio {
                 !rec.failed.load(Ordering::Relaxed),
                 "Utracono dostęp do mikrofonu"
             );
-            if let Some((id, dictation)) = &mut self.dictation {
-                let pcm = dictation.push(rec.take_samples(), false);
-                if !pcm.is_empty() {
-                    return Ok(Event::DictationChunk {
-                        id: *id,
-                        pcm,
-                        finished: false,
-                    });
-                }
-                return Ok(Event::Status(self.status.clone()));
-            }
             let raw_level = rec.drain_to_disk()?;
             let boosted = if self.status.paused {
                 0.0
@@ -813,9 +707,6 @@ pub fn start() -> (mpsc::Sender<(u64, Action)>, Events) {
                 state = Audio::default();
                 Event::Error(e.to_string())
             });
-            if state.dictation.is_some() && matches!(event, Event::Status(_)) {
-                continue;
-            }
             if events.send_blocking((epoch, event)).is_err() {
                 return;
             }
@@ -827,21 +718,6 @@ pub fn start() -> (mpsc::Sender<(u64, Action)>, Events) {
 #[cfg(test)]
 mod recording_tests {
     use super::*;
-
-    #[test]
-    fn dictation_emits_during_capture_and_flushes_only_the_remaining_speech() {
-        let mut audio = DictationAudio::default();
-        assert!(audio.push(vec![0; 32000], false).is_empty());
-        assert!(audio.push(vec![2000; 12800], false).is_empty());
-        let first = audio.push(vec![0; 4800], false);
-        assert_eq!(first.len(), 1);
-        assert_eq!(
-            first[0].iter().filter(|&&sample| sample == 2000).count(),
-            12800
-        );
-        let tail = audio.push(vec![1000; 3213], true);
-        assert_eq!(tail, [vec![1000; 3213]]);
-    }
 
     #[test]
     fn mono_voice_is_compact_and_playable() -> Result<()> {

@@ -1,5 +1,7 @@
 use super::*;
-use crate::rich_doc::{Block, BlockKind, Mark, Run, parse_block_line, parse_inline_runs};
+use crate::rich_doc::{
+    Block, BlockKind, Mark, Run, hidden_blocks, parse_block_line, parse_inline_runs, project_runs,
+};
 use crate::rich_editor::{RichEditor, RichEditorEvent, RichTextBlockElement};
 use gpui_component::{
     Sizable,
@@ -168,11 +170,15 @@ impl Notebook {
         }
         self.insert_open = false;
         self.board = None;
+        self.table_edit = None;
+        self.full_table = None;
+        self.form_settings = None;
+        self.flashcard_edit = None;
         self.emoji_picker.close();
+        self.stop_quick_recording();
         if self.mic_mode == MicUiMode::Recording {
             self.sound(audio::Action::Stop);
         }
-        self.cancel_dictation(cx);
         self.mic_mode = MicUiMode::Idle;
         let read_only = !self.writable(&note.book_id);
         let title = input(
@@ -194,6 +200,7 @@ impl Notebook {
                     s.last_input = Instant::now();
                     s.refresh_variables(cx);
                     s.refresh_note_search(cx);
+                    s.sync_note_feeds(cx);
                     cx.notify();
                 }
                 RichEditorEvent::Suggestions => cx.notify(),
@@ -253,25 +260,27 @@ impl Notebook {
         self.message = None;
         self.close_after_save = false;
         self.refresh_variables(cx);
+        self.prepare_note_feeds(cx);
         cx.notify();
     }
 
+    fn draft_has_changes(draft: &Draft, cx: &Cx) -> bool {
+        !draft.read_only
+            && (draft.media_changed
+                || draft.original.emoji != draft.emoji
+                || draft.original.title != draft.title.read(cx).value().as_str()
+                || draft.original.body.as_ref() != draft.body.read(cx).value_ref())
+    }
+
     pub fn changed(&self, cx: &Cx) -> Option<Note> {
-        let draft = self.draft.as_ref()?;
-        if draft.read_only {
-            return None;
-        }
+        let draft = self
+            .draft
+            .as_ref()
+            .filter(|draft| Self::draft_has_changes(draft, cx))?;
         let title = draft.title.read(cx).value();
         let body = draft.body.read(cx).value_ref();
-        if draft.original.body == body
-            && draft.original.emoji == draft.emoji
-            && draft.original.title == title.as_str()
-            && !draft.media_changed
-        {
-            return None;
-        }
         let mut note = draft.original.clone();
-        note.body = body.to_owned();
+        note.body = body.into();
         note.emoji = draft.emoji.clone();
         note.title = title.to_string();
         note.media = draft.media.clone();
@@ -279,16 +288,10 @@ impl Notebook {
     }
 
     pub fn finish(&mut self, w: &mut Window, cx: &mut Cx) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || !self.commit_active_table_cell(w, cx) {
             return;
         }
         self.emoji_picker.close();
-        if let Some(dictation) = &mut self.dictation {
-            dictation.finish_note = true;
-            self.stop_dictation();
-            cx.notify();
-            return;
-        }
         if self.mic_mode == MicUiMode::Recording {
             self.sound(audio::Action::Stop);
         }
@@ -373,13 +376,18 @@ impl Notebook {
             return;
         };
         let range = line_range(&note.body, line);
-        let replacement = match note.body[range.clone()].get(..5) {
+        let raw = &note.body[range.clone()];
+        let task = raw.trim_start_matches('\t');
+        let replacement = match task.get(..5) {
             Some("- [ ]") => "x",
             Some("- [x]" | "- [X]") => " ",
             _ => return,
         };
-        let mark = range.start + 3..range.start + 4;
-        note.body.replace_range(mark, replacement);
+        let mark_start = range.start + raw.len() - task.len() + 3;
+        let mark = mark_start..mark_start + 1;
+        let mut body = note.body.to_string();
+        body.replace_range(mark, replacement);
+        note.body = body.into();
         if !cx.reduce_motion() {
             self.task_pulse = Some((id.to_owned(), line, Instant::now()));
         }
@@ -417,7 +425,7 @@ impl Notebook {
         {
             let n = line_number.unwrap_or(n);
             match parse_block_line(line) {
-                Block::Media { id } => {
+                Block::Media { id, .. } => {
                     if let Some(block) = media.iter().find(|b| b.id == id) {
                         lines = lines.child(
                             div()
@@ -427,13 +435,15 @@ impl Notebook {
                         );
                     }
                 }
-                Block::Text { kind, runs } => {
+                Block::Text { kind, runs, depth } => {
                     let done = matches!(kind, BlockKind::Task { checked: true });
-                    let is_heading = kind == BlockKind::Heading;
+                    let heading = kind.heading_level();
+                    let is_heading = heading.is_some();
                     let mut item = row()
                         .items_start()
                         .min_h(px(24.))
                         .gap_2()
+                        .pl(px((depth.min(10) * 24) as f32))
                         .when(in_section && !is_heading, |item| item.ml(px(14.)))
                         .when(!full, |item| item.text_color(c.ink.opacity(0.9)));
                     match kind {
@@ -474,13 +484,16 @@ impl Notebook {
                                 item = item.child(row().size(px(24.)).justify_center().child(mark));
                             }
                         }
-                        BlockKind::Heading => {
-                            item = item
-                                .font_weight(FontWeight::BOLD)
-                                .text_size(px(19.))
-                                .when(n > 0, |item| item.mt_2());
-                            in_section = true;
+                        BlockKind::Toggle { .. } => {
+                            item = item.child(
+                                row()
+                                    .size(px(24.))
+                                    .justify_center()
+                                    .text_color(c.dim)
+                                    .child(icon(I::ChevronDown).size(px(12.))),
+                            );
                         }
+                        BlockKind::Heading { .. } => {}
                         BlockKind::Bullet => {
                             item = item.child(
                                 div()
@@ -492,6 +505,18 @@ impl Notebook {
                             );
                         }
                         BlockKind::Paragraph => {}
+                    }
+                    if let Some(level) = heading {
+                        let size = match level {
+                            1 => 21.,
+                            3 => 17.,
+                            _ => 19.,
+                        };
+                        item = item
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(size))
+                            .when(n > 0, |item| item.mt_2());
+                        in_section = true;
                     }
                     let annotations = self
                         .db
@@ -669,6 +694,13 @@ impl Notebook {
                             .into_any_element()
                     };
                     lines = lines.child(item.child(line_body));
+                    if !full {
+                        for (run, item) in runs.iter().enumerate() {
+                            if let Run::Link(NoteLink::Position(link)) = item && link.preview {
+                                lines = lines.child(self.note_preview_card(note, None, (n, run), link, cx));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1014,16 +1046,13 @@ impl Notebook {
 
     fn mic_toolbar_control(&self, cx: &Cx) -> AnyElement {
         let c = self.colors();
-        let dark = c.paper.r < 0.2;
-        let dictate_accent = if dark { rgb(0x88a4ff) } else { rgb(0x4a66e0) };
-        let dictate_tint = if dark { rgb(0x232a45) } else { rgb(0xedf1ff) };
 
         match self.mic_mode {
             MicUiMode::Idle => tip_btn_plain(
                 cx,
                 "audio",
                 ui::icon(I::Mic),
-                self.t("Głosówka lub dyktowanie", "Voice note or dictation"),
+                self.t("Głosówka", "Voice note"),
                 |s, _, _| {
                     s.mic_mode = MicUiMode::Picker;
                 },
@@ -1062,29 +1091,6 @@ impl Notebook {
                             s.mic_mode = MicUiMode::Recording;
                             s.sound(audio::Action::Record);
                         },
-                    )
-                    .h(px(26.))
-                    .px(px(9.))
-                    .rounded_full()
-                    .bg(c.paper)
-                    .shadow_xs(),
-                )
-                .child(
-                    tip_btn(
-                        cx,
-                        "mic-pick-dictate",
-                        row()
-                            .gap(px(5.))
-                            .child(icon(I::Speech).size(px(15.)).text_color(dictate_accent))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.ink)
-                                    .child(self.t("Dyktuj", "Dictate")),
-                            ),
-                        self.t("Dyktuj tekst w miejsce kursora", "Dictate text at cursor"),
-                        |s, w, cx| s.start_dictation(w, cx),
                     )
                     .h(px(26.))
                     .px(px(9.))
@@ -1242,52 +1248,6 @@ impl Notebook {
                     .into_any_element()
             }
 
-            MicUiMode::Dictating | MicUiMode::FinishingDictation => {
-                let status_text = match &self.whisper_state {
-                    whisper::WhisperState::Downloading { progress, .. } => {
-                        format!("Whisper {progress}%…")
-                    }
-                    _ if self.mic_mode == MicUiMode::Dictating => {
-                        self.t("Dyktowanie", "Dictation").into()
-                    }
-                    _ => self
-                        .t("Kończenie dyktowania…", "Finishing dictation…")
-                        .into(),
-                };
-                row()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(6.))
-                    .rounded_full()
-                    .bg(dictate_tint)
-                    .border_1()
-                    .border_color(dictate_accent.opacity(0.35))
-                    .child(icon(I::Speech).size(px(15.)).text_color(dictate_accent))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.ink)
-                            .child(status_text),
-                    )
-                    .when(self.mic_mode == MicUiMode::Dictating, |r| {
-                        r.child(
-                            tip_btn_plain(
-                                cx,
-                                "dictation-stop",
-                                icon(I::Square).size(px(14.)),
-                                self.t("Zatrzymaj dyktowanie", "Stop dictation"),
-                                |s, _, _| s.stop_dictation(),
-                            )
-                            .size(px(26.))
-                            .px_0()
-                            .rounded_full()
-                            .text_color(dictate_accent)
-                            .bg(c.paper),
-                        )
-                    })
-                    .into_any_element()
-            }
         }
     }
 
@@ -1360,9 +1320,16 @@ impl Notebook {
             (
                 "fmt-heading",
                 I::Heading2,
-                self.t("Nagłówek", "Heading"),
-                BlockKind::Heading,
-                block_kind == Some(BlockKind::Heading),
+                self.t("Nagłówek 2", "Heading 2"),
+                BlockKind::Heading { level: 2 },
+                block_kind == Some(BlockKind::Heading { level: 2 }),
+            ),
+            (
+                "fmt-heading-3",
+                I::Heading2,
+                self.t("Nagłówek 3", "Heading 3"),
+                BlockKind::Heading { level: 3 },
+                block_kind == Some(BlockKind::Heading { level: 3 }),
             ),
             (
                 "fmt-bullet",
@@ -1379,8 +1346,16 @@ impl Notebook {
                 matches!(block_kind, Some(BlockKind::Task { .. })),
             ),
         ] {
+            let glyph = if matches!(target, BlockKind::Heading { .. }) {
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if id == "fmt-heading-3" { "H3" } else { "H2" })
+            } else {
+                div().child(ui::icon(icon_name))
+            };
             bar = bar.child(
-                tip_btn_plain(cx, id, ui::icon(icon_name), tip, move |s, w, cx| {
+                tip_btn_plain(cx, id, glyph, tip, move |s, w, cx| {
                     if let Some(d) = s.draft.as_ref().filter(|d| !d.read_only) {
                         d.body
                             .update(cx, |ed, cx| ed.toggle_block_kind(target, w, cx));
@@ -1396,64 +1371,90 @@ impl Notebook {
             );
         }
 
-        bar.child(div().mx(px(4.)).h(px(18.)).w(px(1.)).bg(c.line))
-            .child(
-                tip_btn_plain(
-                    cx,
-                    "insert-link",
-                    ui::icon(I::Link2),
-                    self.t("Wstaw link (Ctrl+Shift+K)", "Insert link (Ctrl+Shift+K)"),
-                    |s, w, cx| s.open_link_search(w, cx),
-                )
-                .size(px(34.))
-                .px_0()
-                .rounded(px(11.))
-                .hover(|b| b.bg(c.wash)),
+        bar.child(
+            tip_btn_plain(
+                cx,
+                "fmt-toggle",
+                icon(I::ChevronRight).size(px(15.)),
+                self.t(
+                    "Zmień typ na zwijany lub zwykły",
+                    "Convert between toggle and regular block",
+                ),
+                |s, w, cx| {
+                    if let Some(draft) = s.draft.as_ref() {
+                        draft
+                            .body
+                            .update(cx, |editor, cx| editor.toggle_disclosure_style(w, cx));
+                    }
+                },
             )
-            .child(
-                div()
-                    .relative()
-                    .child(
-                        tip_btn_plain(
-                            cx,
-                            "insert-menu",
-                            ui::icon(I::Plus),
-                            self.t("Wstaw", "Insert"),
-                            |s, _, cx| {
-                                s.insert_open = !s.insert_open;
-                                cx.notify();
-                            },
-                        )
-                        .size(px(34.))
-                        .px_0()
-                        .rounded(px(11.))
-                        .hover(|b| b.bg(c.wash))
-                        .when(self.insert_open || has_date, |b| {
-                            b.bg(c.peach).text_color(c.red)
-                        }),
+            .size(px(34.))
+            .px_0()
+            .rounded(px(11.))
+            .hover(|button| button.bg(c.wash))
+            .when(
+                matches!(block_kind, Some(BlockKind::Toggle { .. })),
+                |button| button.bg(c.peach).text_color(c.red),
+            ),
+        )
+        .child(div().mx(px(4.)).h(px(18.)).w(px(1.)).bg(c.line))
+        .child(
+            tip_btn_plain(
+                cx,
+                "insert-link",
+                ui::icon(I::Link2),
+                self.t("Wstaw link (Ctrl+Shift+K)", "Insert link (Ctrl+Shift+K)"),
+                |s, w, cx| s.open_link_search(w, cx),
+            )
+            .size(px(34.))
+            .px_0()
+            .rounded(px(11.))
+            .hover(|b| b.bg(c.wash)),
+        )
+        .child(
+            div()
+                .relative()
+                .child(
+                    tip_btn_plain(
+                        cx,
+                        "insert-menu",
+                        ui::icon(I::Plus),
+                        self.t("Wstaw", "Insert"),
+                        |s, _, cx| {
+                            s.insert_open = !s.insert_open;
+                            cx.notify();
+                        },
                     )
-                    .when(self.insert_open, |anchor| {
-                        anchor.child(self.insert_menu(cx))
+                    .size(px(34.))
+                    .px_0()
+                    .rounded(px(11.))
+                    .hover(|b| b.bg(c.wash))
+                    .when(self.insert_open || has_date, |b| {
+                        b.bg(c.peach).text_color(c.red)
                     }),
-            )
-            .child(div().mx(px(4.)).h(px(18.)).w(px(1.)).bg(c.line))
-            .child(self.mic_toolbar_control(cx))
-            .child(
-                tip_btn_plain(
-                    cx,
-                    "toolbar-done",
-                    ui::icon(I::Check),
-                    self.t("Ukryj pasek narzędzi", "Hide toolbar"),
-                    |s, w, cx| {
-                        s.focus.focus(w, cx);
-                    },
                 )
-                .size(px(34.))
-                .px_0()
-                .rounded(px(11.))
-                .text_color(c.red)
-                .hover(|b| b.bg(c.peach)),
+                .when(self.insert_open, |anchor| {
+                    anchor.child(self.insert_menu(cx))
+                }),
+        )
+        .child(div().mx(px(4.)).h(px(18.)).w(px(1.)).bg(c.line))
+        .child(self.mic_toolbar_control(cx))
+        .child(
+            tip_btn_plain(
+                cx,
+                "toolbar-done",
+                ui::icon(I::Check),
+                self.t("Ukryj pasek narzędzi", "Hide toolbar"),
+                |s, w, cx| {
+                    s.focus.focus(w, cx);
+                },
             )
+            .size(px(34.))
+            .px_0()
+            .rounded(px(11.))
+            .text_color(c.red)
+            .hover(|b| b.bg(c.peach)),
+        )
     }
 
     fn insert_menu(&self, cx: &Cx) -> impl IntoElement {
@@ -1493,6 +1494,10 @@ impl Notebook {
             (I::CalendarDays, self.t("Data", "Date")),
             (I::PenTool, "Canvas"),
             (I::Columns3, "Kanban"),
+            (I::Table, self.t("Tabela", "Table")),
+            (I::Layers, self.t("Fiszki", "Flashcards")),
+            (I::ListChecks, self.t("Rutyna", "Routine")),
+            (I::ListChecks, self.t("Formularz", "Form")),
             (I::FileText, "PDF"),
         ]
         .into_iter()
@@ -1513,6 +1518,10 @@ impl Notebook {
                             1 => s.open_date(None, w, cx),
                             2 => s.open_sheet(None, w, cx),
                             3 => s.new_board(w, cx),
+                            4 => s.new_table(w, cx),
+                            5 => s.new_flashcards(w, cx),
+                            6 => s.edit_draft_routine(None, w, cx),
+                            7 => s.new_form(w, cx),
                             _ => s.pick_file(Effect::AttachPdf, w, cx),
                         }
                         cx.notify();
@@ -1538,16 +1547,26 @@ impl Notebook {
             .book(&note.book_id)
             .map_or("", |b| b.name.as_str())
             .to_owned();
-        let back_label = if name.is_empty() {
+        let parent = self.subnote_parent(note);
+        let back_label = if let Some((parent, _)) = parent {
+            if parent.title.trim().is_empty() {
+                self.t("Notatka nadrzędna", "Parent note").to_owned()
+            } else {
+                parent.title.clone()
+            }
+        } else if name.is_empty() {
             self.t("Wróć", "Back").to_owned()
         } else {
             name
         };
-        let frozen = draft.read_only || self.busy == Some(Effect::Save);
-        let has_changes = self.changed(cx).is_some();
+        let creating_subnote = matches!(self.busy, Some(Effect::CreateSubnote(_)));
+        let frozen = draft.read_only || creating_subnote || self.busy == Some(Effect::Save);
+        let has_changes = Self::draft_has_changes(draft, cx);
 
         let status_label =
-            if !note.id.is_empty() && self.book(&note.book_id).is_some_and(|b| b.connected) {
+            if creating_subnote {
+                Some(self.t("Tworzenie podnotatki…", "Creating subnote…"))
+            } else if !note.id.is_empty() && self.book(&note.book_id).is_some_and(|b| b.connected) {
                 Some(self.t("Autozapis", "Autosave"))
             } else if !note.id.is_empty() && !has_changes {
                 Some(self.t("Zapisano", "Saved"))
@@ -1565,7 +1584,16 @@ impl Notebook {
                         .gap(px(5.))
                         .child(icon(I::ChevronLeft).size(px(18.)))
                         .child(div().max_w(px(260.)).truncate().child(back_label)),
-                    |s, w, cx| s.finish(w, cx),
+                    {
+                        let parent = parent.map(|(note, line)| (note.id.clone(), line));
+                        move |s, w, cx| {
+                            if let Some((id, line)) = &parent {
+                                s.navigate_note_link(id, *line, w, cx);
+                            } else {
+                                s.finish(w, cx);
+                            }
+                        }
+                    },
                 )
                 .px(px(6.))
                 .text_size(px(15.))
@@ -1735,32 +1763,68 @@ impl Notebook {
                 (media.id.as_str(), scroll.read(cx).clone())
             })
             .collect();
+        let table_views: HashMap<_, _> = draft
+            .media
+            .iter()
+            .filter(|media| media.kind == "table")
+            .map(|media| {
+                let view = w.use_keyed_state(format!("table-view-{}", media.id), cx, |_, _| {
+                    crate::note_table::ViewState::default()
+                });
+                (media.id.as_str(), view)
+            })
+            .collect();
+        let flashcard_views: HashMap<_, _> = draft
+            .media
+            .iter()
+            .filter(|media| media.kind == "flashcards")
+            .map(|media| {
+                let view =
+                    w.use_keyed_state(format!("flashcards-view-{}", media.id), cx, |_, _| {
+                        crate::flashcards::Review::default()
+                    });
+                (media.id.as_str(), view)
+            })
+            .collect();
         let body_entity = draft.body.clone();
         let body_state = body_entity.read(cx);
-        let previews = body_state
-            .doc
-            .blocks
-            .iter()
-            .enumerate()
-            .flat_map(|(block, item)| {
-                let runs = match item {
-                    Block::Text { runs, .. } => runs.as_slice(),
-                    Block::Media { .. } => &[],
-                };
-                runs.iter().enumerate().filter_map(move |(run, item)| {
-                    let Run::Link(link @ NoteLink::Web { url, .. }) = item else {
-                        return None;
-                    };
-                    if body_state.link_is_compact(block, run, link) {
-                        return None;
-                    }
-                    let source = PreviewSource::for_url(url)?;
-                    Some(((block, run), link.clone(), source))
-                })
-            })
-            .collect::<Vec<_>>();
+        let hidden = hidden_blocks(&body_state.doc.blocks);
+        let mut social_previews = Vec::new();
+        let mut feed_previews = Vec::new();
         let mut preview_cards = HashMap::<usize, Vec<AnyElement>>::new();
-        for (position, link, source) in previews {
+        for (block, item) in body_state.doc.blocks.iter().enumerate() {
+            if hidden[block].is_some() {
+                continue;
+            }
+            let runs = match item {
+                Block::Text { runs, .. } => runs.as_slice(),
+                Block::Media { .. } => &[],
+            };
+            for (run, item) in runs.iter().enumerate() {
+                let Run::Link(link) = item else {
+                    continue;
+                };
+                if body_state.link_is_compact(block, run, link) {
+                    continue;
+                }
+                match link {
+                    NoteLink::Position(link) => {
+                        let card = self.note_preview_card(note, Some(draft), (block, run), link, cx);
+                        preview_cards.entry(block).or_default().push(card.into_any_element());
+                    }
+                    NoteLink::Web { url, .. } => {
+                        if let Some(source) = PreviewSource::for_url(url) {
+                            social_previews.push(((block, run), link.clone(), source));
+                        }
+                    }
+                    NoteLink::Feed { url, .. } => {
+                        feed_previews.push(((block, run), link.clone(), url.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (position, link, source) in social_previews {
             let card = self.social_preview_card(
                 &body_entity,
                 position,
@@ -1775,6 +1839,39 @@ impl Notebook {
                 .or_default()
                 .push(card.into_any_element());
         }
+        for (position, link, url) in feed_previews {
+            let card = self.feed_widget(
+                &body_entity,
+                position,
+                &link,
+                &url,
+                self.busy != Some(Effect::Save),
+                w,
+                cx,
+            );
+            preview_cards
+                .entry(position.0)
+                .or_default()
+                .push(card.into_any_element());
+        }
+        let visible_media = body_entity.read(cx).doc.blocks.iter().enumerate().filter_map(|(index, block)| {
+            if let Block::Media { id, .. } = block && hidden[index].is_none() {
+                Some(id.clone())
+            } else {
+                None
+            }
+        }).collect::<HashSet<_>>();
+        let mut data_widgets = HashMap::new();
+        for media in draft.media.iter().filter(|media| visible_media.contains(&media.id)) {
+            let widget = if let Some(view) = table_views.get(media.id.as_str()) {
+                self.table_widget(media, frozen, view, false, w, cx)
+            } else if media.kind == "form" {
+                self.note_form_widget(media, frozen, w, cx)
+            } else {
+                continue;
+            };
+            data_widgets.insert(media.id.as_str(), widget);
+        }
         let body_state = body_entity.read(cx);
         let focus_handle = body_state.focus_handle.clone();
         let scroll_handle = body_state.scroll_handle.clone();
@@ -1782,7 +1879,7 @@ impl Notebook {
         let selection = body_state.doc.selection;
 
         let is_single_empty = blocks.len() == 1
-            && matches!(&blocks[0], Block::Text { kind: BlockKind::Paragraph, runs } if runs.is_empty());
+            && matches!(&blocks[0], Block::Text { kind: BlockKind::Paragraph, runs, .. } if runs.is_empty());
 
         let first_text_idx = blocks
             .iter()
@@ -1795,25 +1892,42 @@ impl Notebook {
                 first_text_idx
             };
 
+        let mut media_by_id = HashMap::with_capacity(draft.media.len());
+        for media in &draft.media {
+            media_by_id.entry(media.id.as_str()).or_insert(media);
+        }
+        let date = chrono::Local::now().date_naive();
         let mut doc_rows = col().w_full().gap(px(4.));
         let mut in_section = false;
         for (idx, block) in blocks.iter().enumerate() {
+            if hidden[idx].is_some() {
+                continue;
+            }
+            let indent = px((block.depth().min(10) * 26) as f32);
             match block {
-                Block::Media { id } => {
-                    if let Some(media) = draft.media.iter().find(|m| m.id == *id) {
+                Block::Media { id, .. } => {
+                    if let Some(&media) = media_by_id.get(id.as_str()) {
                         let selected = selection.head.block == idx;
                         doc_rows = doc_rows.child(
                             div()
-                                .when(selected && media.kind == "kanban", |d| {
-                                    let body = body_entity.clone();
-                                    d.on_children_prepainted(move |bounds, w, cx| {
-                                        if let Some(bounds) = bounds.first().copied() {
-                                            body.update(cx, |ed, _| {
-                                                ed.ensure_media_in_view(idx, bounds, w);
-                                            });
-                                        }
-                                    })
-                                })
+                                .pl(indent)
+                                .when(
+                                    selected
+                                        && matches!(
+                                            media.kind.as_str(),
+                                            "kanban" | "table" | "flashcards" | "form"
+                                        ),
+                                    |d| {
+                                        let body = body_entity.clone();
+                                        d.on_children_prepainted(move |bounds, w, cx| {
+                                            if let Some(bounds) = bounds.first().copied() {
+                                                body.update(cx, |ed, _| {
+                                                    ed.ensure_media_in_view(idx, bounds, w);
+                                                });
+                                            }
+                                        })
+                                    },
+                                )
                                 .id(("editor-media", idx))
                                 .my_2()
                                 .when(in_section, |d| d.ml(px(14.)))
@@ -1826,6 +1940,14 @@ impl Notebook {
                                 .child(
                                     if let Some(scroll) = board_scrolls.get(media.id.as_str()) {
                                         self.board_widget(draft, media, scroll, w, cx)
+                                    } else if let Some(widget) = data_widgets.remove(media.id.as_str()) {
+                                        widget
+                                    } else if let Some(view) =
+                                        flashcard_views.get(media.id.as_str())
+                                    {
+                                        self.flashcard_widget(media, frozen, view, cx)
+                                    } else if media.kind == "routine" {
+                                        self.note_routine_widget(media, note, true, cx)
                                     } else {
                                         self.media_card(media, note, true, cx)
                                     },
@@ -1834,13 +1956,18 @@ impl Notebook {
                     }
                 }
                 Block::Text { kind, .. } => {
-                    let is_heading = *kind == BlockKind::Heading;
+                    let is_heading = kind.heading_level().is_some();
                     let mut block_row = row()
                         .w_full()
                         .items_start()
                         .gap_2()
                         .when(is_heading && idx > 0, |r| r.mt_4())
-                        .when(in_section && !is_heading, |r| r.pl(px(14.)));
+                        .pl(indent
+                            + if in_section && !is_heading {
+                                px(14.)
+                            } else {
+                                px(0.)
+                            });
                     in_section |= is_heading;
 
                     match *kind {
@@ -1893,7 +2020,45 @@ impl Notebook {
                                     .child("•"),
                             );
                         }
-                        BlockKind::Heading | BlockKind::Paragraph => {}
+                        BlockKind::Toggle { collapsed, .. } => {
+                            block_row = block_row.gap(px(3.));
+                            let arrow = if collapsed {
+                                I::ChevronRight
+                            } else {
+                                I::ChevronDown
+                            };
+                            block_row = block_row.child(
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(
+                                        tip_btn_plain(
+                                            cx,
+                                            ("toggle-block", idx),
+                                            icon(arrow).size(px(13.)),
+                                            if collapsed {
+                                                self.t("Rozwiń blok", "Expand block")
+                                            } else {
+                                                self.t("Zwiń blok", "Collapse block")
+                                            },
+                                            move |s, _, cx| {
+                                                if let Some(draft) = &s.draft {
+                                                    draft.body.update(cx, |editor, cx| {
+                                                        editor.toggle_disclosure(idx, cx)
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .w(px(23.))
+                                        .h(px(if is_heading { 29. } else { 26. }))
+                                        .px_0()
+                                        .text_color(c.dim)
+                                        .hover(|button| button.bg(c.wash).text_color(c.ink)),
+                                    ),
+                            );
+                        }
+                        BlockKind::Heading { .. } | BlockKind::Paragraph => {}
                     }
 
                     let content = col().flex_1().min_w_0().child(RichTextBlockElement::new(
@@ -1902,6 +2067,7 @@ impl Notebook {
                         c,
                         is_single_empty && idx == 0,
                         idx == input_handler_idx,
+                        date,
                     ));
                     doc_rows =
                         doc_rows.child(block_row.child(
@@ -1912,6 +2078,7 @@ impl Notebook {
         }
 
         let body_down = body_entity.clone();
+        let body_right = body_entity.clone();
         let body_move = body_entity.clone();
         let body_up = body_entity.clone();
         let body_key = body_entity.clone();
@@ -1923,10 +2090,15 @@ impl Notebook {
             .min_h(px(340.))
             .pb(px(180.))
             .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Right, cx.listener(move |s, event: &MouseDownEvent, w, cx| {
+                if !s.input_blocked() && s.card_date_target().is_none() {
+                    body_right.update(cx, |ed, cx| ed.handle_mouse_down(event, w, cx));
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, event: &MouseDownEvent, w, cx| {
-                    if s.card_date_target().is_some() {
+                    if s.input_blocked() || s.card_date_target().is_some() {
                         return;
                     }
                     s.last_input = Instant::now();
@@ -1945,7 +2117,7 @@ impl Notebook {
                 }),
             )
             .on_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
-                if !body_key.read(cx).focus_handle.is_focused(w) {
+                if s.input_blocked() || !body_key.read(cx).focus_handle.is_focused(w) {
                     return;
                 }
                 s.last_input = Instant::now();
@@ -1956,6 +2128,99 @@ impl Notebook {
                 }
             }))
             .child(doc_rows);
+
+        let mut entries = col()
+            .id("contents-entries")
+            .max_h(px(216.))
+            .overflow_y_scroll();
+        let mut levels = Vec::new();
+        let mut has_headings = false;
+        for (index, block) in blocks.iter().enumerate() {
+            let Block::Text { kind, runs, .. } = block else {
+                continue;
+            };
+            let Some(level) = kind.heading_level() else {
+                continue;
+            };
+            has_headings = true;
+            if !body_state.contents_open {
+                break;
+            }
+            levels.retain(|&parent| parent < level);
+            let depth = levels.len();
+            levels.push(level);
+            let label = project_runs(runs, &self.db.settings.language).text;
+            let label = if label.trim().is_empty() {
+                self.t("Nagłówek", "Heading").to_owned()
+            } else {
+                label.trim().to_owned()
+            };
+            entries = entries.child(
+                btn_plain(
+                    cx,
+                    ("contents-heading", index),
+                    div().w_full().truncate().child(label),
+                    move |s, _, cx| {
+                        if let Some(draft) = &s.draft {
+                            draft
+                                .body
+                                .update(cx, |editor, cx| editor.reveal_link_line(index, cx));
+                        }
+                    },
+                )
+                .h(px(26.))
+                .w_full()
+                .pl(px(12. + depth as f32 * 14.))
+                .pr(px(10.))
+                .text_size(px(13.))
+                .text_color(if depth == 0 { c.ink } else { c.dim })
+                .hover(|button| button.bg(c.wash).text_color(c.ink)),
+            );
+        }
+        let contents = col()
+            .w_full()
+            .items_start()
+            .pb(px(10.))
+            .child(
+                btn_plain(
+                    cx,
+                    "contents-disclosure",
+                    row()
+                        .gap_1()
+                        .child(
+                            icon(if body_state.contents_open {
+                                I::ChevronDown
+                            } else {
+                                I::ChevronRight
+                            })
+                            .size(px(11.)),
+                        )
+                        .child(self.t("Spis treści", "Contents")),
+                    |s, _, cx| {
+                        if let Some(draft) = &s.draft {
+                            draft.body.update(cx, |editor, cx| {
+                                editor.contents_open = !editor.contents_open;
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .h(px(28.))
+                .px(px(6.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.dim)
+                .hover(|button| button.bg(c.wash).text_color(c.ink)),
+            )
+            .when(body_state.contents_open, |contents| {
+                contents.child(
+                    entries
+                        .w_full()
+                        .ml(px(6.))
+                        .border_l_1()
+                        .border_color(c.line),
+                )
+            });
 
         let page = div()
             .id("editor-page")
@@ -1973,7 +2238,14 @@ impl Notebook {
             })
             .track_scroll(&scroll_handle)
             .pr_2()
-            .child(col().w_full().pt_2().child(title_row).child(editor_canvas));
+            .child(
+                col()
+                    .w_full()
+                    .pt_2()
+                    .child(title_row)
+                    .when(has_headings, |page| page.child(contents))
+                    .child(editor_canvas),
+            );
 
         let body_focused = focus_handle.is_focused(w);
         let show_dock = !frozen

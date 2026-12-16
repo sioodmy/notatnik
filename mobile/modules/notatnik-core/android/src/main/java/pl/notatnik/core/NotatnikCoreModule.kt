@@ -39,15 +39,26 @@ class NotatnikCoreModule : Module() {
   }
 
   private external fun executeNative(directory: String, command: String): String
-  private val dictation = DictationAudio()
+  private external fun parseFeedNative(base64: String, url: String, contentType: String): String
+  private external fun extractArticleNative(base64: String, url: String, contentType: String): String
+  private external fun feedArticleNative(feedJson: String, itemId: String): String
+  private external fun mergeArticleNative(fallbackJson: String, extractedJson: String): String
+
+  private fun runFeedCall(promise: Promise, fallback: String, call: () -> String) {
+    mediaWorker.execute {
+      try {
+        promise.resolve(call())
+      } catch (error: IllegalStateException) {
+        promise.reject("ERR_FEED", error.message ?: fallback, null)
+      } catch (_: Throwable) {
+        promise.reject("ERR_FEED", fallback, null)
+      }
+    }
+  }
 
   override fun definition() = ModuleDefinition {
     Name("NotatnikCore")
 
-    AsyncFunction("startDictationAudio") { id: String -> dictation.start(id) }
-    AsyncFunction("readDictationAudio") { id: String, finish: Boolean -> dictation.read(id, finish) }
-    AsyncFunction("cancelDictationAudio") { id: String -> dictation.cancel(id) }
-    OnDestroy { dictation.cancel(null) }
 
     AsyncFunction("execute") { command: String, promise: Promise ->
       worker.execute {
@@ -67,6 +78,22 @@ class NotatnikCoreModule : Module() {
           promise.reject("ERR_NOTATNIK", "Could not run the notebook command.", null)
         }
       }
+    }
+
+    AsyncFunction("parseFeed") { base64: String, url: String, contentType: String, promise: Promise ->
+      runFeedCall(promise, "Could not parse feed.") { parseFeedNative(base64, url, contentType) }
+    }
+
+    AsyncFunction("extractArticle") { base64: String, url: String, contentType: String, promise: Promise ->
+      runFeedCall(promise, "Could not read article.") { extractArticleNative(base64, url, contentType) }
+    }
+
+    AsyncFunction("feedArticle") { feedJson: String, itemId: String, promise: Promise ->
+      runFeedCall(promise, "Could not read article.") { feedArticleNative(feedJson, itemId) }
+    }
+
+    AsyncFunction("mergeArticle") { fallbackJson: String, extractedJson: String, promise: Promise ->
+      runFeedCall(promise, "Could not read article.") { mergeArticleNative(fallbackJson, extractedJson) }
     }
 
     AsyncFunction("modelDirectory") { promise: Promise ->

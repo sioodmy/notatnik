@@ -1,8 +1,9 @@
 import { Buffer } from 'buffer';
 import { randomUUID } from 'expo-crypto';
 import { encode } from 'jpeg-js';
-import { memo, useRef, useState } from 'react';
-import { Alert, View, type GestureResponderEvent } from 'react-native';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, StyleSheet, View, type GestureResponderEvent } from 'react-native';
+import Svg, { Circle, Path } from 'react-native-svg';
 import type { Media } from './model';
 import { Action, Button, Icon, Layer, Txt, styles, useBack, useUI } from './ui';
 
@@ -71,17 +72,21 @@ function preview(scene: Scene) {
 }
 
 const Ink = memo(function Ink({ stroke, scale }: { stroke: Stroke; scale: number }) {
-  const segments: React.ReactNode[] = [];
-  strokeSegments(stroke, (a, b, size, color) => {
-    const thickness = Math.max(1, size * scale);
-    const length = Math.hypot(b[0] - a[0], b[1] - a[1]) * scale + thickness;
-    const angle = Math.atan2(b[1] - a[1], b[0] - a[0]);
-    segments.push(<View key={segments.length} style={{ position: 'absolute', width: length,
-      height: thickness, left: (a[0] + b[0]) * scale / 2 - length / 2,
-      top: (a[1] + b[1]) * scale / 2 - thickness / 2, borderRadius: thickness / 2,
-      backgroundColor: color, transform: [{ rotate: `${angle}rad` }] }} />);
-  });
-  return <>{segments}</>;
+  const thickness = Math.max(1 / scale, stroke.strokeWidth);
+  const [first, ...rest] = stroke.points;
+  if (!rest.length) {
+    return <Circle cx={stroke.x + first[0]} cy={stroke.y + first[1]} r={thickness / 2} fill={stroke.strokeColor} />;
+  }
+  const path = `M${stroke.x + first[0]} ${stroke.y + first[1]}` +
+    rest.map(([x, y]) => `L${stroke.x + x} ${stroke.y + y}`).join('');
+  return <Path d={path} fill="none" stroke={stroke.strokeColor} strokeWidth={thickness}
+    strokeLinecap="round" strokeLinejoin="round" />;
+});
+
+const InkLayer = memo(function InkLayer({ strokes, scale }: { strokes: Stroke[]; scale: number }) {
+  return <Svg width="100%" height="100%" viewBox={`0 0 ${width} ${height}`} style={StyleSheet.absoluteFill}>
+    {strokes.map(stroke => <Ink key={stroke.id} stroke={stroke} scale={scale} />)}
+  </Svg>;
 });
 
 export function Canvas({ media, scene, close, save }: {
@@ -92,8 +97,12 @@ export function Canvas({ media, scene, close, save }: {
   const [strokes, setStrokes] = useState(scene.elements);
   const [drawing, setDrawing] = useState<Stroke>();
   const current = useRef<Stroke | undefined>(undefined);
+  const frame = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+  }, []);
   const scale = Math.min(Math.max(0, size.width - 24) / width, Math.max(0, size.height - 24) / height);
-  const remaining = maxPoints - strokes.reduce((total, stroke) => total + stroke.points.length, 0);
+  const remaining = useMemo(() => maxPoints - strokes.reduce((total, stroke) => total + stroke.points.length, 0), [strokes]);
   const isDirty = strokes !== scene.elements;
   const exit = () => {
     if (!isDirty) return close();
@@ -108,6 +117,10 @@ export function Canvas({ media, scene, close, save }: {
     Math.min(height, Math.max(0, e.nativeEvent.locationY / scale)),
   ];
   const finish = () => {
+    if (frame.current !== undefined) {
+      cancelAnimationFrame(frame.current);
+      frame.current = undefined;
+    }
     const stroke = current.current;
     if (stroke) setStrokes(items => [...items, stroke]);
     current.current = undefined;
@@ -121,7 +134,7 @@ export function Canvas({ media, scene, close, save }: {
       { mime: 'image/jpeg', data: preview(value), page: 0 },
     ] })) close();
   };
-  return <Layer>
+  return <Layer tabletMaxWidth={1200}>
     <View style={styles.top}>
       <Action icon="close" label={t('Zamknij', 'Close')} onPress={exit} />
       <Txt style={[styles.grow, { fontWeight: '700' }]} numberOfLines={1}>{media?.title ?? 'Canvas'}</Txt>
@@ -135,7 +148,7 @@ export function Canvas({ media, scene, close, save }: {
         onResponderGrant={e => {
           const stroke: Stroke = { id: randomUUID(), type: 'freedraw', points: [point(e)], x: 0, y: 0, strokeWidth: 3, strokeColor: ink };
           current.current = stroke;
-          setDrawing(stroke);
+          setDrawing({ ...stroke, points: stroke.points.slice() });
         }}
         onResponderMove={e => {
           const stroke = current.current;
@@ -143,13 +156,18 @@ export function Canvas({ media, scene, close, save }: {
           const next = point(e);
           const last = stroke.points[stroke.points.length - 1];
           if (Math.hypot(next[0] - last[0], next[1] - last[1]) < 3) return;
-          current.current = { ...stroke, points: [...stroke.points, next] };
-          setDrawing(current.current);
+          stroke.points.push(next);
+          if (frame.current === undefined) {
+            frame.current = requestAnimationFrame(() => {
+              frame.current = undefined;
+              setDrawing({ ...stroke, points: stroke.points.slice() });
+            });
+          }
         }}
         onResponderRelease={finish} onResponderTerminate={finish}>
         <View pointerEvents="none" style={{ flex: 1 }}>
-          {strokes.map(stroke => <Ink key={stroke.id} stroke={stroke} scale={scale} />)}
-          {drawing && <Ink stroke={drawing} scale={scale} />}
+          <InkLayer strokes={strokes} scale={scale} />
+          {drawing && <InkLayer strokes={[drawing]} scale={scale} />}
           {!strokes.length && !drawing && <View style={[styles.grow, styles.center, { opacity: 0.45 }]}>
             <Icon name="pencil-outline" size={24} color="#79797e" />
           </View>}

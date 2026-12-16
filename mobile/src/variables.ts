@@ -10,6 +10,7 @@ export type VariableChip = {
   groupNames?: string[];
   occurrences?: { start: number; end: number; name: string }[];
   operation?: VariableOperation | null;
+  operand?: VariableValue | null;
   value?: VariableValue | null;
   problem?: VariableProblem | null;
 };
@@ -80,6 +81,23 @@ export function completionAt(text: string, offset: number) {
 export function variableNameLabel(chip: VariableChip) {
   if (chip.occurrences?.length) return chip.source;
   return chip.operation ? chip.names[0] : Array.from(chip.source.replaceAll('$', '')).slice(0, 64).join('');
+}
+
+export function variableOperationLabel(chip: VariableChip) {
+  const operation = chip.operation;
+  if (!operation || operation === 'set') return;
+  const [sign, marker] = operation === 'add' ? ['+', '+=']
+    : operation === 'subtract' ? ['−', '-=']
+    : operation === 'multiply' ? ['×', '*=']
+    : ['÷', '/='];
+  let operand = chip.operand != null ? valueLabel(chip.operand) : undefined;
+  if (operand === undefined) {
+    const source = chip.source.startsWith('$' + chip.names[0]) ? chip.source.slice((chip.names[0]?.length ?? 0) + 1).trimStart() : '';
+    operand = source.startsWith(marker) ? source.slice(marker.length).trim() : '';
+  }
+  const chars = Array.from(operand);
+  if (chars.length > 18) operand = chars.slice(0, 18).join('') + '…';
+  return sign + operand;
 }
 
 export function projectVariables(text: string, chips: readonly VariableChip[] = [], rawLine = text) {

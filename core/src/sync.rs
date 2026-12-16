@@ -387,6 +387,7 @@ fn merge(
                         let mut merged =
                             Entry::write(note.id, Arc::new(content), key.filter(|_| private))?;
                         merged.conflict_of = other.conflict_of;
+                        merged.inbox = other.inbox;
                         merged.merged_revision = Some(note.revision);
                         remote.notes[i] = merged;
                     }
@@ -416,6 +417,7 @@ fn merge(
             let mut hidden =
                 Entry::write(n.id, n.read(None)?.context("Missing content")?, Some(key))?;
             hidden.conflict_of = n.conflict_of;
+            hidden.inbox = n.inbox;
             *n = hidden;
         }
     }

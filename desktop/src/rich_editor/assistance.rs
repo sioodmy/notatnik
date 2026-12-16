@@ -267,7 +267,6 @@ impl RichEditor {
                 let Ok(work) = this.update_in(cx, |ed, w, cx| {
                     let state = ed.assistance.as_mut()?;
                     if !w.is_window_active()
-                        || ed.dictating
                         || !ed.focus_handle.is_focused(w)
                         || ed.marked_range.is_some()
                         || ed.dragging

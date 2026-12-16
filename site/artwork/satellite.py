@@ -5,7 +5,7 @@ from math import sin, cos, pi
 b.ops.wm.read_factory_settings(use_empty=True)
 sc = b.context.scene
 sc.render.engine = "CYCLES"
-sc.cycles.samples = 6 if "test" in sys.argv else 36
+sc.cycles.samples = 12 if "test" in sys.argv else 48
 sc.cycles.max_bounces = 5
 sc.cycles.use_denoising = True
 sc.render.resolution_x = sc.render.resolution_y = 1000 if "test" in sys.argv else 2700
@@ -37,11 +37,11 @@ def mat(name, color, r, m=1, texture=False):
     return a
 
 
-al = mat("aluminium", (0.78, 0.78, 0.77), 0.195, 1, True)
-steel = mat("polished", (0.7, 0.69, 0.66), 0.145)
+al = mat("aluminium", (0.78, 0.78, 0.77), 0.225, 1, True)
+steel = mat("polished", (0.7, 0.69, 0.66), 0.20)
 titan = mat("bolts", (0.27, 0.26, 0.25), 0.26)
 black = mat("gasket", (0.014, 0.014, 0.014), 0.31, 0.45)
-red = mat("vermilion", (0.012, 0.105, 0.84), 0.32, 0.42)
+blue = mat("cobalt", (0.012, 0.105, 0.84), 0.32, 0.42)
 white = mat("ceramic", (0.83, 0.78, 0.7), 0.24, 0.2)
 
 
@@ -117,7 +117,7 @@ for i in range(4):
         (0.18, 0.05, 0.106, white, 0.049),
         (0.225, 0.053, 0.022, black, 0.053),
         (0.26, 0.05, 0.05, steel, 0.044),
-        (0.304, 0.044, 0.036, red, 0.044),
+        (0.304, 0.044, 0.036, blue, 0.044),
         (0.35, 0.044, 0.058, steel, 0.03),
         (0.41, 0.028, 0.075, titan, 0.027),
     ]:
@@ -138,62 +138,69 @@ for i in range(12):
     v = U * cos(a) + W * sin(a)
     n = (D * 0.83 + v * 0.558).normalized()
     cyl(n, n, 0.013, 0.005, titan, 0.001, 12)
-# curved studio reflection
-world = b.data.worlds.new("studio")
+# A dark environment with broad, cool reflections in the curved metal.
+world = b.data.worlds.new("Orbital light")
 sc.world = world
 world.use_nodes = True
 nodes = world.node_tree.nodes
-link = world.node_tree.links
-tex = nodes.new("ShaderNodeTexCoord")
-dot = nodes.new("ShaderNodeVectorMath")
-dot.operation = "DOT_PRODUCT"
-dot.inputs[1].default_value = (-0.105, -0.98, 0.13)
-link.new(tex.outputs["Normal"], dot.inputs[0])
-add = nodes.new("ShaderNodeMath")
-add.operation = "MULTIPLY_ADD"
-add.inputs[1].default_value = 0.5
-add.inputs[2].default_value = 0.5
-link.new(dot.outputs["Value"], add.inputs[0])
-ramp = nodes.new("ShaderNodeValToRGB")
-link.new(add.outputs[0], ramp.inputs[0])
-c = ramp.color_ramp
-c.elements.remove(c.elements[1])
-for j, (x, t) in enumerate(
-    [
-        (0, 0.08),
-        (0.19, 0.012),
-        (0.38, 0.024),
-        (0.46, 0.005),
-        (0.485, 0.021),
-        (0.51, 0.8),
-        (0.55, 1.55),
-        (0.78, 0.43),
-        (1, 0.19),
-    ]
-):
-    e = c.elements.new(x) if j else c.elements[0]
-    e.color = (t, t * 0.985, t * 0.955, 1)
-link.new(ramp.outputs[0], nodes["Background"].inputs[0])
+links = world.node_tree.links
+direction = nodes.new("ShaderNodeTexCoord").outputs["Normal"]
 
 
-def light(v, w, h, p, color=(1, 1, 1)):
-    b.ops.object.light_add(type="AREA", location=v)
-    o = b.context.object
-    o.rotation_euler = (-V(v)).to_track_quat("-Z", "Y").to_euler()
-    l = o.data
-    l.shape = "RECTANGLE"
-    l.size = w
-    l.size_y = h
-    l.energy = p
-    l.color = color
+def reflection(source, falloff, color):
+    alignment = nodes.new("ShaderNodeVectorMath")
+    alignment.operation = "DOT_PRODUCT"
+    links.new(direction, alignment.inputs[0])
+    alignment.inputs[1].default_value = V(source).normalized()
+    weight = nodes.new("ShaderNodeMath")
+    weight.operation = "POWER"
+    weight.inputs[1].default_value = falloff
+    weight.use_clamp = True
+    positive = nodes.new("ShaderNodeMath")
+    positive.operation = "MAXIMUM"
+    links.new(alignment.outputs["Value"], positive.inputs[0])
+    links.new(positive.outputs[0], weight.inputs[0])
+
+    tint = nodes.new("ShaderNodeVectorMath")
+    tint.operation = "SCALE"
+    tint.inputs[0].default_value = color
+    links.new(weight.outputs[0], tint.inputs["Scale"])
+    return tint.outputs["Vector"]
 
 
-light((-4, 5, 1.5), 4, 5, 1150)
-light((1, 5, -4), 6, 1, 1150)
-light((5, -0.4, -3), 1, 6, 440)
-light((-4, -3, -4), 5, 1, 490)
-light((2, -4, -1), 4, 2, 85, (0.035, 0.22, 1))
-light((-3, 0.3, 4), 0.35, 5, 65)
+base = nodes.new("ShaderNodeRGB")
+base.outputs[0].default_value = (0.028, 0.037, 0.063, 1)
+ambient = base.outputs[0]
+for source, falloff, color in [
+    ((0.75, 0.35, -0.5), 4, (0.08, 0.17, 0.40)),
+    ((-0.65, 0.7, 0.25), 4, (0.56, 0.58, 0.62)),
+    ((-0.15, -0.86, 0.5), 3, (0.095, 0.13, 0.22)),
+]:
+    combined = nodes.new("ShaderNodeVectorMath")
+    combined.operation = "ADD"
+    links.new(ambient, combined.inputs[0])
+    links.new(reflection(source, falloff, color), combined.inputs[1])
+    ambient = combined.outputs["Vector"]
+links.new(ambient, nodes["Background"].inputs["Color"])
+
+
+def area_light(name, location, width, height, power, color):
+    b.ops.object.light_add(type="AREA", location=location)
+    light = b.context.object
+    light.name = name
+    light.rotation_euler = (-V(location)).to_track_quat("-Z", "Y").to_euler()
+    light.data.shape = "ELLIPSE"
+    light.data.size = width
+    light.data.size_y = height
+    light.data.energy = power
+    light.data.color = color
+
+
+# A white source grazes the upper hull. Blue light wraps the opposite rim.
+area_light("Daylight", (-4, 5, 1.8), 3.4, 5.2, 620, (0.91, 0.96, 1.0))
+area_light("Blue rim", (4, 1, -3.4), 1.7, 5.8, 350, (0.13, 0.35, 1.0))
+area_light("Antenna fill", (-3.5, -2.7, -1.5), 6, 3, 215, (0.53, 0.68, 1.0))
+area_light("Front bounce", (1.2, -3.8, 3.8), 7, 6, 92, (0.61, 0.74, 1.0))
 b.ops.object.camera_add(location=(-1.5, -1.5, 12))
 cam = b.context.object
 cam.data.type = "ORTHO"

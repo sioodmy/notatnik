@@ -27,23 +27,33 @@ xdotool key ctrl+n
 sleep 0.3
 xdotool type "$title"
 xdotool key ctrl+s
-sleep 1
+# Software-rendered CI runners need time to flush the save through the data worker.
+sleep 2
 kill "$pid"
 wait "$pid" || true
 pid=
 
 launch "$app"
 xdotool key ctrl+k
-sleep 0.3
+sleep 0.5
 xdotool type "smoke"
-sleep 0.6
+# Wait for the async search reply before accepting; a slow software frame must
+# not make Return get dropped while the search is still pending.
+sleep 1.5
 xdotool key Return
-sleep 0.3
-for attempt in {1..15}; do
+sleep 0.5
+for attempt in {1..30}; do
   xdotool key ctrl+a ctrl+c
-  sleep 0.2
-  copied=$(timeout 1 xclip -selection clipboard -t UTF8_STRING -o 2>/dev/null || true)
+  sleep 0.3
+  copied=$(timeout 2 xclip -selection clipboard -t UTF8_STRING -o 2>/dev/null || true)
   [[ "$copied" != "$title" ]] || exit 0
+  # If the clipboard still holds the query, the search modal is still open
+  # because Return arrived while the worker was busy. Retry it.
+  if [[ -n "$copied" && "$copied" == "smoke" ]]; then
+    sleep 0.4
+    xdotool key Return
+    sleep 0.5
+  fi
 done
 echo "Saved title missing from the reopened editor" >&2
 exit 1

@@ -75,14 +75,37 @@ svg:where(:not(.ss-stage *)) {
     radial-gradient(ellipse at 68% 32%, #0c1932 0%, transparent 58%),
     radial-gradient(ellipse at 19% 73%, #091022 0%, transparent 45%), var(--space);
 }
-.hero::before {
-  content: "";
+.starfield {
   position: absolute;
   inset: 0;
-  background: url(stars.webp) 55% 52% / cover;
+  overflow: clip;
   mix-blend-mode: screen;
   mask-image: linear-gradient(black 68%, transparent);
   pointer-events: none;
+}
+.starfield::before,
+.starfield::after {
+  --tile-width: 1200px;
+  --tile-height: 480px;
+  content: "";
+  position: absolute;
+  /* The extra tile keeps the whole screen covered as each layer moves. */
+  inset: calc(-1 * var(--tile-height)) calc(-1 * var(--tile-width)) 0 0;
+  background-size: var(--tile-width) var(--tile-height);
+  animation: pass-stars var(--crossing-time) linear infinite paused;
+}
+.starfield::before {
+  --crossing-time: 114s;
+  background-image: url(stars-distant.webp);
+}
+.starfield::after {
+  --crossing-time: 47s;
+  background-image: url(stars-nearby.webp);
+}
+@keyframes pass-stars {
+  to {
+    transform: translate(calc(-1 * var(--tile-width)), var(--tile-height));
+  }
 }
 .hero h1 {
   position: relative;
@@ -96,54 +119,34 @@ svg:where(:not(.ss-stage *)) {
   text-shadow: 0 2px 48px #020308a6;
 }
 .flight {
-  --journey-x: 100vw;
-  --journey-y: max(360px, 100svh);
+  --sway: min(2vw, 15px);
   position: absolute;
-  left: 50%;
-  top: 50%;
+  left: 68%;
+  top: 26%;
   width: min(60vw, 75svh, 920px);
-  transform: translate(18vw, -24svh) rotate(4deg);
-  animation: flyover 24s linear -12.3s infinite paused;
+  transform: rotate(4deg);
+  transform-origin: 0 0;
+  animation: float-satellite 9s ease-in-out -4.5s infinite alternate paused;
   pointer-events: none;
 }
-.hero[data-in-view] .flight {
+.hero[data-in-view] .flight,
+.hero[data-in-view] .starfield::before,
+.hero[data-in-view] .starfield::after {
   animation-play-state: running;
 }
 .flight img {
   display: block;
   width: 100%;
   height: auto;
-  /* Put the origin of the flight path in the middle of the fuselage. */
+  /* Put the pivot in the middle of the fuselage. */
   transform: translate(-77.78%, -22.22%);
 }
-@keyframes flyover {
-  0% {
-    opacity: 0;
-    transform: translate(calc(-0.49 * var(--journey-x)), calc(0.35 * var(--journey-y))) rotate(-16deg)
-      scale(0.65);
+@keyframes float-satellite {
+  from {
+    transform: translate(calc(-1 * var(--sway)), 4px) rotate(1deg);
   }
-  9% {
-    opacity: 1;
-  }
-  28% {
-    transform: translate(calc(-0.18 * var(--journey-x)), calc(0.09 * var(--journey-y))) rotate(-8deg)
-      scale(0.83);
-  }
-  56% {
-    opacity: 1;
-    transform: translate(calc(0.23 * var(--journey-x)), calc(-0.26 * var(--journey-y))) rotate(7deg)
-      scale(1.05);
-  }
-  77% {
-    opacity: 1;
-    transform: translate(calc(0.5 * var(--journey-x)), calc(-0.37 * var(--journey-y))) rotate(14deg)
-      scale(0.97);
-  }
-  94%,
-  100% {
-    opacity: 0;
-    transform: translate(calc(0.77 * var(--journey-x)), calc(-0.61 * var(--journey-y))) rotate(23deg)
-      scale(0.84);
+  to {
+    transform: translate(var(--sway), -4px) rotate(7deg);
   }
 }
 .brand {
@@ -271,10 +274,9 @@ dialog a:hover,
     margin-top: 17svh;
   }
   .flight {
-    --journey-x: 105vw;
-    --journey-y: max(350px, 84svh);
+    left: 63%;
+    top: 28%;
     width: min(112vw, 62svh, 680px);
-    transform: translate(13vw, -22svh) rotate(4deg);
   }
 }
 @media (max-width: 600px) {
@@ -302,6 +304,7 @@ dialog a:hover,
     scroll-behavior: auto;
   }
   *,
+  *::before,
   *::after {
     transition: none !important;
     animation: none !important;

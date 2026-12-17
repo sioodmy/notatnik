@@ -62,6 +62,11 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+          cache: gradle
+          cache-dependency-path: |
+            mobile/**/*.gradle*
+            mobile/android/gradle/wrapper/gradle-wrapper.properties
+            mobile/package-lock.json
       - name: Free disk space for native Android builds
         run: |
           df -h "$GITHUB_WORKSPACE"
@@ -85,11 +90,11 @@ jobs:
         working-directory: mobile/android
         env:
           NODE_ENV: production
-        run: ./gradlew --no-daemon --max-workers=2 :app:assembleRelease
+        run: ./gradlew --no-daemon --max-workers=2 --init-script ../scripts/maven-central-mirror.init.gradle :app:assembleRelease
       - name: Build development APK for pull requests
         if: github.event_name == 'pull_request'
         working-directory: mobile/android
-        run: ./gradlew --no-daemon --max-workers=2 :app:assembleDebug
+        run: ./gradlew --no-daemon --max-workers=2 --init-script ../scripts/maven-central-mirror.init.gradle :app:assembleDebug
       - name: Check packaged architectures, JNI symbols and standalone JS bundle
         run: |
           apks=android/app/build/outputs/apk

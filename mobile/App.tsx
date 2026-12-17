@@ -24,7 +24,7 @@ import { QuickCaptureProvider } from './src/QuickCapture';
 import { toggleTask } from './src/text';
 import { appearance } from './src/themes';
 import {
-  Action, Button, Icon, Preferences, ReducedMotion, Reveal, Row, Sheet, Txt, defaults, dockClearance, pageInset, styles, useInterfaceFonts, useIPadLayout, useMotionPreference, useUI, type IconName,
+  Action, Button, Icon, Preferences, ReducedMotion, Reveal, Row, Sheet, Txt, defaults, dockClearance, pageInset, styles, useBack, useInterfaceFonts, useIPadLayout, useMotionPreference, useUI, type IconName,
 } from './src/ui';
 import { useCore } from './src/useCore';
 import { enqueueLazyVoiceNotes, onWhisperTranscript, releaseWhisper } from './src/whisperRuntime';
@@ -54,6 +54,10 @@ export default function App() {
     }
   }, session?.draft.bookId);
   const { data, previewTheme, failed, covered, touch, lock } = core;
+  useEffect(() => {
+    const pending = privateDraft.current;
+    if (pending && data && !data.books.some(book => book.id === pending.draft.bookId)) privateDraft.current = undefined;
+  }, [data?.books]);
   const savedSettings = data?.settings ?? defaults;
   const settings = previewTheme ? { ...savedSettings, theme: previewTheme } : savedSettings;
   const en = settings.language === 'en';
@@ -135,6 +139,7 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
   const { expanded, usableWidth } = useIPadLayout();
   const [selected, setSelected] = useState<string | null>(null);
   const [mode, setMode] = useState<LibraryMode>('today');
+  const inboxOrigin = useRef({ mode, selected });
   const [sidebarCollapsed, collapseSidebar] = useState(false);
   const [contentBlocked, setContentBlocked] = useState(false);
   const [anchor, setAnchor] = useState<SearchAnchor>();
@@ -169,6 +174,7 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
   const paneWidth = Math.min(usableWidth - (sidebarVisible ? sidebarWidth : 0), expanded ? tabletPaneMaxWidth : 760);
   const splitPane = expanded && paneWidth >= 700;
   const hasOverlay = !!(session || searching || panel || variableBook);
+  useBack(inbox && !hasOverlay && !contentBlocked ? leaveInbox : undefined);
   const libraryLabel = expanded
     ? sidebarVisible ? t('Ukryj pasek boczny', 'Hide sidebar') : t('Pokaż pasek boczny', 'Show sidebar')
     : t('Biblioteka', 'Library');
@@ -194,10 +200,20 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
     setMode('notes');
   }
   function openInbox(bookId: string) {
+    inboxOrigin.current = { mode, selected };
     Keyboard.dismiss();
     close();
     setSelected(bookId);
     setMode('inbox');
+  }
+  function leaveInbox() {
+    Keyboard.dismiss();
+    setSelected(inboxOrigin.current.selected);
+    setMode(inboxOrigin.current.mode);
+  }
+  function deletedBook(id: string) {
+    if (book?.id === id || selected === id) select();
+    else close();
   }
   function showToday() {
     Keyboard.dismiss();
@@ -253,7 +269,9 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
             library={openLibrary} libraryLabel={libraryLabel} search={launchSearch} inbox={target => openInbox(target.id)}
             calendar={showCalendar} open={open} paneWidth={paneWidth} expanded={expanded} split={splitPane} onNavigationBlocked={setContentBlocked} /> : <>
             <View style={[styles.top, expanded && [workspaceStyles.toolbar, { borderColor: c.line }]]}>
-              <Action icon="sidebar" label={libraryLabel} onPress={openLibrary} size={24} />
+              {inbox && !expanded
+                ? <Action icon="chevron-back" label={t('Wróć', 'Back')} onPress={leaveInbox} />
+                : <Action icon="sidebar" label={libraryLabel} onPress={openLibrary} size={24} />}
               {inbox ? <View style={[styles.grow, { justifyContent: 'center' }]}>
                 <Txt numberOfLines={1} accessibilityRole="header" style={styles.heading}>{section}</Txt>
                 <Txt muted numberOfLines={1} style={{ fontSize: 12 }}>{book?.name}</Txt>
@@ -271,8 +289,8 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
                 onPress={() => { if (!locked) lock(); else if (book) navigate({ kind: 'unlock', bookId: book.id }); }} />}
               {book && !calendar && !inbox && <Action icon="people-outline"
                 color={book.connected ? c.accent : c.ink} label={t('Synchronizacja', 'Sync')} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />}
-              {expanded && book && !calendar && !inbox && !book.readOnly && <Action icon="pencil-outline" color={c.dim}
-                label={t('Edytuj notatnik', 'Edit notebook')} onPress={() => navigate({ kind: 'rename', bookId: book.id })} />}
+              {expanded && book && !calendar && !inbox && <Action icon={book.readOnly ? 'ellipsis-horizontal' : 'pencil-outline'} color={c.dim}
+                label={t('Opcje notatnika', 'Notebook options')} onPress={() => navigate({ kind: 'rename', bookId: book.id })} />}
               {expanded && <Action icon="search-outline" label={t('Szukaj', 'Search')} onPress={() => launchSearch()} />}
               {(calendar || (expanded && !inbox)) && (expanded && paneWidth >= 660
                 ? <Button solid icon="create-outline" label={t('Nowa notatka', 'New note')} onPress={add} style={{ borderRadius: 12, marginLeft: 6 }} />
@@ -338,7 +356,8 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
     {panel?.kind === 'join' && <JoinSheet mutate={mutate} close={close} select={select} />}
     {panel?.kind === 'sync' && panelBook && <DevicesSheet key={panelBook.id} book={panelBook} mutate={mutate} close={close} />}
     {panel?.kind === 'unlock' && panelBook && <UnlockSheet key={panelBook.id} book={panelBook} protect={panel.protect} mutate={mutate} close={close} />}
-    {(panel?.kind === 'create' || panel?.kind === 'rename') && <BookSheet book={panelBook} mutate={mutate} close={close} select={select} />}
+    {(panel?.kind === 'create' || (panel?.kind === 'rename' && panelBook)) && <BookSheet
+      key={panelBook?.id ?? 'new'} book={panelBook} mutate={mutate} close={close} select={select} deleted={deletedBook} />}
     {panel?.kind === 'destination' && <Sheet title={t('Wybierz notatnik', 'Choose notebook')} close={close}>
       {writable.map(b => <Row key={b.id} icon="book" color={b.color} label={b.name} onPress={() => create(b.id)} />)}
     </Sheet>}

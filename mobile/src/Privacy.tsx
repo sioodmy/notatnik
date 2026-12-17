@@ -37,9 +37,9 @@ export function usePrivacyColors() {
 export function PrivacyBadge({ full }: { full?: boolean }) {
   const p = usePrivacyColors();
   const { t } = useUI();
-  return <View style={[styles.row, privacyStyles.badge, { backgroundColor: p.badge }]}>
+  return <View style={[styles.row, privacyStyles.badge, { backgroundColor: p.badge, alignSelf: full ? 'flex-start' : undefined }]}>
     <Icon name="lock-closed-outline" color={p.ink} size={13} />
-    <Txt style={{ color: p.ink, fontSize: 12, fontWeight: '600' }}>
+    <Txt style={{ color: p.ink, fontSize: 12, fontWeight: '600', includeFontPadding: false }}>
       {full ? t('Prywatna notatka', 'Private note') : t('Prywatna', 'Private')}
     </Txt>
   </View>;
@@ -91,7 +91,7 @@ export function PinDot({ filled, color }: { filled: boolean; color: string }) {
 }
 
 const privacyStyles = StyleSheet.create({
-  badge: { alignSelf: 'flex-start', alignItems: 'center', borderRadius: 9, paddingHorizontal: 8, paddingVertical: 4, gap: 5 },
+  badge: { borderRadius: 9, paddingHorizontal: 8, paddingVertical: 4, gap: 5 },
   action: { width: 44, height: 44, borderRadius: 22 },
   key: { flex: 1, alignItems: 'center' },
   keyFace: { width: '100%', maxWidth: 56, aspectRatio: 1, minHeight: 44, borderRadius: 99 },

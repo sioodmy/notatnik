@@ -910,6 +910,8 @@ impl Store {
             }
             _ => {
                 let snapshot = self.read_snapshot(result)?;
+                self.recovery
+                    .retain(|draft| snapshot.books.iter().any(|book| book.id == draft.book_id));
                 let recovered = if effect == Effect::Unlock {
                     self.recovery
                         .iter()

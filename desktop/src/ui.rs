@@ -570,18 +570,14 @@ impl Notebook {
             })
             .text_color(c.dim),
         );
-        if let Some(book) = book.filter(|_| !self.agenda) {
+        if book.is_some() && !self.agenda {
             head = head.child(
                 btn(cx, "rename", title, |s, w, cx| {
-                    if s.active().is_some_and(|b| !b.read_only) {
-                        s.show(Panel::Rename, w, cx);
-                    }
+                    s.show(Panel::Rename, w, cx);
                 })
                 .max_w(relative(0.31))
                 .overflow_hidden()
-                .when(!book.read_only, |b| {
-                    b.child(icon(I::ChevronDown).size(px(14.)))
-                }),
+                .child(icon(I::ChevronDown).size(px(14.))),
             );
         } else {
             head = head.child(title);

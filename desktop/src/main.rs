@@ -154,6 +154,7 @@ enum Panel {
     FileQuick,
     Create,
     Rename,
+    DeleteBook,
     Settings,
     Themes,
     Unlock,
@@ -854,6 +855,13 @@ impl Notebook {
                 }
                 self.db = db;
                 self.index_note_ids();
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| self.book(id).is_none())
+                {
+                    self.select(None);
+                }
                 if first || effect == Effect::Settings {
                     self.update_quick_placeholder(w, cx);
                 }
@@ -1599,6 +1607,7 @@ impl Notebook {
                 | Panel::Join
                 | Panel::Create
                 | Panel::Rename
+                | Panel::DeleteBook
                 | Panel::Routine
                 | Panel::Album,
                 "enter",

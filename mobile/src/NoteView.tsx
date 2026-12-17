@@ -4,7 +4,7 @@ import { querySizes, type TableQuery } from './tableQuery';
 import { faviconUrl, linkLabel, resolvePosition, validatePublicUrl, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
 import { LinearGradient } from 'expo-linear-gradient';
 import { memo, useMemo, useState } from 'react';
-import { Image, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, useWindowDimensions, View, type GestureResponderEvent } from 'react-native';
 import { formatDate, today, type Tag } from './dates';
 import { MediaBlock, type ShowStory } from './Media';
 import type { AudioPolicy, Book, Draft, Media, Note } from './model';
@@ -31,7 +31,7 @@ export function Paragraph({ line, querySources, onQuery, onFormula, press, toggl
   onResizeNoteLink?: (run: number, link: PositionLink) => void;
   isLinkCompact?: (run: number, link: WebLink | FeedLink) => boolean;
   variables?: VariableChip[]; variableRawLine?: string; selectedVariable?: number; onVariable?: (names: string[]) => void;
-  line: string; press?: () => void; toggle?: () => void; onDate?: (tag: Tag, range: Range) => void; compact?: boolean; selectedTag?: number;
+  line: string; press?: () => void; toggle?: () => void; onDate?: (tag: Tag, runIndex: number) => void; compact?: boolean; selectedTag?: number;
 }) {
   const { language, c, t } = useUI();
   const { fontScale } = useWindowDimensions();
@@ -57,7 +57,7 @@ export function Paragraph({ line, querySources, onQuery, onFormula, press, toggl
     const label = formatDate(date, language, { day: 'numeric', month: 'short', ...(date.startsWith(year) ? {} : { year: 'numeric' }) });
     return [[span.start, rhythm ? `${label}  ↻ ${rhythm.every}${rhythm.unit}` : label] as const];
   }));
-  const dateText = { fontSize: 14.5, letterSpacing: -0.22, includeFontPadding: false, ...noteTypeface('600') };
+  const dateText = { fontSize: 13, letterSpacing: -0.22, includeFontPadding: false, ...noteTypeface('600') };
   const chipKey = (chip: VariableChip) => {
     const { name, result, operation } = variableChipContent(chip);
     return JSON.stringify([fontScale, width, name, result, operation]);
@@ -84,7 +84,7 @@ export function Paragraph({ line, querySources, onQuery, onFormula, press, toggl
           style={{ ...StyleSheet.absoluteFillObject, opacity: 0, alignItems: 'flex-start' }}>
           <Text style={dateText} onTextLayout={e => {
             const lines = e.nativeEvent.lines;
-            const measured = lines.length === 1 ? Math.ceil(lines[0].width) + 27 : 0;
+            const measured = lines.length === 1 ? Math.ceil(lines[0].width) + 29 : 0;
             setDateWidths(previous => previous[key] === measured ? previous : { ...previous, [key]: measured });
           }}>{label}</Text>
         </View>;
@@ -171,16 +171,24 @@ export function Paragraph({ line, querySources, onQuery, onFormula, press, toggl
             const selected = selectedTag === span.start;
             const foreground = selected ? c.onButton : c.accent;
             const background = selected ? c.button : c.tint;
-            if (!onDate && pillWidth && pillWidth <= width) return <View key={key}
-                style={[styles.row, styles.center, { gap: 4, width: pillWidth, height: Math.ceil(20 * fontScale), backgroundColor: background, borderRadius: 7 }]}>
+            const tag = span.tag;
+            const openDate = onDate ? (event: GestureResponderEvent) => {
+              event.stopPropagation();
+              onDate(tag, span.runIndex);
+            } : undefined;
+            if (pillWidth && pillWidth <= width) {
+              const style = [styles.row, styles.center, { gap: 4, width: pillWidth, height: Math.ceil(22 * fontScale),
+                backgroundColor: background, borderRadius: 7 }];
+              const contents = <>
                 <Icon name="calendar-clear-outline" size={13} color={foreground} />
                 <Text style={[dateText, { color: foreground }]} numberOfLines={1}>{label}</Text>
-              </View>;
-            const tag = span.tag;
-            return <Text key={key} onPress={onDate ? event => {
-              event.stopPropagation();
-              onDate(tag, { start: span.start, end: span.end });
-            } : undefined} style={[dateText, { backgroundColor: background, color: foreground }]}>
+              </>;
+              return openDate
+                ? <Pressable key={key} accessibilityRole="button" accessibilityLabel={label} onPress={openDate} style={style}>{contents}</Pressable>
+                : <View key={key} style={style}>{contents}</View>;
+            }
+            return <Text key={key} onPress={openDate} accessibilityRole={openDate ? 'button' : undefined}
+              style={[dateText, { backgroundColor: background, color: foreground }]}>
               {'\u00a0'}{label}{'\u00a0'}
             </Text>;
           }

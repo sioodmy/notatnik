@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Alert, Image, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { pickBackup, shareBackup } from './files';
@@ -123,8 +123,9 @@ export function Library({ data, bookId, onToday, today, select, navigate, close 
         </View>
         <Action icon={book.connected ? 'sync-circle' : 'share-social-outline'} color={book.connected ? c.accent : c.dim}
           label={`${t('Urządzenia', 'Devices')} · ${book.name}`} size={18} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />
-        {!book.readOnly && <Action icon="pencil-outline" label={`${t('Edytuj', 'Edit')} · ${book.name}`}
-          color={c.dim} size={18} onPress={() => navigate({ kind: 'rename', bookId: book.id })} />}
+        <Action icon={book.readOnly ? 'ellipsis-horizontal' : 'pencil-outline'}
+          label={`${t('Opcje notatnika', 'Notebook options')} · ${book.name}`}
+          color={c.dim} size={18} onPress={() => navigate({ kind: 'rename', bookId: book.id })} />
       </View>)}
       <Row icon="add-circle-outline" label={t('Nowy notatnik', 'New notebook')} color={c.accent} onPress={() => navigate({ kind: 'create' })} />
     </Group>
@@ -136,13 +137,17 @@ export function Library({ data, bookId, onToday, today, select, navigate, close 
 }
 
 const colors = ['#577ec4', '#e05a42', '#319372', '#e7a336', '#ab76bb', '#d6638b', '#596172'];
-export function BookSheet({ book, mutate, close, select }: { book?: Book; mutate: Mutate; close: () => void; select: (id: string) => void }) {
-  const { t } = useUI();
+export function BookSheet({ book, mutate, close, select, deleted }: {
+  book?: Book; mutate: Mutate; close: () => void; select: (id: string) => void; deleted: (id: string) => void;
+}) {
+  const { t, dark } = useUI();
   const [name, setName] = useState(book?.name ?? '');
   const [color, setColor] = useState(book?.color ?? colors[0]);
   const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const danger = dark ? '#ff9d9a' : '#a3222b';
   async function save() {
-    if (busy || !name.trim()) return;
+    if (busy || book?.readOnly || !name.trim()) return;
     setBusy(true);
     const values = { name: name.trim(), color };
     const data = await mutate(book ? { op: 'renameBook', bookId: book.id, ...values } : { op: 'createBook', ...values });
@@ -150,15 +155,69 @@ export function BookSheet({ book, mutate, close, select }: { book?: Book; mutate
     if (data?.createdId) select(data.createdId);
     else if (data) close();
   }
-  return <Sheet title={book ? t('Edytuj notatnik', 'Edit notebook') : t('Nowy notatnik', 'New notebook')} close={close}>
-    <Field autoFocus value={name} placeholder={t('Nazwa notatnika', 'Notebook name')} onChangeText={setName} onSubmitEditing={save} />
-    <View style={[styles.row, { gap: 6, justifyContent: 'space-between', flexWrap: 'wrap' }]}>
-      {colors.map(item => <Pressable key={item} onPress={() => setColor(item)} accessibilityRole="button" accessibilityLabel={item}
-        accessibilityState={{ selected: item === color }} style={[styles.center, { width: 36, height: 36, borderRadius: 18, backgroundColor: item }]}>
-        {item === color && <Icon name="checkmark" color="#fff" />}
-      </Pressable>)}
+  if (book && confirming) return <DeleteBookSheet book={book} mutate={mutate} close={close}
+    back={() => setConfirming(false)} deleted={deleted} />;
+  return <Sheet title={book ? t('Opcje notatnika', 'Notebook options') : t('Nowy notatnik', 'New notebook')} close={close}>
+    {book?.readOnly ? <Txt style={styles.heading}>{book.name}</Txt> : <>
+      <Field autoFocus={!book} value={name} placeholder={t('Nazwa notatnika', 'Notebook name')} onChangeText={setName} onSubmitEditing={save} />
+      <View style={[styles.row, { gap: 6, justifyContent: 'space-between', flexWrap: 'wrap' }]}>
+        {colors.map(item => <Pressable key={item} onPress={() => setColor(item)} accessibilityRole="button" accessibilityLabel={item}
+          accessibilityState={{ selected: item === color }} style={[styles.center, { width: 36, height: 36, borderRadius: 18, backgroundColor: item }]}>
+          {item === color && <Icon name="checkmark" color="#fff" />}
+        </Pressable>)}
+      </View>
+      <Button label={t('Zapisz', 'Save')} onPress={save} disabled={busy || !name.trim()} solid />
+    </>}
+    {book && <Row icon="trash-outline" color={danger} label={t('Usuń notatnik…', 'Delete notebook…')}
+      disabled={busy} onPress={() => setConfirming(true)} />}
+  </Sheet>;
+}
+
+function DeleteBookSheet({ book, mutate, close, back, deleted }: {
+  book: Book; mutate: Mutate; close: () => void; back: () => void; deleted: (id: string) => void;
+}) {
+  const { t, dark } = useUI();
+  const [confirmation, setConfirmation] = useState('');
+  const [pending, setPending] = useState(false);
+  const busy = useRef(false);
+  const danger = dark ? '#ff9d9a' : '#a3222b';
+  const matches = confirmation === book.name;
+  const label = t('Usuń notatnik na zawsze', 'Permanently delete notebook');
+  const fieldLabel = t('Przepisz dokładnie nazwę notatnika', 'Type the notebook name exactly');
+
+  async function remove() {
+    if (busy.current || !matches) return;
+    busy.current = true;
+    setPending(true);
+    try {
+      if (await mutate({ op: 'deleteBook', bookId: book.id, confirmation })) deleted(book.id);
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  }
+
+  return <Sheet title={t('Usunąć notatnik?', 'Delete notebook?')}
+    close={() => { if (!busy.current) close(); }} back={() => { if (!busy.current) back(); }}>
+    <View style={{ padding: 14, gap: 8, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth,
+      borderColor: danger, backgroundColor: danger + '12' }}>
+      <View style={styles.row}>
+        <Icon name="warning-outline" color={danger} size={20} />
+        <Txt style={{ flex: 1, color: danger, fontWeight: '700' }}>
+          {t('TEJ OPERACJI NIE MOŻNA COFNĄĆ', 'THIS ACTION CANNOT BE UNDONE')}
+        </Txt>
+      </View>
+      <Txt>{t('Wszystkie notatki (także prywatne), zawartość skrzynki i załączniki zostaną trwale usunięte z tego urządzenia.',
+        'All notes (including private notes), inbox items and attachments will be permanently deleted from this device.')}</Txt>
+      {book.connected && <Txt>{t('Synchronizacja tego notatnika zakończy się na tym urządzeniu. Kopie na pozostałych urządzeniach pozostaną.',
+        'This device will stop syncing this notebook. Copies on other devices will remain.')}</Txt>}
     </View>
-    <Button label={t('Zapisz', 'Save')} onPress={save} disabled={busy || !name.trim()} solid />
+    <Txt>{fieldLabel}</Txt>
+    <Txt style={{ fontWeight: '700' }}>{book.name}</Txt>
+    <Field accessibilityLabel={fieldLabel} value={confirmation} onChangeText={setConfirmation} editable={!pending}
+      autoCapitalize="none" autoCorrect={false} spellCheck={false} autoComplete="off" />
+    <Button solid icon="trash-outline" label={pending ? t('Usuwanie…', 'Deleting…') : label}
+      disabled={pending || !matches} onPress={() => void remove()} style={{ backgroundColor: danger }} />
   </Sheet>;
 }
 

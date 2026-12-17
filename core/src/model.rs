@@ -93,7 +93,7 @@ impl Library {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.version == 1 && !self.books.is_empty() && self.books.len() <= 512,
+            self.version == 1 && self.books.len() <= 512,
             "Unsupported library"
         );
         self.settings.validate()?;

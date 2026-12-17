@@ -14,6 +14,7 @@ function explain(op: Command['op'], english: boolean) {
     case 'unlock': return t('Sprawdź hasło lub PIN i spróbuj ponownie.', 'Check your password or PIN and try again.');
     case 'protect': return t('Odblokuj notatnik i sprawdź, czy masz aktualną wersję notatki.', 'Unlock the notebook and make sure the note is up to date.');
     case 'import': return t('Sprawdź, czy to poprawna kopia JSON z Sputnika i czy urządzenie ma wolne miejsce.', 'Check that this is a valid Sputnik JSON backup and the device has free space.');
+    case 'deleteBook': return t('Sprawdź, czy wpisana nazwa dokładnie odpowiada aktualnej nazwie notatnika, i spróbuj ponownie.', 'Check that the name you typed exactly matches the current notebook name, then try again.');
     case 'saveNote': return t('Nie zapisano zmian. Sprawdź limit mediów (24 MiB na notatnik), wolne miejsce i wersję notatki. Twój szkic pozostaje w edytorze.', 'Could not save. Check the 24 MiB notebook media limit, free space and note revision. The draft is still in the editor.');
     default: return t('Sprawdź dostęp do notatnika, wolne miejsce i spróbuj ponownie.', 'Check notebook access and free space, then try again.');
   }
@@ -63,7 +64,7 @@ export function useCore(onLock: () => void, editing?: string) {
       // Results queued before a lock may still contain plaintext private notes.
       if (generation.current !== epoch) return;
       if (command.op === 'lock') locking.current = false;
-      if (command.op === 'sync' || command.op === 'disconnect') {
+      if (command.op === 'sync' || command.op === 'disconnect' || command.op === 'deleteBook') {
         setSyncErrors(ids => ids.includes(command.bookId) ? ids.filter(id => id !== command.bookId) : ids);
       }
       if (!update) return latest.current;

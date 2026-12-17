@@ -1,5 +1,5 @@
 import Foundation
-import NotatnikCore
+internal import NotatnikCore
 import UIKit
 
 #if !targetEnvironment(simulator)

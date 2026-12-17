@@ -14,6 +14,7 @@ import { Action, Button, Field, Icon, Sheet, Txt, styles, useUI, type IconName }
 
 export type TableEdit = { kind: 'title' } | { kind: 'column'; column?: string };
 export type TableChange = (apply: (table: Table) => Table, title?: string) => boolean;
+export type TableDate = { title: string; value: string; choose: (value: string) => boolean };
 const previewRows = 6;
 const pageSize = 18;
 const divider = StyleSheet.hairlineWidth;
@@ -67,10 +68,10 @@ function ChoiceLabel({ value, column }: { value: string; column: Column }) {
   const { c } = useUI();
   const index = column.options?.indexOf(value) ?? -1;
   const color = [c.dim, '#b27922', '#398364', '#6577ba'][Math.max(0, index) % 4];
-  return <View style={[styles.row, { alignSelf: 'flex-start', maxWidth: '100%', gap: 5, paddingHorizontal: 8,
+  return <View style={[styles.row, { flexShrink: 1, maxWidth: '100%', gap: 5, paddingHorizontal: 8,
     paddingVertical: 3, borderRadius: 6, backgroundColor: color + '21' }]}>
     {column.kind === 'status' && <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />}
-    <Txt numberOfLines={1} style={{ fontSize: 13, flexShrink: 1 }}>{value}</Txt>
+    <Txt numberOfLines={1} style={{ fontSize: 13, flexShrink: 1, includeFontPadding: false }}>{value}</Txt>
   </View>;
 }
 
@@ -163,9 +164,9 @@ export function TableValue({ column, value, change, open, toggle, form, label = 
   </View>;
 }
 
-export function NoteTable({ media, compact, expanded, open, edit, update, remove }: {
+export function NoteTable({ media, compact, expanded, open, edit, update, remove, pickDate }: {
   media: Media; compact?: boolean; expanded?: boolean; open?: () => void;
-  edit?: (edit: TableEdit) => void; update?: TableChange; remove?: () => void;
+  edit?: (edit: TableEdit) => void; update?: TableChange; remove?: () => void; pickDate?: (date: TableDate) => void;
 }) {
   const { c, t, language } = useUI();
   const table = useMemo(() => readTable(media.text), [media.text]);
@@ -180,8 +181,9 @@ export function NoteTable({ media, compact, expanded, open, edit, update, remove
   const last = Math.max(0, Math.ceil(matching.length / pageSize) - 1);
   const current = Math.min(page, last);
   const rows = expanded ? matching.slice(current * pageSize, (current + 1) * pageSize) : table.rows.slice(compact ? -2 : -previewRows);
+  const dateColumnWidth = update && !pickDate ? 292 : 168;
   const cellStyle = (column?: Column) => ({
-    width: column ? Math.max(column.kind === 'date' ? 292 : column.kind === 'rating' ? 220 : 148,
+    width: column ? Math.max(column.kind === 'date' ? dateColumnWidth : column.kind === 'rating' ? 220 : 148,
       Math.floor((width - (update ? 36 : 0)) / table.columns.length)) : 36,
     minHeight: 44, paddingHorizontal: column ? 9 : 0, justifyContent: 'flex-start' as const,
     borderRightWidth: divider, borderBottomWidth: divider, borderColor: c.line,
@@ -240,6 +242,9 @@ export function NoteTable({ media, compact, expanded, open, edit, update, remove
               const value = cellValue(item, column.id);
               const editing = active?.row === item.id && active.column === column.id;
               const change = update ? (next: string) => update(latest => setCell(latest, item.id, column.id, next)) : undefined;
+              const toggle = change && (column.kind === 'date' && pickDate
+                ? () => { setActive(undefined); pickDate({ title: column.title, value, choose: change }); }
+                : () => setActive(editing ? undefined : { row: item.id, column: column.id }));
               return <View key={column.id} style={[cellStyle(column), editing && { backgroundColor: c.wash }]}>
                 {editing && isInput(column.kind) && change
                   ? <Field autoFocus defaultValue={column.kind === 'number' && language === 'pl' ? value.replace('.', ',') : value}
@@ -255,8 +260,7 @@ export function NoteTable({ media, compact, expanded, open, edit, update, remove
                         }
                         setActive(current => current?.row === item.id && current.column === column.id ? undefined : current);
                       }} />
-                  : <TableValue column={column} value={value} change={change} open={editing}
-                    toggle={update ? () => setActive(editing ? undefined : { row: item.id, column: column.id }) : undefined} />}
+                  : <TableValue column={column} value={value} change={change} open={editing} toggle={toggle} />}
               </View>;
             })}
             {update && <View style={cellStyle()}>
@@ -271,9 +275,6 @@ export function NoteTable({ media, compact, expanded, open, edit, update, remove
           </View>)}
         </ScrollView>
         {!rows.length && <Txt muted style={{ margin: 12 }}>{query ? t('Brak wyników', 'No matches') : t('Brak wierszy', 'No rows yet')}</Txt>}
-        {!compact && update && table.rows.length < maxRows && <View style={[styles.row, { paddingHorizontal: 6 }]}>
-          <Button quiet icon="add-outline" label={t('Nowy wiersz', 'New row')} onPress={addRow} />
-        </View>}
         {results.some(Boolean) && <View style={[styles.row, { borderTopWidth: divider, borderColor: c.line }]}>
           {table.columns.map((column, index) => {
             const result = results[index];
@@ -291,6 +292,9 @@ export function NoteTable({ media, compact, expanded, open, edit, update, remove
         </View>}
       </View>
     </ScrollView>
+    {!compact && update && table.rows.length < maxRows && <View style={[styles.row, { paddingHorizontal: 6 }]}>
+      <Button quiet icon="add-outline" label={t('Nowy wiersz', 'New row')} onPress={addRow} />
+    </View>}
     {!compact && (expanded ? last > 0 : open && table.rows.length > previewRows) && <View style={[styles.row, { paddingHorizontal: 6, minHeight: 44, borderTopWidth: divider, borderColor: c.line }]}>
       <View style={styles.grow} />
       {expanded && last > 0 && <>

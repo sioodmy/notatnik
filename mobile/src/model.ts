@@ -89,6 +89,7 @@ export type Command =
   | { op: 'import'; json: string }
   | { op: 'createBook'; name: string; color: string }
   | { op: 'renameBook'; name: string; color: string; bookId: string }
+  | { op: 'deleteBook'; bookId: string; confirmation: string }
   | { op: 'saveNote'; base?: Pick<Draft,'title'|'emoji'|'body'|'media'>; wasHidden?: boolean; bookId: string; title: string; body: string; emoji: string; media: Media[]; id?: string; revision?: string }
   | { op: 'resolveConflict'; id: string; revision: string; originalRevision: string; keepVariant: boolean }
   | { op: 'deleteNote'; id: string; revision: string }

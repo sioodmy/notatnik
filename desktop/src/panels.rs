@@ -1,6 +1,10 @@
 use super::*;
 use crate::rich_doc::{DocPos, plain_snippet};
 use directories::UserDirs;
+use gpui_component::{
+    Disableable,
+    button::{Button as DialogButton, ButtonVariants},
+};
 use std::path::PathBuf;
 
 pub struct PendingFiles {
@@ -108,6 +112,7 @@ impl Notebook {
             Panel::Create | Panel::Rename => {
                 let book = self.active().filter(|_| panel == Panel::Rename);
                 let name = book.map_or("", |b| &b.name).to_string();
+                let editable = book.is_none_or(|book| !book.read_only);
                 self.color = book
                     .map_or(COLORS[self.db.books.len() % COLORS.len()], |b| {
                         b.color.as_str()
@@ -120,6 +125,24 @@ impl Notebook {
                     w,
                     cx,
                 );
+                if editable {
+                    self.form.update(cx, |s, cx| s.focus(w, cx));
+                }
+            }
+            Panel::DeleteBook => {
+                self.form = input(
+                    "",
+                    self.t("Przepisz nazwę notatnika", "Type the notebook name"),
+                    false,
+                    w,
+                    cx,
+                );
+                cx.subscribe(&self.form, |_, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+                .detach();
                 self.form.update(cx, |s, cx| s.focus(w, cx));
             }
             Panel::Unlock => self.open_vault_entry(w, cx),
@@ -184,10 +207,24 @@ impl Notebook {
                 let name = self.form.read(cx).value().trim().to_owned();
                 let mut cmd = json!({"op":"createBook","name":name,"color":self.color});
                 if self.panel == Panel::Rename {
+                    if self.active().is_none_or(|book| book.read_only) {
+                        return;
+                    }
                     cmd["op"] = json!("renameBook");
                     cmd["bookId"] = json!(self.selected);
                 }
                 self.command(Effect::Finish, cmd, cx);
+            }
+            Panel::DeleteBook => {
+                let Some(book) = self.active() else { return };
+                let confirmation = self.form.read(cx).value();
+                if confirmation.as_str() == book.name {
+                    self.command(
+                        Effect::Finish,
+                        json!({"op":"deleteBook","bookId":book.id,"confirmation":confirmation.as_str()}),
+                        cx,
+                    );
+                }
             }
             Panel::Unlock => self.submit_vault(w, cx),
             Panel::Join => {
@@ -261,6 +298,53 @@ impl Notebook {
             Panel::Album | Panel::Voice => self.commit_media(false, w, cx),
             _ => self.dismiss(w, cx),
         }
+    }
+
+    fn delete_book_panel(&self, cx: &Cx) -> Div {
+        let Some(book) = self.active() else {
+            return col();
+        };
+        let c = self.colors();
+        let matches = self.form.read(cx).value().as_str() == book.name;
+        col()
+            .gap_3()
+            .child(
+                col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(c.red)
+                    .bg(c.peach)
+                    .child(
+                        div().font_weight(FontWeight::BOLD).text_color(c.red).child(self.t(
+                            "TEJ OPERACJI NIE MOŻNA COFNĄĆ",
+                            "THIS ACTION CANNOT BE UNDONE",
+                        )),
+                    )
+                    .child(self.t(
+                        "Wszystkie notatki (także prywatne), zawartość skrzynki i załączniki zostaną trwale usunięte z tego urządzenia.",
+                        "All notes (including private notes), inbox items and attachments will be permanently deleted from this device.",
+                    ))
+                    .when(book.connected, |warning| warning.child(self.t(
+                        "Synchronizacja tego notatnika zakończy się na tym urządzeniu. Kopie na pozostałych urządzeniach pozostaną.",
+                        "This device will stop syncing this notebook. Copies on other devices will remain.",
+                    ))),
+            )
+            .child(self.t("Przepisz dokładnie nazwę notatnika", "Type the notebook name exactly"))
+            .child(div().font_weight(FontWeight::BOLD).child(book.name.clone()))
+            .child(Input::new(&self.form))
+            .child(
+                row().gap_2().justify_end()
+                    .child(btn(cx, "cancel", self.t("Anuluj", "Cancel"), |s, w, cx| s.dismiss(w, cx)))
+                    .child(
+                        DialogButton::new("confirm")
+                            .label(self.t("Usuń notatnik na zawsze", "Permanently delete notebook"))
+                            .danger()
+                            .disabled(!matches)
+                            .on_click(cx.listener(|s, _, w, cx| s.apply(w, cx))),
+                    ),
+            )
     }
 
     pub fn search(&mut self, cx: &mut Cx) {
@@ -1403,7 +1487,8 @@ impl Notebook {
         }
         let title = match self.panel {
             Panel::Create => self.t("Nowy notatnik", "New notebook"),
-            Panel::Rename => self.t("Edytuj notatnik", "Edit notebook"),
+            Panel::Rename => self.t("Opcje notatnika", "Notebook options"),
+            Panel::DeleteBook => self.t("Usunąć notatnik?", "Delete notebook?"),
             Panel::Settings => self.t("Ustawienia", "Settings"),
             Panel::Share => self.t("Synchronizacja", "Sync"),
             Panel::Join => self.t("Dołącz do notatnika", "Join notebook"),
@@ -1457,12 +1542,29 @@ impl Notebook {
                         }),
                     );
                 }
-                col()
-                    .gap_3()
-                    .child(Input::new(&self.form))
-                    .child(swatches)
-                    .child(self.done(cx))
+                let book = self.active().filter(|_| self.panel == Panel::Rename);
+                let mut pane = col().gap_3();
+                if let Some(book) = book.filter(|book| book.read_only) {
+                    pane = pane.child(book.name.clone());
+                } else {
+                    pane = pane
+                        .child(Input::new(&self.form))
+                        .child(swatches)
+                        .child(self.done(cx));
+                }
+                pane.when(book.is_some(), |pane| {
+                    pane.child(
+                        btn(
+                            cx,
+                            "delete-book",
+                            self.t("Usuń notatnik…", "Delete notebook…"),
+                            |s, w, cx| s.show(Panel::DeleteBook, w, cx),
+                        )
+                        .text_color(c.red),
+                    )
+                })
             }
+            Panel::DeleteBook => self.delete_book_panel(cx),
             Panel::Unlock => self.vault_dialog(w, cx),
             Panel::Delete | Panel::Discard => row()
                 .gap_2()

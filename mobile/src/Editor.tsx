@@ -11,7 +11,7 @@ import { QueryPicker } from './QueryPicker';
 import { querySizes, type TableQuery } from './tableQuery';
 import { FormEditor, NoteForm, type SubmitResponse } from './NoteForm';
 import { newForm, readForm, responseError, tableSources, type TableForm, type TableSource } from './formData';
-import { NoteTable, TableEditor, type TableChange, type TableEdit } from './NoteTable';
+import { NoteTable, TableEditor, type TableChange, type TableDate, type TableEdit } from './NoteTable';
 import { maxBytes as maxTableBytes, readTable, validTable, type Table } from './tableData';
 import { draftSearchId, feedLink, linkLabel, linkMarkup, positionLink, resolvePosition, validatePublicUrl, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
 import { SocialPreview } from './SocialPreview';
@@ -166,7 +166,7 @@ type BlockRowProps = {
   onToggleTaskBlock: (id: string) => void;
   onGrowBlock: (id: string) => void;
   onRowLayout?: () => void;
-  onOpenDateReadOnly?: (tag: Tag, range: Range) => void;
+  onOpenDate?: (target: BlockTarget, tag: Tag) => void;
   onEditAlbum?: (media: Media) => void;
   onBoard: (media: Media) => void;
   onEditDeck: (id: string, edit: DeckEdit) => void;
@@ -179,6 +179,7 @@ type BlockRowProps = {
   formSources?: TableSource[];
   submitResponse?: SubmitResponse;
   onEditTable: (id: string, edit: TableEdit) => void;
+  onPickTableDate: (date: TableDate) => void;
   onChangeTable: (id: string, ...args: Parameters<TableChange>) => boolean;
   onChangeStash: (id: string, apply?: (stash: Stash) => Stash, title?: string) => boolean;
   stashAttachments?: Media[];
@@ -222,7 +223,7 @@ const BlockRow = memo(function BlockRow({
   onToggleTaskBlock,
   onGrowBlock,
   onRowLayout,
-  onOpenDateReadOnly,
+  onOpenDate,
   onEditAlbum,
   onBoard,
   onEditDeck,
@@ -235,6 +236,7 @@ const BlockRow = memo(function BlockRow({
   onFormula,
   submitResponse,
   onEditTable,
+  onPickTableDate,
   onChangeTable,
   onChangeStash,
   stashAttachments,
@@ -294,6 +296,7 @@ const BlockRow = memo(function BlockRow({
           open={() => onOpenTable(media.id)}
           edit={readOnly ? undefined : edit => onEditTable(media.id, edit)}
           update={readOnly ? undefined : (apply, title) => onChangeTable(media.id, apply, title)}
+          pickDate={onPickTableDate}
           remove={readOnly || !onRemoveMedia ? undefined : () => onRemoveMedia(media)} /> : media.kind === 'stash' ? <StashWidget
           media={media} attachments={stashAttachments ?? []}
           initiallyOpen={!original?.media.some(item => item.id === media.id)}
@@ -324,7 +327,8 @@ const BlockRow = memo(function BlockRow({
     );
   }
 
-  if (readOnly || (!focused && (variables?.length || block.runs.some(run => run.type === 'link' || run.type === 'query' || run.type === 'formula')))) {
+  if (readOnly || (!focused && (variables?.length || block.runs.some(run =>
+    run.type === 'link' || run.type === 'query' || run.type === 'formula' || run.type === 'date')))) {
     return (
       <View
         ref={node => registerRow(block.id, node)}
@@ -346,7 +350,10 @@ const BlockRow = memo(function BlockRow({
           press={!readOnly ? () => onEditBlock(block.id, projection!.text.length) : undefined}
           toggle={!readOnly ? () => onToggleTaskBlock(block.id) : undefined}
           selectedTag={selectedDateStart}
-          onDate={onOpenDateReadOnly}
+          onDate={onOpenDate ? (tag, runIndex) => {
+            const span = projection?.spans.find(span => span.runIndex === runIndex && span.type === 'date');
+            if (span) onOpenDate({ blockId: block.id, selection: { start: span.start, end: span.end } }, tag);
+          } : undefined}
         />
       </View>
     );
@@ -609,6 +616,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const [fullTable, setFullTable] = useState<string>();
   const [formEdit, setFormEdit] = useState<string>();
   const [tableEdit, setTableEdit] = useState<{ id: string; edit: TableEdit }>();
+  const [tableDate, setTableDate] = useState<TableDate>();
   const [reader, setReader] = useState<ReaderSource>();
   const [variablePreview, setVariablePreview] = useState<{ body: string; base?: VariableBook; view: VariableBook }>();
   const savedBody = remote?.body ?? original?.body;
@@ -1276,6 +1284,10 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     });
   }, [getActiveTarget, language, openTool]);
 
+  const editDateTag = useCallback((target: BlockTarget, tag: Tag) => {
+    openTool({ type: 'date', target, tag });
+  }, [openTool]);
+
   const acceptDateSuggestion = () => {
     if (!activeBlock || !activeDateSuggestion) return;
     const currentBlocks = blocksRef.current;
@@ -1472,6 +1484,10 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const openTable = useCallback((id: string) => {
     endEdit();
     setFullTable(id);
+  }, [endEdit]);
+  const pickTableDate = useCallback((date: TableDate) => {
+    endEdit();
+    setTableDate(date);
   }, [endEdit]);
   const submitResponse: SubmitResponse = useCallback(async (source, form, row) => {
     if (readOnly || form.table !== source.media.id) return false;
@@ -1783,6 +1799,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     else if (routineEdit) setRoutineEdit(undefined);
     else if (deckEdit) setDeckEdit(undefined);
     else if (tableEdit) setTableEdit(undefined);
+    else if (tableDate) setTableDate(undefined);
     else if (formEdit) setFormEdit(undefined);
     else if (fullTable) setFullTable(undefined);
     else if (boardId) setBoardId(undefined);
@@ -2299,7 +2316,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
                       jumpToHit();
                       jumped.current = true;
                     } : undefined}
-                    onOpenDateReadOnly={undefined}
+                    onOpenDate={readOnly ? undefined : editDateTag}
                     onEditAlbum={handleEditAlbum}
                     onBoard={openBoard}
                     onEditDeck={editDeck}
@@ -2312,6 +2329,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
                     onQuery={readOnly ? undefined : editQuery}
                     submitResponse={media?.kind === 'form' ? submitResponse : undefined}
                     onEditTable={editTable}
+                    onPickTableDate={pickTableDate}
                     onChangeTable={changeTable}
                     onChangeStash={changeStash}
                     stashAttachments={media?.kind === 'stash' ? draft.media : undefined}
@@ -2454,7 +2472,8 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
           <View style={{ width: StyleSheet.hairlineWidth, height: 22, backgroundColor: c.line }} />
           {voiceCapture.trigger}
           <ToolbarToggle active={!!linkTarget} icon="link-outline" label={t('Wstaw link', 'Insert link')} onPress={openLinkSearch} />
-          <ToolbarToggle active={insertOpen || !!activeDateSpan} icon="add" label={t('Wstaw', 'Insert')}
+          {activeDateSpan && <ToolbarToggle active icon="calendar-clear-outline" label={t('Edytuj datę', 'Edit date')} onPress={chooseDate} />}
+          <ToolbarToggle active={insertOpen} icon="add" label={t('Wstaw', 'Insert')}
             onPress={() => setInsertOpen(value => !value)} />
           {keyboardVisible && (
             <Pressable
@@ -2555,6 +2574,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
           </View>
           <NoteTable key={fullTableMedia.id} media={fullTableMedia} expanded
             edit={readOnly ? undefined : edit => editTable(fullTableMedia.id, edit)}
+            pickDate={pickTableDate}
             update={readOnly ? undefined : (apply, title) => changeTable(fullTableMedia.id, apply, title)} />
         </View>
       </Layer>}
@@ -2562,6 +2582,11 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
         close={() => setFormEdit(undefined)} save={saveForm} remove={() => { setFormEdit(undefined); removeMedia(formMedia); }} />}
       {tableEdit && tableMedia && !readOnly && <TableEditor key={tableEdit.id} media={tableMedia} edit={tableEdit.edit}
         update={(apply, title) => changeTable(tableEdit.id, apply, title)} close={() => setTableEdit(undefined)} />}
+      {tableDate && !readOnly && <DateSheet title={tableDate.title} recurrence={false}
+        value={tableDate.value ? { date: tableDate.value } : undefined}
+        close={() => setTableDate(undefined)} apply={tag => {
+          if (tableDate.choose(tag?.date ?? '')) setTableDate(undefined);
+        }} />}
       {boardMedia && <Kanban board={readBoard(boardMedia)} title={draft.title} media={draft.media} readOnly={readOnly}
         close={() => setBoardId(undefined)} update={updateBoard} choices={boardChoices} openHeading={followLink}
         openCanvas={(card, media) => openCanvas(media, card)} remove={removeBoard} />}

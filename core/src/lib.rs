@@ -124,6 +124,10 @@ enum Command {
         name: String,
         color: String,
     },
+    DeleteBook {
+        book_id: Id,
+        confirmation: String,
+    },
     SaveNote {
         book_id: Id,
         id: Option<Id>,
@@ -1132,6 +1136,26 @@ impl Engine {
                 b.data.name = name.trim().into();
                 b.data.color = color;
             }
+            DeleteBook {
+                book_id,
+                confirmation,
+            } => {
+                let library = Arc::make_mut(&mut next);
+                let index = library
+                    .books
+                    .iter()
+                    .position(|book| book.id == book_id)
+                    .context("Notebook not found")?;
+                ensure!(
+                    library.books[index].data.name == confirmation,
+                    "Type the exact notebook name to delete it"
+                );
+                library.books.remove(index);
+                if library.quick_book == Some(book_id) {
+                    library.quick_book = None;
+                }
+                close_vault = Some(book_id);
+            }
             SaveNote {
                 book_id,
                 id,
@@ -1428,10 +1452,7 @@ impl Engine {
             Import { json } => {
                 let backup: Backup =
                     serde_json::from_str(&json).map_err(|_| anyhow!("Invalid Sputnik backup"))?;
-                ensure!(
-                    backup.version == 1 && !backup.books.is_empty(),
-                    "Unsupported backup"
-                );
+                ensure!(backup.version == 1, "Unsupported backup");
                 let library = Arc::make_mut(&mut next);
                 library.settings = backup.settings;
                 let existing: HashSet<_> =

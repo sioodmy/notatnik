@@ -42,6 +42,82 @@ fn invite(e: &mut Engine, book: &Value, ro: bool) -> Value {
 }
 
 #[test]
+fn deleting_a_notebook_requires_its_exact_name_and_only_removes_the_local_copy() -> Result<()> {
+    let owner_dir = tempdir()?;
+    let peer_dir = tempdir()?;
+    let mut owner = Engine::open(owner_dir.path())?;
+    let mut peer = Engine::open(peer_dir.path())?;
+    let book = first(&mut owner);
+    add(&mut owner, &book, "Public note");
+    let private = add(&mut owner, &book, "Private note");
+    let unlock = json!({"op":"unlock","bookId":book,"password":"book deletion test"});
+    run(&mut owner, unlock.clone());
+    run(
+        &mut owner,
+        json!({"op":"protect","id":private["id"],"revision":private["revision"],"hidden":true}),
+    );
+    run(
+        &mut owner,
+        json!({"op":"captureQuickNote","bookId":book,"text":"Inbox item"}),
+    );
+    listen(&mut owner, &book);
+    let code = invite(&mut owner, &book, true);
+    let joined = run(&mut peer, json!({"op":"join","invite":code}));
+    let peer_book = &joined["createdId"];
+    assert!(
+        joined["books"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| { b["id"] == *peer_book && b["readOnly"] == true })
+    );
+
+    for wrong in ["", "osobiste", "Osobiste "] {
+        assert!(
+            owner
+                .execute(json!({"op":"deleteBook","bookId":book,"confirmation":wrong}))
+                .is_err()
+        );
+    }
+    assert_eq!(snapshot(&mut owner)["quickBook"], book);
+    assert_eq!(
+        run(&mut owner, unlock)["notes"].as_array().unwrap().len(),
+        3
+    );
+    assert!(!owner.keys.is_empty());
+
+    let deleted = run(
+        &mut owner,
+        json!({"op":"deleteBook","bookId":book,"confirmation":"Osobiste"}),
+    );
+    assert_eq!(deleted["books"], json!([]));
+    assert_eq!(deleted["notes"], json!([]));
+    assert!(deleted["quickBook"].is_null());
+    assert!(owner.keys.is_empty());
+    assert!(owner.listeners.is_empty());
+    drop(owner);
+    assert_eq!(
+        snapshot(&mut Engine::open(owner_dir.path())?)["books"],
+        json!([])
+    );
+
+    let peer_copy = snapshot(&mut peer);
+    assert!(
+        peer_copy["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| { note["bookId"] == *peer_book && note["body"] == "Public note" })
+    );
+    let removed = run(
+        &mut peer,
+        json!({"op":"deleteBook","bookId":peer_book,"confirmation":"Osobiste"}),
+    );
+    assert_eq!(removed["books"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
 fn dense_search_keeps_the_best_matches_and_their_source_lines() -> Result<()> {
     let dir = tempdir()?;
     let mut engine = Engine::open(dir.path())?;

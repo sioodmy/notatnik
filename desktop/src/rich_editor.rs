@@ -1,5 +1,5 @@
-use notatnik_core::note_links::NoteLink;
 use notatnik_core::feed::validate_public_url;
+use notatnik_core::note_links::NoteLink;
 use notatnik_core::table_query::Query;
 mod assistance;
 
@@ -17,6 +17,13 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+
+const WEB_CHIP_ICON: f32 = 13.;
+const WEB_CHIP_ACTION: f32 = 11.;
+const WEB_CHIP_GAP: f32 = 5.;
+const WEB_CHIP_PADDING: f32 = 7.;
+const WEB_CHIP_CHROME: f32 =
+    WEB_CHIP_ICON + WEB_CHIP_ACTION + 2. * (WEB_CHIP_GAP + WEB_CHIP_PADDING);
 
 #[derive(Clone, Debug)]
 pub enum RichEditorEvent {
@@ -1510,6 +1517,27 @@ impl RichEditor {
         let (pos, date_hit) = self.hit_test_point(event.position);
         if event.click_count == 1
             && !event.modifiers.shift
+            && let Some((run, link)) = self.link_at(pos.block, event.position)
+        {
+            self.dragging = false;
+            if !event.modifiers.control
+                && !event.modifiers.platform
+                && !event.modifiers.alt
+                && self.link_is_compact(pos.block, run, &link)
+                && match &link {
+                    NoteLink::Feed { .. } => true,
+                    NoteLink::Web { url, .. } => validate_public_url(url.as_str()).is_some(),
+                    _ => false,
+                }
+            {
+                self.toggle_link_preview(pos.block, run, &link, cx);
+            } else {
+                cx.emit(RichEditorEvent::OpenLink(link));
+            }
+            return;
+        }
+        if event.click_count == 1
+            && !event.modifiers.shift
             && !event.modifiers.alt
             && let Some(Some(layout)) = self.block_layouts.get(pos.block)
             && let Some((_, names, inline_run)) = layout
@@ -1551,24 +1579,6 @@ impl RichEditor {
             return;
         }
         if event.click_count == 1 && !event.modifiers.shift {
-            if let Some((run, link)) = self.link_at(pos.block, event.position) {
-                self.dragging = false;
-                if !event.modifiers.control
-                    && !event.modifiers.platform
-                    && !event.modifiers.alt
-                    && self.link_is_compact(pos.block, run, &link)
-                    && match &link {
-                        NoteLink::Feed { .. } => true,
-                        NoteLink::Web { url, .. } => validate_public_url(url.as_str()).is_some(),
-                        _ => false,
-                    }
-                {
-                    self.toggle_link_preview(pos.block, run, &link, cx);
-                    return;
-                }
-                cx.emit(RichEditorEvent::OpenLink(link));
-                return;
-            }
             if let Some((run_index, tag)) = date_hit {
                 self.doc.selection = DocSelection::collapsed(pos);
                 self.dragging = false;
@@ -2149,7 +2159,7 @@ impl RichTextBlockElement {
         };
         let available_width = options.width.unwrap_or(px(4096.));
         for span in &projected.spans {
-            let (text, size, padding, color) = match &span.kind {
+            let (text, size, padding, color, weight) = match &span.kind {
                 DisplaySpanKind::Query(q) => (
                     editor
                         .query_results
@@ -2159,6 +2169,7 @@ impl RichTextBlockElement {
                     px(q.size.pixels()),
                     if q.highlight { px(12.) } else { px(2.) },
                     if q.highlight { colors.red } else { colors.ink },
+                    FontWeight::BOLD,
                 ),
                 DisplaySpanKind::Formula(source) => {
                     let color = if done { colors.dim } else { colors.ink };
@@ -2179,13 +2190,27 @@ impl RichTextBlockElement {
                         formulas.insert(span.run_index, formula);
                         continue;
                     }
-                    (source.clone(), font_size, px(2.), color)
+                    (source.clone(), font_size, px(2.), color, FontWeight::BOLD)
+                }
+                DisplaySpanKind::Link(link @ (NoteLink::Web { .. } | NoteLink::Feed { .. }))
+                    if available_width >= px(WEB_CHIP_CHROME + 26.) + slot_unit() =>
+                {
+                    (
+                        link.label(),
+                        px(DATE_LABEL_SIZE),
+                        px(WEB_CHIP_CHROME + 2.),
+                        colors.ink,
+                        FontWeight::SEMIBOLD,
+                    )
                 }
                 _ => continue,
             };
             let run = TextRun {
                 len: text.len(),
-                font: bold_font.clone(),
+                font: Font {
+                    weight,
+                    ..base_font.clone()
+                },
                 color: color.into(),
                 ..Default::default()
             };
@@ -2204,7 +2229,7 @@ impl RichTextBlockElement {
                 .text_system()
                 .shape_line(text, size, &label_runs, None);
             let count = ((label.width() + padding) / slot_unit()).ceil() as usize;
-            // Keep the result together, with wrap opportunities at both edges.
+            // Keep the inline label together, with wrap opportunities at both edges.
             let slot = format!("\u{200b}{}\u{200b}", space.repeat(count));
             reservations.insert(span.range.start, (span.run_index, slot));
             inline_labels.insert(span.run_index, label);
@@ -2471,7 +2496,12 @@ impl Element for RichTextBlockElement {
                         }
                     }
                 }
-                for (range, _) in m.chips.iter().flat_map(VariableLayout::history_targets) {
+                for (range, _) in m
+                    .chips
+                    .iter()
+                    .filter(|chip| chip.inline_run.is_none())
+                    .flat_map(VariableLayout::history_targets)
+                {
                     for rect in
                         range_rects(&m.wrapped, range.clone(), bounds, m.line_height, px(2.))
                     {
@@ -2598,7 +2628,7 @@ impl Element for RichTextBlockElement {
             }
         }
 
-        let mut date_labels = Vec::new();
+        let mut pill_labels = Vec::new();
         if !measured.is_placeholder {
             let date_font = Font {
                 family: crate::ui::NOTE_FONT.into(),
@@ -2664,57 +2694,58 @@ impl Element for RichTextBlockElement {
                             }
                             continue;
                         }
+                        let web = matches!(
+                            span.kind,
+                            DisplaySpanKind::Link(NoteLink::Web { .. } | NoteLink::Feed { .. })
+                        );
+                        if let DisplaySpanKind::Link(
+                            link @ (NoteLink::Web { .. } | NoteLink::Feed { .. }),
+                        ) = &span.kind
+                            && let Some(label) = measured.inline_labels.get(&span.run_index)
+                        {
+                            if i == 0 {
+                                let can_expand = self.editor.read(cx).link_is_compact(
+                                    self.block_index,
+                                    span.run_index,
+                                    link,
+                                ) && match link {
+                                    NoteLink::Web { url, .. } => {
+                                        validate_public_url(url.as_str()).is_some()
+                                    }
+                                    _ => true,
+                                };
+                                let height = rect.size.height.min(px(22.));
+                                let origin =
+                                    rect.origin + point(px(1.), (rect.size.height - height) / 2.);
+                                let chip =
+                                    Bounds::new(origin, size(rect.size.width - px(2.), height));
+                                paint_web_chip(chip, link, can_expand, self.colors, window, cx);
+                                pill_labels.push((
+                                    label.clone(),
+                                    origin
+                                        + point(
+                                            px(WEB_CHIP_PADDING + WEB_CHIP_ICON + WEB_CHIP_GAP),
+                                            px(0.),
+                                        ),
+                                    height,
+                                ));
+                            }
+                            continue;
+                        }
                         window.paint_quad(PaintQuad {
                             corner_radii: Corners::all(px(7.)),
-                            ..fill(rect, self.colors.peach)
+                            ..fill(
+                                rect,
+                                if web {
+                                    self.colors.wash
+                                } else {
+                                    self.colors.peach
+                                },
+                            )
                         });
                         let with_icon = matches!(span.kind, DisplaySpanKind::Date(_))
                             && i == 0
                             && rect.size.width > px(28.);
-                        let web = matches!(
-                            span.kind,
-                            DisplaySpanKind::Link(NoteLink::Web { .. } | NoteLink::Feed { .. })
-                        ) && i == 0;
-                        let can_expand = web
-                            && match &span.kind {
-                                DisplaySpanKind::Link(link @ NoteLink::Web { url, .. }) => {
-                                    self.editor.read(cx).link_is_compact(
-                                        self.block_index,
-                                        span.run_index,
-                                        link,
-                                    ) && validate_public_url(url.as_str()).is_some()
-                                }
-                                DisplaySpanKind::Link(link @ NoteLink::Feed { .. }) => self
-                                    .editor
-                                    .read(cx)
-                                    .link_is_compact(self.block_index, span.run_index, link),
-                                _ => false,
-                            };
-                        let favicon = match &span.kind {
-                            DisplaySpanKind::Link(link) if web && !can_expand => {
-                                link.favicon_url().and_then(|url| {
-                                    window
-                                        .use_asset::<crate::note_links::Favicon>(&url, cx)
-                                        .flatten()
-                                })
-                            }
-                            _ => None,
-                        };
-                        let has_favicon = favicon.is_some();
-                        if let Some(image) = favicon {
-                            let icon_bounds = Bounds::new(
-                                rect.origin + point(px(5.), (rect.size.height - px(13.)) / 2.),
-                                size(px(13.), px(13.)),
-                            );
-                            let _ = window.paint_image(
-                                icon_bounds,
-                                icon_bounds,
-                                Corners::all(px(2.)),
-                                image,
-                                0,
-                                false,
-                            );
-                        }
                         if with_icon {
                             paint_calendar_icon(
                                 point(
@@ -2728,9 +2759,7 @@ impl Element for RichTextBlockElement {
                         let Some(text) = measured.display.get(range) else {
                             continue;
                         };
-                        let text = if can_expand {
-                            format!("⊞ {}", text.trim())
-                        } else if web && !has_favicon {
+                        let text = if web && i == 0 {
                             format!("↗ {}", text.trim())
                         } else {
                             text.trim().to_owned()
@@ -2739,7 +2768,12 @@ impl Element for RichTextBlockElement {
                             let run = TextRun {
                                 len: text.len(),
                                 font: date_font.clone(),
-                                color: self.colors.red.into(),
+                                color: if web {
+                                    self.colors.ink
+                                } else {
+                                    self.colors.red
+                                }
+                                .into(),
                                 ..Default::default()
                             };
                             let label = window.text_system().shape_line(
@@ -2748,9 +2782,9 @@ impl Element for RichTextBlockElement {
                                 &[run],
                                 None,
                             );
-                            let icon_space = px(if with_icon || has_favicon { 17. } else { 0. });
+                            let icon_space = px(if with_icon { 17. } else { 0. });
                             let x = (rect.size.width + icon_space - label.width()) / 2.;
-                            date_labels.push((
+                            pill_labels.push((
                                 label,
                                 rect.origin + point(x, px(0.)),
                                 rect.size.height,
@@ -2895,7 +2929,7 @@ impl Element for RichTextBlockElement {
             window,
             cx,
         );
-        for (label, origin, height) in date_labels {
+        for (label, origin, height) in pill_labels {
             let _ = label.paint(origin, height, TextAlign::Left, None, window, cx);
         }
 
@@ -3325,6 +3359,73 @@ fn paint_calendar_icon(origin: Point<Pixels>, color: Hsla, window: &mut Window) 
             )
         });
     }
+}
+
+fn paint_web_chip(
+    bounds: Bounds<Pixels>,
+    link: &NoteLink,
+    can_expand: bool,
+    colors: Colors,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.paint_quad(PaintQuad {
+        corner_radii: Corners::all(bounds.size.height / 2.),
+        border_widths: Edges::all(px(1.)),
+        border_color: colors.line.into(),
+        ..fill(bounds, colors.wash)
+    });
+
+    let icon_bounds = |x, side| {
+        Bounds::new(
+            bounds.origin + point(x, (bounds.size.height - side) / 2.),
+            size(side, side),
+        )
+    };
+    let leading = icon_bounds(px(WEB_CHIP_PADDING), px(WEB_CHIP_ICON));
+    let favicon = (!can_expand)
+        .then(|| link.favicon_url())
+        .flatten()
+        .and_then(|url| {
+            window
+                .use_asset::<crate::note_links::Favicon>(&url, cx)
+                .flatten()
+        });
+    if let Some(image) = favicon {
+        let _ = window.paint_image(leading, leading, Corners::all(px(3.)), image, 0, false);
+    } else {
+        let icon = if matches!(link, NoteLink::Feed { .. }) {
+            I::Rss
+        } else {
+            I::Globe
+        };
+        let _ = window.paint_svg(
+            leading,
+            icon.path(),
+            None,
+            Default::default(),
+            colors.red.into(),
+            cx,
+        );
+    }
+
+    let action = if can_expand {
+        I::Maximize
+    } else {
+        I::ExternalLink
+    };
+    let trailing = icon_bounds(
+        bounds.size.width - px(WEB_CHIP_PADDING + WEB_CHIP_ACTION),
+        px(WEB_CHIP_ACTION),
+    );
+    let _ = window.paint_svg(
+        trailing,
+        action.path(),
+        None,
+        Default::default(),
+        colors.dim.into(),
+        cx,
+    );
 }
 
 /// Clip multi-line fills to the wrapped rows in the scroll viewport.

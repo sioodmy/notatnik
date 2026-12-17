@@ -25,6 +25,7 @@ pub enum RichEditorEvent {
     OpenVariable(Vec<String>),
     OpenLink(NoteLink),
     OpenQuery(usize, usize, Query),
+    OpenFormula(usize, usize, String),
     OpenDate {
         target: DateEditTarget,
         tag: Option<DateTag>,
@@ -47,7 +48,7 @@ struct VariableLayout {
     label_start: usize,
     value_start: usize,
     whole: Range<usize>,
-    query_run: Option<usize>,
+    inline_run: Option<usize>,
     names: Vec<String>,
     occurrences: Vec<(Range<usize>, Vec<String>)>,
 }
@@ -448,6 +449,36 @@ impl RichEditor {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_inline_run(
+            target.map(|(block, run, expected)| (block, run, Run::Query(Box::new(expected)))),
+            &query.markup(),
+            w,
+            cx,
+        );
+    }
+
+    pub fn apply_formula(
+        &mut self,
+        target: Option<(usize, usize, String)>,
+        source: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_inline_run(
+            target.map(|(block, run, expected)| (block, run, Run::Formula(expected))),
+            &notatnik_core::inline_math::markup(source),
+            w,
+            cx,
+        );
+    }
+
+    fn apply_inline_run(
+        &mut self,
+        target: Option<(usize, usize, Run)>,
+        markup: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.read_only {
             return;
         }
@@ -455,7 +486,7 @@ impl RichEditor {
             let Some(Block::Text { runs, .. }) = self.doc.blocks.get(block) else {
                 return;
             };
-            if !matches!(runs.get(run), Some(Run::Query(q)) if **q == expected) {
+            if runs.get(run) != Some(&expected) {
                 return;
             }
             let Some(span) = project_runs(runs, &self.lang)
@@ -476,7 +507,7 @@ impl RichEditor {
                 },
             };
         }
-        let removed = self.doc.insert_text(&query.markup(), &self.lang);
+        let removed = self.doc.insert_text(markup, &self.lang);
         self.focus(w, cx);
         self.invalidate(w, cx, true);
         if !removed.is_empty() {
@@ -1479,12 +1510,12 @@ impl RichEditor {
             && !event.modifiers.shift
             && !event.modifiers.alt
             && let Some(Some(layout)) = self.block_layouts.get(pos.block)
-            && let Some((_, names, query_run)) = layout
+            && let Some((_, names, inline_run)) = layout
                 .chips
                 .iter()
                 .flat_map(|chip| {
                     chip.history_targets()
-                        .map(|(range, names)| (range, names, chip.query_run))
+                        .map(|(range, names)| (range, names, chip.inline_run))
                 })
                 .find(|(range, _, _)| {
                     range_rects(
@@ -1498,12 +1529,19 @@ impl RichEditor {
                 })
         {
             self.dragging = false;
-            if let Some(run) = query_run {
+            if let Some(run) = inline_run {
                 if !self.read_only
                     && let Some(Block::Text { runs, .. }) = self.doc.blocks.get(pos.block)
-                    && let Some(Run::Query(q)) = runs.get(run)
                 {
-                    cx.emit(RichEditorEvent::OpenQuery(pos.block, run, (**q).clone()));
+                    match runs.get(run) {
+                        Some(Run::Query(q)) => {
+                            cx.emit(RichEditorEvent::OpenQuery(pos.block, run, (**q).clone()))
+                        }
+                        Some(Run::Formula(source)) => {
+                            cx.emit(RichEditorEvent::OpenFormula(pos.block, run, source.clone()))
+                        }
+                        _ => {}
+                    }
                 }
             } else {
                 cx.emit(RichEditorEvent::OpenVariable(names.to_vec()));
@@ -1958,7 +1996,8 @@ struct CachedMeasurement {
 }
 
 struct MeasuredBlock {
-    query_labels: HashMap<usize, ShapedLine>,
+    inline_labels: HashMap<usize, ShapedLine>,
+    formulas: HashMap<usize, crate::inline_math::FormulaImage>,
     wrapped: WrappedLine,
     line_height: Pixels,
     projected: Arc<ProjectedBlock>,
@@ -2079,36 +2118,82 @@ impl RichTextBlockElement {
 
         let projected = Arc::new(project_runs(runs, &editor.lang));
         let is_placeholder = projected.text.is_empty() && options.placeholder;
-        let mut query_labels = HashMap::new();
+        let mut inline_labels = HashMap::new();
         let mut reservations = HashMap::new();
+        let mut formulas = HashMap::new();
+        let bold_font = Font {
+            weight: FontWeight::BOLD,
+            ..base_font.clone()
+        };
+        let space = "\u{a0}";
+        let unit = OnceCell::new();
+        let slot_unit = || {
+            *unit.get_or_init(|| {
+                window
+                    .text_system()
+                    .shape_line(
+                        space.into(),
+                        font_size,
+                        &[TextRun {
+                            len: space.len(),
+                            font: bold_font.clone(),
+                            ..Default::default()
+                        }],
+                        None,
+                    )
+                    .width()
+                    .max(px(1.))
+            })
+        };
+        let available_width = options.width.unwrap_or(px(4096.));
         for span in &projected.spans {
-            let DisplaySpanKind::Query(q) = &span.kind else {
-                continue;
+            let (text, size, padding, color) = match &span.kind {
+                DisplaySpanKind::Query(q) => (
+                    editor
+                        .query_results
+                        .get(&(block_index, span.run_index))
+                        .cloned()
+                        .unwrap_or_else(|| "—".into()),
+                    px(q.size.pixels()),
+                    if q.highlight { px(12.) } else { px(2.) },
+                    if q.highlight { colors.red } else { colors.ink },
+                ),
+                DisplaySpanKind::Formula(source) => {
+                    let color = if done { colors.dim } else { colors.ink };
+                    if let Some(formula) =
+                        crate::inline_math::FormulaImage::new(source, color, window.scale_factor())
+                    {
+                        let formula_size =
+                            formula.fit((available_width - slot_unit() - px(2.)).max(px(1.)));
+
+                        let count = (formula_size.width / slot_unit()).ceil() as usize;
+                        reservations.insert(
+                            span.range.start,
+                            (
+                                span.run_index,
+                                format!("\u{200b}{}\u{200b}", space.repeat(count)),
+                            ),
+                        );
+                        formulas.insert(span.run_index, formula);
+                        continue;
+                    }
+                    (source.clone(), font_size, px(2.), color)
+                }
+                _ => continue,
             };
-            let text = editor
-                .query_results
-                .get(&(block_index, span.run_index))
-                .cloned()
-                .unwrap_or_else(|| "—".into());
             let run = TextRun {
                 len: text.len(),
-                font: Font {
-                    weight: FontWeight::BOLD,
-                    ..base_font.clone()
-                },
-                color: if q.highlight { colors.red } else { colors.ink }.into(),
+                font: bold_font.clone(),
+                color: color.into(),
                 ..Default::default()
             };
-            let size = px(q.size.pixels());
             line_height = line_height.max(size + px(11.));
-            let padding = if q.highlight { px(12.) } else { px(2.) };
-            let max_width = options.width.unwrap_or(px(4096.)) - padding - px(12.);
             let (text, label_runs) = window
                 .text_system()
                 .line_wrapper(run.font.clone(), size)
                 .truncate_line(
                     text.into(),
-                    max_width.max(px(24.)),
+                    (available_width - padding - px(12.)).max(px(24.)),
                     "…",
                     std::slice::from_ref(&run),
                     TruncateFrom::Middle,
@@ -2116,25 +2201,11 @@ impl RichTextBlockElement {
             let label = window
                 .text_system()
                 .shape_line(text, size, &label_runs, None);
-            let space = "\u{a0}";
-            let unit = window
-                .text_system()
-                .shape_line(
-                    space.into(),
-                    font_size,
-                    &[TextRun {
-                        len: space.len(),
-                        ..run
-                    }],
-                    None,
-                )
-                .width()
-                .max(px(1.));
-            let count = ((label.width() + padding) / unit).ceil() as usize;
+            let count = ((label.width() + padding) / slot_unit()).ceil() as usize;
             // Keep the result together, with wrap opportunities at both edges.
             let slot = format!("\u{200b}{}\u{200b}", space.repeat(count));
             reservations.insert(span.range.start, (span.run_index, slot));
-            query_labels.insert(span.run_index, label);
+            inline_labels.insert(span.run_index, label);
         }
 
         let (display_str, text_runs): (SharedString, Vec<TextRun>) = if is_placeholder {
@@ -2160,7 +2231,8 @@ impl RichTextBlockElement {
                 match &span.kind {
                     DisplaySpanKind::Date(_)
                     | DisplaySpanKind::Link(_)
-                    | DisplaySpanKind::Query(_) => {
+                    | DisplaySpanKind::Query(_)
+                    | DisplaySpanKind::Formula(_) => {
                         let mut font = base_font.clone();
                         font.weight = FontWeight::BOLD;
                         truns.push(TextRun {
@@ -2254,6 +2326,16 @@ impl RichTextBlockElement {
             )
             .unwrap_or_default();
         let wrapped = shaped.pop().unwrap_or_default();
+        let baseline_shift =
+            (wrapped.unwrapped_layout.ascent - wrapped.unwrapped_layout.descent) / 2.;
+        for formula in formulas.values() {
+            let fitted = formula.fit((available_width - slot_unit() - px(2.)).max(px(1.)));
+            let baseline = formula.baseline(fitted);
+            let above = baseline - baseline_shift;
+            let below = fitted.height - baseline + baseline_shift;
+            line_height = line_height.max(above.max(below) * 2. + px(6.));
+        }
+
         let date_suggestions = editor.date_suggestions(&projected, options.date);
         let mut excluded = projected
             .spans
@@ -2275,7 +2357,8 @@ impl RichTextBlockElement {
             .collect();
         }
         MeasuredBlock {
-            query_labels,
+            inline_labels,
+            formulas,
             wrapped,
             line_height,
             projected,
@@ -2476,7 +2559,7 @@ impl Element for RichTextBlockElement {
         for chip in measured
             .chips
             .iter()
-            .filter(|chip| chip.query_run.is_none())
+            .filter(|chip| chip.inline_run.is_none())
         {
             for (index, mut rect) in range_rects(
                 &measured.wrapped,
@@ -2530,15 +2613,42 @@ impl Element for RichTextBlockElement {
                         px(2.),
                     );
                     for (i, (rect, range)) in fragments.into_iter().enumerate() {
-                        if let DisplaySpanKind::Query(q) = &span.kind {
-                            if q.highlight {
+                        if matches!(
+                            span.kind,
+                            DisplaySpanKind::Query(_) | DisplaySpanKind::Formula(_)
+                        ) {
+                            if matches!(&span.kind, DisplaySpanKind::Query(q) if q.highlight) {
                                 window.paint_quad(PaintQuad {
                                     corner_radii: Corners::all(px(7.)),
                                     ..fill(rect, self.colors.peach)
                                 });
                             }
                             if i == 0
-                                && let Some(label) = measured.query_labels.get(&span.run_index)
+                                && let Some(formula) = measured.formulas.get(&span.run_index)
+                            {
+                                let size = formula.fit(rect.size.width);
+                                let line = &measured.wrapped.unwrapped_layout;
+                                let baseline =
+                                    rect.size.height / 2. + (line.ascent - line.descent) / 2.;
+                                let bounds = Bounds::new(
+                                    rect.origin
+                                        + point(
+                                            (rect.size.width - size.width) / 2.,
+                                            baseline - formula.baseline(size),
+                                        ),
+                                    size,
+                                );
+                                let _ = window.paint_image(
+                                    bounds,
+                                    bounds,
+                                    Corners::default(),
+                                    formula.image.clone(),
+                                    0,
+                                    false,
+                                );
+                            }
+                            if i == 0
+                                && let Some(label) = measured.inline_labels.get(&span.run_index)
                             {
                                 let x = (rect.size.width - label.width()).max(px(0.)) / 2.;
                                 let _ = label.paint(
@@ -2850,7 +2960,7 @@ fn augment_variables(
                 whole: start..display.len(),
                 names: vec![],
                 occurrences: vec![],
-                query_run: Some(*index),
+                inline_run: Some(*index),
             });
             run_start = run_end;
             continue;
@@ -2948,7 +3058,7 @@ fn augment_variables(
                 label_start,
                 value_start,
                 whole: whole_start..display.len(),
-                query_run: None,
+                inline_run: None,
                 names: chip.history_names().to_vec(),
                 occurrences,
             });

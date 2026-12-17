@@ -11,6 +11,7 @@ fn widget_title(notebook: &Notebook, media: &Media) -> String {
     }
     match media.kind.as_str() {
         "kanban" => notebook.t("Tablica", "Board"),
+        "stash" => "Stash",
         "table" => notebook.t("Tabela", "Table"),
         "form" => notebook.t("Formularz", "Form"),
         "flashcards" => notebook.t("Fiszki", "Flashcards"),
@@ -94,6 +95,7 @@ fn rich_text_from_runs_with_highlights(
                 }
             }
             Run::Query(q) => plain.push_str(&q.label("…", lang)),
+            Run::Formula(source) => plain.push_str(source),
             Run::Link(link) => {
                 plain.push_str(&link.pill());
                 highlights.push((
@@ -237,6 +239,9 @@ impl Notebook {
                 RichEditorEvent::OpenQuery(block, run, query) => {
                     s.open_query(Some((*block, *run, query.clone())), w, cx);
                 }
+                RichEditorEvent::OpenFormula(block, run, source) => {
+                    s.open_formula(Some((*block, *run, source.clone())), w, cx);
+                }
                 RichEditorEvent::OpenLink(link) => s.follow_note_link(link, w, cx),
                 RichEditorEvent::OpenVariable(names) => {
                     if let Some(book_id) = s.draft.as_ref().map(|d| d.original.book_id.clone()) {
@@ -250,12 +255,40 @@ impl Notebook {
                 RichEditorEvent::RemoveMedia(ids) => {
                     if let Some(d) = s.draft.as_mut() {
                         let before = d.media.len();
-                        let attached: Vec<_> = d
+                        let mut attached: HashSet<_> = d
                             .media
                             .iter()
                             .filter(|m| ids.contains(&m.id))
                             .flat_map(crate::kanban::board_canvases)
                             .collect();
+                        let mut stash_attachments: HashSet<_> = d
+                            .media
+                            .iter()
+                            .filter(|m| ids.contains(&m.id))
+                            .filter_map(crate::stash::read_stash)
+                            .flat_map(|stash| {
+                                stash.items.into_iter().flat_map(|item| item.attachments)
+                            })
+                            .collect();
+                        if !stash_attachments.is_empty() {
+                            for item in d
+                                .media
+                                .iter()
+                                .filter(|m| !ids.contains(&m.id))
+                                .filter_map(crate::stash::read_stash)
+                                .flat_map(|stash| stash.items)
+                            {
+                                for id in item.attachments {
+                                    stash_attachments.remove(&id);
+                                }
+                            }
+                            for block in &d.body.read(cx).doc.blocks {
+                                if let Block::Media { id, .. } = block {
+                                    stash_attachments.remove(id);
+                                }
+                            }
+                            attached.extend(stash_attachments);
+                        }
                         d.media
                             .retain(|m| !ids.contains(&m.id) && !attached.contains(&m.id));
                         if d.media.len() != before {
@@ -579,7 +612,7 @@ impl Notebook {
                         .and_then(|lines| lines.get(&n));
                     let has_dates = runs
                         .iter()
-                        .any(|r| matches!(r, Run::Date(_) | Run::Query(_)));
+                        .any(|r| matches!(r, Run::Date(_) | Run::Query(_) | Run::Formula(_)));
                     let line_body: AnyElement = if has_dates || annotations.is_some() {
                         // Build flat text + date pill ranges so time expressions anywhere on this
                         // line get highlighted in the date tag's color.
@@ -590,7 +623,7 @@ impl Notebook {
                             run_offsets.push(flat.len());
                             match run {
                                 Run::Text { text, .. } => flat.push_str(text),
-                                Run::Query(_) => flat.push('\u{fffc}'),
+                                Run::Query(_) | Run::Formula(_) => flat.push('\u{fffc}'),
                                 Run::Link(link) => flat.push_str(&" ".repeat(link.pill().len())),
                                 Run::Date(tag) => {
                                     let s = flat.len();
@@ -691,6 +724,20 @@ impl Notebook {
                                     parts = parts.child(
                                         self.query_badge(q, self.saved_query_label(note, q)),
                                     );
+                                }
+                                Run::Formula(source) => {
+                                    parts = flush_chunk(
+                                        parts,
+                                        &mut text_chunk,
+                                        &mut chunk_start,
+                                        &mut chunk_len,
+                                    );
+                                    parts = parts.child(crate::inline_math::formula_element(
+                                        source,
+                                        c.ink,
+                                        px(230.),
+                                        1.,
+                                    ));
                                 }
                                 Run::Link(link) => {
                                     parts = flush_chunk(
@@ -1574,6 +1621,8 @@ impl Notebook {
             (I::ListChecks, self.t("Rutyna", "Routine")),
             (I::ListChecks, self.t("Formularz", "Form")),
             (I::FileText, "PDF"),
+            (I::Inbox, "Stash"),
+            (I::Sigma, self.t("Wzór", "Formula")),
         ]
         .into_iter()
         .enumerate()
@@ -1598,6 +1647,8 @@ impl Notebook {
                             6 => s.new_flashcards(w, cx),
                             7 => s.edit_draft_routine(None, w, cx),
                             8 => s.new_form(w, cx),
+                            10 => s.new_stash(w, cx),
+                            11 => s.open_formula(None, w, cx),
                             _ => s.pick_file(Effect::AttachPdf, w, cx),
                         }
                         cx.notify();
@@ -1959,6 +2010,8 @@ impl Notebook {
                 self.table_widget(media, frozen, view, false, w, cx)
             } else if media.kind == "form" {
                 self.note_form_widget(media, frozen, w, cx)
+            } else if media.kind == "stash" {
+                self.stash_widget(draft, media, frozen, w, cx)
             } else {
                 continue;
             };
@@ -2017,7 +2070,7 @@ impl Notebook {
                                     selected
                                         && matches!(
                                             media.kind.as_str(),
-                                            "kanban" | "table" | "flashcards" | "form"
+                                            "kanban" | "table" | "flashcards" | "form" | "stash"
                                         ),
                                     |d| {
                                         let body = body_entity.clone();

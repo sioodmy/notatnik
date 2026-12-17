@@ -526,15 +526,7 @@ pub fn sputnik_3d_stage(
                     (214.0 + t.powf(0.55) * 41.0).min(255.0) as u32
                 };
                 let hex = (luma << 16) | (luma << 8) | (luma.saturating_add(2).min(255));
-                fill_ellipse(
-                    w,
-                    ox,
-                    oy,
-                    radius,
-                    radius,
-                    52,
-                    ceramic(hex, 0.42 + t * 0.34),
-                );
+                fill_ellipse(w, ox, oy, radius, radius, 52, ceramic(hex, 0.42 + t * 0.34));
             }
 
             // Soft studio bounce reflection along bottom-right rim (gives unmistakable 3D ceramic weight)

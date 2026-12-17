@@ -926,11 +926,17 @@ pub fn search<'a>(
 pub fn calendar<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, month: &str) -> Result<Value> {
     ensure!(month.len() == 7, "Expected YYYY-MM");
     let first = NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")?;
-    let dates: Vec<_> = first.iter_days().take_while(|d| d.month() == first.month()).collect();
+    let dates: Vec<_> = first
+        .iter_days()
+        .take_while(|d| d.month() == first.month())
+        .collect();
     events_between(notes, &dates, None)
 }
 
-pub fn upcoming<'a>(notes: impl Iterator<Item = (Id, &'a Indexed)>, day: NaiveDate) -> Result<Value> {
+pub fn upcoming<'a>(
+    notes: impl Iterator<Item = (Id, &'a Indexed)>,
+    day: NaiveDate,
+) -> Result<Value> {
     let dates: Vec<_> = day.iter_days().take(7).collect();
     events_between(notes, &dates, Some(12))
 }
@@ -952,10 +958,9 @@ fn events_between<'a>(
         }
     }
     hits.sort_by_key(|h| {
-        let time_key = h
-            .2
-            .time
-            .map_or((1u8, 0u16), |t| (0u8, t.start.total_minutes()));
+        let time_key =
+            h.2.time
+                .map_or((1u8, 0u16), |t| (0u8, t.start.total_minutes()));
         (h.0, time_key)
     });
     Ok(Value::Array(

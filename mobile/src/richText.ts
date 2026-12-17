@@ -1,3 +1,4 @@
+import { formulaMarkup, parseFormula } from './formulaMarkup';
 import { parseQuery, queryMarkup, queryResult, type TableQuery } from './tableQuery';
 import type { TableSource } from './formData';
 import { linkMarkup, linkPill, parseNoteLink, webLink, type NoteLink } from './noteLinks';
@@ -18,6 +19,7 @@ export type Marks = {
 export type InlineRun =
   | { type: 'text'; text: string; marks: Marks }
   | { type: 'query'; query: TableQuery; display?: string }
+  | { type: 'formula'; text: string }
   | { type: 'date'; tag: Tag }
   | { type: 'link'; link: NoteLink };
 
@@ -46,7 +48,7 @@ export type RichBlock = TextBlock | MediaDocBlock;
 export type VisibleSpan = {
   start: number;
   end: number;
-  type: 'text' | 'date' | 'link' | 'query';
+  type: 'text' | 'date' | 'link' | 'query' | 'formula';
   query?: TableQuery;
   text: string;
   marks?: Marks;
@@ -185,6 +187,15 @@ function parseInlineInner(input: string, active: Marks): InlineRun[] {
   const syntax = maskVariableSyntax(input);
   let i = 0;
   while (i < input.length) {
+    if (syntax.startsWith('@![', i)) {
+      const parsed = parseFormula(input.slice(i));
+      if (parsed) {
+        flush();
+        out.push({ type: 'formula', text: parsed.text });
+        i += parsed.length;
+        continue;
+      }
+    }
     if (syntax.startsWith('@?{', i)) {
       const parsed = parseQuery(input.slice(i));
       if (parsed) {
@@ -295,7 +306,8 @@ export function serializeInlineRuns(runs: InlineRun[]): string {
   for (const run of normalized) {
     if (run.type !== 'text') {
       closeUntil(new Set());
-      out += run.type === 'query' ? queryMarkup(run.query) : run.type === 'date' ? tagText(run.tag) : linkMarkup(run.link);
+      if (run.type === 'formula') out += formulaMarkup(run.text);
+      else out += run.type === 'query' ? queryMarkup(run.query) : run.type === 'date' ? tagText(run.tag) : linkMarkup(run.link);
       continue;
     }
     const desired = new Set<Mark>();
@@ -502,14 +514,14 @@ export function projectBlock(runs: InlineRun[], language: 'pl' | 'en'): {
       spans.push({ start, end: text.length, type: 'link', text: pill, link: run.link, runIndex: i });
     } else if (run.text) {
       text += run.text;
-      spans.push({ start, end: text.length, type: 'text', text: run.text, marks: run.marks, runIndex: i });
+      spans.push({ start, end: text.length, type: run.type, text: run.text, marks: run.type === 'text' ? run.marks : undefined, runIndex: i });
     }
   }
   return { text, spans };
 }
 
 export function withoutLinkLabels(projection: ReturnType<typeof projectBlock>) {
-  return projection.spans.map(span => span.type === 'link' || span.type === 'query' ? ' '.repeat(span.text.length) : span.text).join('');
+  return projection.spans.map(span => span.type === 'link' || span.type === 'query' || span.type === 'formula' ? ' '.repeat(span.text.length) : span.text).join('');
 }
 
 export function marksAtSelection(

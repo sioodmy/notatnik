@@ -173,7 +173,9 @@ fn gap_between<'a>(
 }
 
 fn is_h_space(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_whitespace() && c != '\n' && c != '\r')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_whitespace() && c != '\n' && c != '\r')
 }
 
 fn is_dot_or_space(s: &str) -> bool {
@@ -223,16 +225,12 @@ fn parse_day_period(
         }
         "przed"
             if gap_between(input, tokens, idx, idx + 1, excluded).is_some_and(is_h_space)
-                && tokens
-                    .get(idx + 1)
-                    .is_some_and(|t| t.folded == "poludniem") =>
+                && tokens.get(idx + 1).is_some_and(|t| t.folded == "poludniem") =>
         {
             Some((DayPeriod::Morning, 2))
         }
         "po" if gap_between(input, tokens, idx, idx + 1, excluded).is_some_and(is_h_space)
-            && tokens
-                .get(idx + 1)
-                .is_some_and(|t| t.folded == "poludniu") =>
+            && tokens.get(idx + 1).is_some_and(|t| t.folded == "poludniu") =>
         {
             Some((DayPeriod::Afternoon, 2))
         }
@@ -712,7 +710,8 @@ fn parse_time_atom(
                 let mut has_period = false;
                 if gap_between(input, tokens, end_idx - 1, end_idx, excluded)
                     .is_some_and(is_h_space)
-                    && let Some((period, p_len)) = parse_day_period(tokens, end_idx, input, excluded)
+                    && let Some((period, p_len)) =
+                        parse_day_period(tokens, end_idx, input, excluded)
                 {
                     adj_h = apply_day_period(adj_h, period);
                     end_idx += p_len;
@@ -871,7 +870,8 @@ fn parse_time_atom(
     }
 
     // 6. Polish spoken ordinal hour ("ósmej", "dwudziestej pierwszej", "północy", "południe")
-    if let Some((raw_h, h_len, is_midnight)) = parse_polish_ordinal_hour(tokens, idx, input, excluded)
+    if let Some((raw_h, h_len, is_midnight)) =
+        parse_polish_ordinal_hour(tokens, idx, input, excluded)
     {
         let mut end_idx = idx + h_len;
         let mut minute = 0u8;
@@ -1038,7 +1038,8 @@ fn match_time_at(
         && gap_between(input, tokens, idx + 1, idx + 2, excluded).is_some_and(is_dot_or_space)
     {
         let after = idx + 2;
-        if let Some((consumed, spec)) = match_range_or_cued_after_prefix(tokens, after, input, excluded)
+        if let Some((consumed, spec)) =
+            match_range_or_cued_after_prefix(tokens, after, input, excluded)
         {
             return Some((after - idx + consumed, spec));
         }
@@ -1104,7 +1105,13 @@ fn match_time_at(
             // Single open start time: "od 19", "od 10:00", "od ósmej"
             let end_byte = tokens[after_a1 - 1].end;
             if !has_bad_trailing_boundary(input, end_byte, false)
-                && check_trailing_unit_guard(tokens, after_a1, input, excluded, a1.has_colon_minutes)
+                && check_trailing_unit_guard(
+                    tokens,
+                    after_a1,
+                    input,
+                    excluded,
+                    a1.has_colon_minutes,
+                )
             {
                 return Some((after_a1 - idx, TimeSpec::single(a1.time)));
             }
@@ -1154,7 +1161,13 @@ fn match_time_at(
     {
         let end_idx = idx + 2;
         if !has_bad_trailing_boundary(input, tokens[end_idx - 1].end, false) {
-            return Some((2, TimeSpec::single(ClockTime { hour: 12, minute: 0 })));
+            return Some((
+                2,
+                TimeSpec::single(ClockTime {
+                    hour: 12,
+                    minute: 0,
+                }),
+            ));
         }
     }
 
@@ -1244,7 +1257,8 @@ fn match_time_at(
         } else {
             AtomStyle::SemiCued
         };
-        if let Some((consumed, spec)) = parse_atom_or_dash_range(tokens, a_idx, input, excluded, style)
+        if let Some((consumed, spec)) =
+            parse_atom_or_dash_range(tokens, a_idx, input, excluded, style)
         {
             return Some((a_idx - idx + consumed, spec));
         }

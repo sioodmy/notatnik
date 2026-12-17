@@ -4453,6 +4453,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mathtosvg"
+version = "0.1.0"
+source = "git+https://github.com/sioodmy/mathtosvg?rev=e673b0d2c240f973d213c49d607a6a885afb66b3#e673b0d2c240f973d213c49d607a6a885afb66b3"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4727,12 +4735,17 @@ dependencies = [
  "html5ever",
  "if-addrs",
  "markup5ever_rcdom",
+ "mathtosvg",
  "miniz_oxide 0.9.1",
  "num-bigint",
  "pdf-extract",
  "png 0.18.1",
  "qrcode",
  "rand_core 0.6.4",
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-svg",
+ "ratex-types",
  "roxmltree 0.21.3",
  "serde",
  "serde_json",
@@ -7392,6 +7405,7 @@ dependencies = [
  "image",
  "libc",
  "lopdf",
+ "mathtosvg",
  "notatnik-core",
  "ratex-layout",
  "ratex-parser",

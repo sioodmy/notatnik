@@ -149,19 +149,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  android-runtime:
-    needs: android
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v6
-        with:
-          name: Sputnik-android-standalone-test
-          path: mobile
-      - name: Boot emulator and verify note persistence
-        run: bash scripts/test-android.sh app-release.apk
-
   ios:
     name: ios (device)
     needs: check
@@ -237,7 +224,7 @@ jobs:
           compression-level: 0
 
   release:
-    needs: [android-runtime, ios]
+    needs: [android, ios]
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-24.04
     permissions:

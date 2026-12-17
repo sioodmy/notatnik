@@ -355,9 +355,7 @@ impl Notebook {
     pub fn follow_note_link(&mut self, link: &NoteLink, w: &mut Window, cx: &mut Cx) {
         match link {
             NoteLink::Heading(link) => self.follow_heading(link, w, cx),
-            NoteLink::Web { url, .. } | NoteLink::Feed { url, .. } => {
-                cx.open_url(url.as_str())
-            }
+            NoteLink::Web { url, .. } | NoteLink::Feed { url, .. } => cx.open_url(url.as_str()),
             NoteLink::Position(link) => {
                 let Some(draft) = &self.draft else { return };
                 let body = if link.note_id.is_empty() || link.note_id == draft.original.id {

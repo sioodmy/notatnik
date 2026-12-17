@@ -168,7 +168,7 @@ export function parseTranscriptSegments(transcript: string): TranscriptSegment[]
 export function renderPlainTranscriptSegment(text: string, language: 'pl' | 'en'): string {
   return parseInlineRuns(text)
     .map(run => {
-      if (run.type === 'text') return run.text;
+      if ((run.type === 'text' || run.type === 'formula')) return run.text;
       if (run.type === 'link') return linkLabel(run.link);
       if (run.type === 'query') return [run.query.prefix, '…', run.query.suffix].filter(Boolean).join(' ');
       const rhythm = run.tag.rhythm ? ` ↻ ${run.tag.rhythm.every}${run.tag.rhythm.unit}` : '';

@@ -131,7 +131,8 @@ pub struct NoteSource<'a> {
 }
 
 pub fn next_change_time(now: u64, latest_note_modified: u64) -> u64 {
-    now.max(latest_note_modified.saturating_add(1)).min(9_007_199_254_740_991)
+    now.max(latest_note_modified.saturating_add(1))
+        .min(9_007_199_254_740_991)
 }
 
 #[derive(Debug)]
@@ -222,10 +223,14 @@ fn format_declaration(marker: char, name: &str, value: &str, numeric: bool) -> O
         value.to_owned()
     } else {
         // Protect note markup inside the JSON string while preserving its decoded value.
-        serde_json::to_string(value).ok()?.chars().map(|ch| match ch {
-            '*' | '~' | '@' | '[' | ']' | '`' => format!("\\u{:04x}", ch as u32),
-            _ => ch.to_string(),
-        }).collect()
+        serde_json::to_string(value)
+            .ok()?
+            .chars()
+            .map(|ch| match ch {
+                '*' | '~' | '@' | '[' | ']' | '`' => format!("\\u{:04x}", ch as u32),
+                _ => ch.to_string(),
+            })
+            .collect()
     };
     Some(format!("{marker}{name} = {literal}"))
 }
@@ -234,10 +239,17 @@ pub fn may_contain_syntax(text: &str) -> bool {
     text.contains(['$', '@'])
 }
 
-pub fn insertion_spacing(before: Option<char>, after: Option<char>) -> (&'static str, &'static str) {
-    let leading = before.is_some_and(|ch| name_char(ch) || matches!(ch, '$' | '@' | '\\' | ':' | ';' | ','));
+pub fn insertion_spacing(
+    before: Option<char>,
+    after: Option<char>,
+) -> (&'static str, &'static str) {
+    let leading =
+        before.is_some_and(|ch| name_char(ch) || matches!(ch, '$' | '@' | '\\' | ':' | ';' | ','));
     let trailing = after.is_some_and(|ch| name_char(ch) || matches!(ch, '$' | '@'));
-    (if leading { " " } else { "" }, if trailing { " " } else { "" })
+    (
+        if leading { " " } else { "" },
+        if trailing { " " } else { "" },
+    )
 }
 
 fn name(s: &str, marker: char) -> Option<(&str, usize)> {
@@ -387,21 +399,29 @@ impl<'a> Parsed<'a> {
             }
         }
         let source = self.source();
-        let occurrences = if self.is_reference() || (self.target.is_some() && references.len() == 1) {
+        let occurrences = if self.is_reference() || (self.target.is_some() && references.len() == 1)
+        {
             Vec::new()
         } else {
             let mut cursor = 0;
             let mut column = 0;
-            references.into_iter().map(|name| {
-                // The parser borrows every identifier from this expression's source.
-                let start = name.as_ptr() as usize - source.as_ptr() as usize - 1;
-                let end = start + 1 + name.len();
-                column += source[cursor..start].encode_utf16().count();
-                let start = column;
-                column += 1 + name.encode_utf16().count();
-                cursor = end;
-                Occurrence { start, end: column, name: name.into() }
-            }).collect()
+            references
+                .into_iter()
+                .map(|name| {
+                    // The parser borrows every identifier from this expression's source.
+                    let start = name.as_ptr() as usize - source.as_ptr() as usize - 1;
+                    let end = start + 1 + name.len();
+                    column += source[cursor..start].encode_utf16().count();
+                    let start = column;
+                    column += 1 + name.encode_utf16().count();
+                    cursor = end;
+                    Occurrence {
+                        start,
+                        end: column,
+                        name: name.into(),
+                    }
+                })
+                .collect()
         };
         Chip {
             start: self.start_utf16,
@@ -483,7 +503,10 @@ fn parse_line(raw: &str, line: usize, offset: usize) -> impl Iterator<Item = Par
                         continue;
                     };
                     (expr, raw.len() - rhs.len() + len)
-                } else if ["+=", "-=", "*=", "/="].iter().any(|sign| tail.starts_with(sign)) {
+                } else if ["+=", "-=", "*=", "/="]
+                    .iter()
+                    .any(|sign| tail.starts_with(sign))
+                {
                     continue;
                 } else {
                     (Expr::Literal(Value::Number(0.)), cursor)
@@ -546,9 +569,10 @@ fn declaration_clock<'a>(
     // Older notes only stored timestamps for dollar assignments.
     let legacy_times = !times.is_empty()
         && body.contains('@')
-        && times.len() == parse(body)
-            .filter(|p| p.target.is_some() && p.source().starts_with('$'))
-            .count();
+        && times.len()
+            == parse(body)
+                .filter(|p| p.target.is_some() && p.source().starts_with('$'))
+                .count();
     let mut times = times.iter();
     move |parsed| {
         if legacy_times && parsed.source().starts_with('@') {
@@ -691,7 +715,9 @@ pub fn evaluate(sources: &[NoteSource<'_>]) -> NotebookVariables {
     for (id, p, conflict) in reads {
         let evaluated = match p.target {
             // Conflict copies can show the shared value but do not participate in replay.
-            Some((name, _)) if conflict => result.values.get(name).cloned().ok_or(Problem::Undefined),
+            Some((name, _)) if conflict => {
+                result.values.get(name).cloned().ok_or(Problem::Undefined)
+            }
             _ => p.expr.evaluate(&result.values),
         };
         let chip = p.chip(evaluated);
@@ -798,7 +824,10 @@ impl Chip {
                 }
                 chars.peek().map_or(self.source.len(), |(i, _)| *i)
             };
-            (byte_offset(occurrence.start)..byte_offset(occurrence.end), occurrence.name.as_str())
+            (
+                byte_offset(occurrence.start)..byte_offset(occurrence.end),
+                occurrence.name.as_str(),
+            )
         })
     }
 
@@ -882,11 +911,19 @@ mod tests {
         let number_source = declaration("budżet", "-120,50", true).unwrap();
         let body = format!("{text_source}\n{number_source}\n$budżet = +88\nSaldo: $budżet.");
         let view = evaluate(&[NoteSource {
-            id: "n", title: "", body: &body, modified: 40, times: &[], conflict: false,
+            id: "n",
+            title: "",
+            body: &body,
+            modified: 40,
+            times: &[],
+            conflict: false,
         }]);
         assert_eq!(view.values["status_1"], Value::Text(text.into()));
         assert_eq!(view.values["budżet"], Value::Number(88.));
-        assert_eq!(view.history["budżet"][1].previous, Some(Value::Number(-120.5)));
+        assert_eq!(
+            view.history["budżet"][1].previous,
+            Some(Value::Number(-120.5))
+        );
         assert_eq!(view.notes["n"][&3][0].value, Some(Value::Number(88.)));
         for invalid in ["", "12 zł", "1 + 2", "1,2.3", "1e10", "--4"] {
             assert!(declaration("budżet", invalid, true).is_none());
@@ -964,19 +1001,36 @@ mod tests {
     fn compound_assignments_expose_their_operand_for_the_chip() {
         let body = "$cecylia = 0\n$cecylia += 111\n$cecylia -= 11\n$cecylia *= 2\n$cecylia /= 5\n$x = 2\n$cecylia += $x * 3";
         let view = evaluate(&[NoteSource {
-            id: "n", title: "", body, modified: 40, times: &[], conflict: false,
+            id: "n",
+            title: "",
+            body,
+            modified: 40,
+            times: &[],
+            conflict: false,
         }]);
         let chip = &view.notes["n"][&1][0];
         assert_eq!(chip.operation, Some(Operation::Add));
         assert_eq!(chip.operand, Some(Value::Number(111.)));
         assert_eq!(chip.operation_label().as_deref(), Some("+111"));
         assert_eq!(chip.label(), "111");
-        assert_eq!(view.notes["n"][&2][0].operation_label().as_deref(), Some("−11"));
-        assert_eq!(view.notes["n"][&3][0].operation_label().as_deref(), Some("×2"));
-        assert_eq!(view.notes["n"][&4][0].operation_label().as_deref(), Some("÷5"));
+        assert_eq!(
+            view.notes["n"][&2][0].operation_label().as_deref(),
+            Some("−11")
+        );
+        assert_eq!(
+            view.notes["n"][&3][0].operation_label().as_deref(),
+            Some("×2")
+        );
+        assert_eq!(
+            view.notes["n"][&4][0].operation_label().as_deref(),
+            Some("÷5")
+        );
         assert_eq!(view.notes["n"][&0][0].operation_label(), None);
         assert_eq!(view.notes["n"][&6][0].operand, Some(Value::Number(6.)));
-        assert_eq!(view.notes["n"][&6][0].operation_label().as_deref(), Some("+6"));
+        assert_eq!(
+            view.notes["n"][&6][0].operation_label().as_deref(),
+            Some("+6")
+        );
         assert_eq!(view.values["cecylia"], Value::Number(46.));
     }
 
@@ -999,7 +1053,12 @@ mod tests {
             "$wcześniej = 4\n$ż += 4",
         );
         let view = evaluate(&[NoteSource {
-            id: "n", title: "", body, modified: 8, times: &[2, 3, 1, 6], conflict: false,
+            id: "n",
+            title: "",
+            body,
+            modified: 8,
+            times: &[2, 3, 1, 6],
+            conflict: false,
         }]);
         assert_eq!(view.notes["n"][&0][0].display_name(), "ż");
         assert_eq!(view.notes["n"][&0][0].value, Some(Value::Number(12.)));

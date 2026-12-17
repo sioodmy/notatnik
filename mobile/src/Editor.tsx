@@ -1,8 +1,11 @@
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { Canvas, editableScene } from './Canvas';
 import { Kanban } from './Kanban';
+import { StashWidget } from './Stash';
+import { readStash, stashAttachmentIds, type Stash } from './stashData';
 import { canvasIds, readBoard, type Board } from './kanbanData';
 import { Buffer } from 'buffer';
+import { FormulaSheet } from './InlineFormula';
 import { QueryPicker } from './QueryPicker';
 import { querySizes, type TableQuery } from './tableQuery';
 import { FormEditor, NoteForm, type SubmitResponse } from './NoteForm';
@@ -121,6 +124,7 @@ type Tool =
   | { type: 'canvas'; target?: BlockTarget; card?: string; media?: Media; scene: NonNullable<ReturnType<typeof editableScene>> }
   | { type: 'emoji' }
   | { type: 'query'; target: BlockTarget; query?: TableQuery }
+  | { type: 'formula'; target: BlockTarget; source?: string }
   | { type: 'variable'; names: string[] }
   | { type: 'variablePicker'; target?: BlockTarget; resumeEditing: boolean };
 
@@ -168,10 +172,13 @@ type BlockRowProps = {
   onOpenTable: (id: string) => void;
   onEditForm: (id: string) => void;
   onQuery?: (target: BlockTarget, query: TableQuery) => void;
+  onFormula?: (target: BlockTarget, source: string) => void;
   formSources?: TableSource[];
   submitResponse?: SubmitResponse;
   onEditTable: (id: string, edit: TableEdit) => void;
   onChangeTable: (id: string, ...args: Parameters<TableChange>) => boolean;
+  onChangeStash: (id: string, apply: (stash: Stash) => Stash) => boolean;
+  stashAttachments?: Media[];
   onCanvas: (media: Media) => void;
   onRemoveMedia?: (media: Media) => void;
   onConvertAudioToText?: (media: Media, plain?: boolean) => void;
@@ -222,9 +229,12 @@ const BlockRow = memo(function BlockRow({
   onEditForm,
   formSources,
   onQuery,
+  onFormula,
   submitResponse,
   onEditTable,
   onChangeTable,
+  onChangeStash,
+  stashAttachments,
   onCanvas,
   onRemoveMedia,
   onConvertAudioToText,
@@ -281,7 +291,10 @@ const BlockRow = memo(function BlockRow({
           open={() => onOpenTable(media.id)}
           edit={readOnly ? undefined : edit => onEditTable(media.id, edit)}
           update={readOnly ? undefined : (apply, title) => onChangeTable(media.id, apply, title)}
-          remove={readOnly || !onRemoveMedia ? undefined : () => onRemoveMedia(media)} /> : <MediaBlock
+          remove={readOnly || !onRemoveMedia ? undefined : () => onRemoveMedia(media)} /> : media.kind === 'stash' ? <StashWidget
+          media={media} attachments={stashAttachments ?? []}
+          initiallyOpen={!original?.media.some(item => item.id === media.id)}
+          update={readOnly ? undefined : apply => onChangeStash(media.id, apply)} /> : <MediaBlock
           block={media}
           showStory={media.kind === 'sheet' ? () => onCanvas(media) : showStory}
           onBoard={() => onBoard(media)}
@@ -295,7 +308,9 @@ const BlockRow = memo(function BlockRow({
             {media.kind === 'album' && onEditAlbum && <Action icon="pencil-outline"
               label={t('Edytuj album', 'Edit album')} onPress={() => onEditAlbum(media)} color={c.dim} size={19} />}
             {onRemoveMedia && (
-              <Action icon="trash-outline" label={routine ? t('Usuń rutynę', 'Remove routine') : t('Usuń załącznik', 'Remove attachment')} onPress={() => onRemoveMedia(media)} color={c.dim} />
+              <Action icon="trash-outline" label={routine ? t('Usuń rutynę', 'Remove routine')
+                : media.kind === 'stash' ? t('Usuń Stash', 'Remove Stash') : t('Usuń załącznik', 'Remove attachment')}
+                onPress={() => onRemoveMedia(media)} color={c.dim} />
             )}
           </View>
         )}
@@ -305,7 +320,7 @@ const BlockRow = memo(function BlockRow({
     );
   }
 
-  if (readOnly || (!focused && (variables?.length || block.runs.some(run => run.type === 'link' || run.type === 'query')))) {
+  if (readOnly || (!focused && (variables?.length || block.runs.some(run => run.type === 'link' || run.type === 'query' || run.type === 'formula')))) {
     return (
       <View
         ref={node => registerRow(block.id, node)}
@@ -314,6 +329,7 @@ const BlockRow = memo(function BlockRow({
         <Paragraph
           line={serializeBlock(block)}
           querySources={formSources}
+          onFormula={onFormula ? (source, selection) => onFormula({ blockId: block.id, selection }, source) : undefined}
           onQuery={onQuery ? (q, selection) => onQuery({ blockId: block.id, selection }, q) : undefined}
           variables={variables}
           variableRawLine={variableRawLine}
@@ -1316,6 +1332,23 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     openBoard(media);
   };
 
+  const addStash = () => {
+    const titles = new Set(latest.current.draft.media.filter(media => media.kind === 'stash').map(media => media.title));
+    let title = 'Stash';
+    for (let i = 2; titles.has(title); i++) title = `Stash ${i}`;
+    insertMediaBlock({ id: randomUUID(), kind: 'stash', title, files: [], text: JSON.stringify({ items: [] }) }, getActiveTarget());
+    endEdit();
+  };
+
+  const changeStash = useCallback((id: string, apply: (stash: Stash) => Stash) => {
+    if (readOnly) return false;
+    const current = latest.current.draft.media;
+    const media = current.find(item => item.id === id && item.kind === 'stash');
+    if (!media) return false;
+    patch({ media: current.map(item => item === media ? { ...media, text: JSON.stringify(apply(readStash(media))) } : item) });
+    return true;
+  }, [patch, readOnly]);
+
   const addForm = () => {
     const id = randomUUID();
     insertMediaBlock({ id, kind: 'form', title: t('Formularz', 'Form'), files: [], text: JSON.stringify(newForm()) }, getActiveTarget());
@@ -1632,7 +1665,9 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const title = media.kind === 'routine' ? t('Usunąć rutynę wraz z historią?', 'Delete routine and its history?')
       : media.kind === 'flashcards' ? t('Usunąć zestaw fiszek?', 'Delete flashcard deck?')
       : media.kind === 'form' ? t('Usunąć formularz?', 'Delete form?')
-      : media.kind === 'table' ? t('Usunąć tabelę?', 'Delete table?') : t('Usunąć załącznik?', 'Delete attachment?');
+      : media.kind === 'table' ? t('Usunąć tabelę?', 'Delete table?')
+      : media.kind === 'stash' ? t('Usunąć Stash wraz z szybkimi notatkami?', 'Delete Stash and its quick notes?')
+      : t('Usunąć załącznik?', 'Delete attachment?');
     Alert.alert(title, media.title || undefined, [
       { text: t('Anuluj', 'Cancel'), style: 'cancel' },
       {
@@ -1643,7 +1678,16 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
           const nextBlocks = blocksRef.current.filter(
             b => !(b.type === 'media' && b.mediaId === media.id),
           );
-          commitBlocks(nextBlocks, latest.current.draft.media.filter(m => m.id !== media.id));
+          const current = latest.current.draft.media;
+          const removed = new Set(stashAttachmentIds(current.find(item => item.id === media.id) ?? media));
+          for (const block of nextBlocks) {
+            if (block.type === 'media') removed.delete(block.mediaId);
+          }
+          const retained = current.filter(item => item.id !== media.id);
+          if (removed.size) {
+            for (const id of retained.flatMap(stashAttachmentIds)) removed.delete(id);
+          }
+          commitBlocks(nextBlocks, retained.filter(item => !removed.has(item.id)));
         },
       },
     ]);
@@ -1803,6 +1847,22 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     endEdit();
   };
 
+  const editFormula = useCallback((target: BlockTarget, source: string) => openTool({ type: 'formula', target, source }), [openTool]);
+  const applyFormula = (source: string) => {
+    if (tool?.type !== 'formula' || readOnly) return;
+    const { blockId, selection } = tool.target;
+    const block = blocksRef.current.find(b => b.id === blockId);
+    if (block?.type !== 'text') return;
+    if (tool.source !== undefined && !projectBlock(block.runs, language).spans.some(span =>
+      span.type === 'formula' && span.start === selection.start && span.end === selection.end && span.text === tool.source)) return;
+    const [left] = splitRunsAt(block.runs, selection.start, language);
+    const [, right] = splitRunsAt(block.runs, selection.end, language);
+    const runs = normalizeRuns([...left, { type: 'formula', text: source }, ...right]);
+    commitBlocks(blocksRef.current.map(b => b === block ? { ...block, runs } : b));
+    bumpSyncGen(blockId);
+    closeTool();
+  };
+
   const chooseVariable = () => {
     const target = blocksRef.current.some(block => block.type === 'text') ? getActiveTarget() : undefined;
     openTool({ type: 'variablePicker', target, resumeEditing: editing && !!focusedBlockIdRef.current });
@@ -1955,7 +2015,9 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
             ['calendar-clear-outline', t('Data', 'Date'), chooseDate],
             ['pencil-outline', 'Canvas', () => openCanvas()],
             ['grid-outline', 'Kanban', addBoard],
+            ['file-tray-outline', 'Stash', addStash],
             ['list-outline', t('Tabela', 'Table'), addTable],
+            ['calculator-outline', t('Wzór', 'Formula'), () => openTool({ type: 'formula', target: getActiveTarget() })],
             ['calculator-outline', t('Dane z tabeli', 'Table data'), () => openTool({ type: 'query', target: getActiveTarget() })],
             ['clipboard-outline', t('Formularz', 'Form'), addForm],
             ['layers-outline', t('Fiszki', 'Flashcards'), addDeck],
@@ -2214,10 +2276,13 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
                     onOpenTable={openTable}
                     onEditForm={editForm}
                     formSources={media?.kind === 'form' || (item.type === 'text' && item.runs.some(r => r.type === 'query')) ? formSources : undefined}
+                    onFormula={readOnly ? undefined : editFormula}
                     onQuery={readOnly ? undefined : editQuery}
                     submitResponse={media?.kind === 'form' ? submitResponse : undefined}
                     onEditTable={editTable}
                     onChangeTable={changeTable}
+                    onChangeStash={changeStash}
+                    stashAttachments={media?.kind === 'stash' ? draft.media : undefined}
                     onCanvas={openCanvas}
                     onRemoveMedia={removeMedia}
                     onConvertAudioToText={handleConvertAudioToText}
@@ -2413,6 +2478,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       {book.readOnly && <Txt muted style={{ textAlign: 'center', padding: 12 }}>{t('Tylko odczyt', 'Read only')}</Txt>}
       {linkTarget && <Search data={{ books: [book], notes }} book={book}
         destinations={{ draft, pick: pickLink }} close={closeLinkSearch} />}
+      {tool?.type === 'formula' && <FormulaSheet initial={tool.source} apply={applyFormula} close={closeTool} />}
       {tool?.type === 'query' && <QueryPicker sources={formSources} initial={tool.query} apply={applyQuery} close={closeTool} />}
       {tool?.type === 'variablePicker' && <VariablePicker book={book.name} values={variableView?.values} insert={applyPickedVariable} close={closeVariablePicker} />}
       {tool?.type === 'variable' && <VariableHistory view={variableView} names={tool.names} jump={jumpVariable} close={closeTool} />}

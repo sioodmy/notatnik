@@ -31,7 +31,7 @@ export type Book = {
 export type Attachment = { mime: string; data: string; preview?: string; page?: number };
 export type Media = {
   id: string;
-  kind: 'album' | 'audio' | 'sheet' | 'pdf' | 'transcript' | 'kanban' | 'table' | 'flashcards' | 'routine' | 'form';
+  kind: 'album' | 'audio' | 'sheet' | 'pdf' | 'transcript' | 'kanban' | 'table' | 'flashcards' | 'routine' | 'form' | 'stash';
   title: string;
   files: Attachment[];
   peaks?: number[];
@@ -84,7 +84,7 @@ export type Command =
   | { op: 'submitTableForm'; bookId: string; sourceNoteId?: string; targetNoteId: string; form: TableForm; row: TableRow }
   | { op: 'deleteRoutine'; id: string }
   | { op: 'captureQuickNote'; bookId: string; text: string; audio?: Media }
-  | { op: 'fileQuickNote'; id: string; revision: string; targetId?: string; targetRevision?: string }
+  | { op: 'fileQuickNote'; id: string; revision: string; targetId?: string; targetRevision?: string; stashId?: string }
   | { op: 'import'; json: string }
   | { op: 'createBook'; name: string; color: string }
   | { op: 'renameBook'; name: string; color: string; bookId: string }

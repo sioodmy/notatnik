@@ -11,6 +11,7 @@ pub mod model;
 pub mod ocr;
 pub mod pdf_drawer;
 pub mod tablet;
+mod wolfram;
 
 pub use canvas_view::{CanvasEditor, SheetEvent};
 pub use math_render::HANDWRITING_FONT_BYTES;

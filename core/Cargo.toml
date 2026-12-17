@@ -6,6 +6,11 @@ rust-version = "1.96"
 
 [dependencies]
 anyhow = "1"
+mathtosvg = { git = "https://github.com/sioodmy/mathtosvg", rev = "e673b0d2c240f973d213c49d607a6a885afb66b3" }
+ratex-layout = "0.1.16"
+ratex-parser = "0.1.16"
+ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-types = "0.1.16"
 argon2 = { version = "0.5", features = ["zeroize"] }
 base64 = "0.22"
 blake2 = "0.10"

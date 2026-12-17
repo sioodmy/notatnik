@@ -7,6 +7,7 @@ default-run = "sputnik-desktop"
 
 [dependencies]
 notatnik-core = { path = "../core" }
+mathtosvg = { git = "https://github.com/sioodmy/mathtosvg", rev = "e673b0d2c240f973d213c49d607a6a885afb66b3" }
 anyhow = "1"
 async-channel = "2"
 base64 = "0.22"

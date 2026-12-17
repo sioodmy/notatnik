@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { formulaMarkup } from '../src/formulaMarkup';
 import { expandSnapshot, isLocalAddress, mediaBytes, notesIn, redact, saveCommand, type Note, type Snapshot } from '../src/model';
 import { caret, cleanWhisperTranscript, continueList, format, insert, insertBlock, mediaPattern, polishCountForm, snippet, spans, toggleTask } from '../src/text';
 import {
@@ -13,6 +14,7 @@ import {
   parseDocument,
   parseInlineRuns,
   projectBlock,
+  serializeBlock,
   serializeDocument,
   serializeInlineRuns,
   splitBlockOnEnter,
@@ -360,4 +362,16 @@ test('insertRichTextAt turns pasted date tags into live Date Pills with smart sp
   assert.equal(block.runs.some(r => r.type === 'date' && r.tag.date === '2026-12-15'), true);
   assert.equal(serializeInlineRuns(block.runs), 'Lista: @{2026-12-15} trzeba kupić masło');
   assert.equal(caretOffset, projected.text.length);
+});
+
+test('inline formulas keep the original text and survive editing around them', () => {
+  const expression = 'Sum[2*n^2, {n, 1, 3}] + \\[Alpha]';
+  const first = parseBlockLine(`Pole ${formulaMarkup(expression)} jest stałe.`);
+  assert.equal(first.type, 'text');
+  if (first.type !== 'text') return;
+  const { text, spans } = projectBlock(first.runs, 'pl');
+  const formula = spans.find(span => span.type === 'formula')!;
+  assert.equal(formula.text, expression);
+  const updated = applyVisibleEdit(first, 'To ' + text, 'pl', { start: 0, end: 0 }).block;
+  assert.equal(serializeBlock(updated), `To Pole ${formulaMarkup(expression)} jest stałe.`);
 });

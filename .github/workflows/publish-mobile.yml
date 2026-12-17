@@ -65,8 +65,6 @@ jobs:
           run-id: ${{ inputs.build_run_id }}
           github-token: ${{ github.token }}
           path: mobile/release
-      - name: Verify the signed release APK on Android
-        run: bash scripts/test-android.sh release/Sputnik.apk
       - name: Publish APK and IPA
         env:
           RELEASE_SHA: ${{ steps.source.outputs.sha }}

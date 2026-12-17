@@ -418,7 +418,7 @@ FUNCTIONS = {
     name: getattr(sp, name)
     for name in (
         "sqrt asin acos atan atan2 sinh cosh tanh asinh acosh atanh exp log "
-        "factorial binomial floor ceiling Mod gcd lcm "
+        "factorial binomial floor ceiling Mod gcd lcm Piecewise real_root "
         "simplify expand factor cancel apart together collect trigsimp radsimp "
         "diff integrate limit series summation product "
         "solve linsolve nonlinsolve solveset nsolve dsolve Eq "
@@ -428,6 +428,9 @@ FUNCTIONS = {
 }
 FUNCTIONS.update(
     {
+        "limit_above": lambda f, x, a: sp.limit(f, x, a, dir="+"),
+        "limit_below": lambda f, x, a: sp.limit(f, x, a, dir="-"),
+        "limit_both": lambda f, x, a: sp.limit(f, x, a, dir="+-"),
         "sin": _trig_wrap(sp.sin),
         "cos": _trig_wrap(sp.cos),
         "tan": _trig_wrap(sp.tan),
@@ -1286,6 +1289,12 @@ def expression_from_ast(tree, normalized, scope):
             if isinstance(node.op, ast.Pow) and isinstance(a, sp.MatrixBase) and b == -1:
                 return a.inv()
             return OPS[type(node.op)](a, b)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            compare = {
+                ast.NotEq: sp.Ne, ast.Lt: sp.Lt, ast.LtE: sp.Le, ast.Gt: sp.Gt, ast.GtE: sp.Ge,
+            }.get(type(node.ops[0]))
+            if compare:
+                return compare(read(node.left), read(node.comparators[0]))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
             name = node.func.id
             if name in scope and isinstance(scope[name], tuple) and scope[name][0] == "fn":
@@ -1542,17 +1551,41 @@ def _extract_identifiers(expr_str):
     return set(re.findall(r"\b([A-Za-z_]\w*)\b", expr_str))
 
 
-def calculate(lines):
+def _calculate_wolfram(entry, scope, worksheet_uses_j):
+    fallback = entry.get("fallback")
+    if not isinstance(fallback, str) or len(fallback) > 2048:
+        return None
+    retry_scope = dict(scope)
+    result = calculate([fallback], retry_scope, worksheet_uses_j)[0]
+    if "error" in result:
+        return None
+    scope.update(retry_scope)
+    if isinstance(entry.get("latex"), str):
+        result["inputLatex"] = entry["latex"]
+    return result
+
+
+def calculate(lines, scope=None, worksheet_uses_j=None):
     if len(lines) > 500:
         raise ValueError("Maksymalnie 500 pól obliczeń")
-    scope, results = {}, []
-    worksheet_uses_j = any(isinstance(line, str) and _uses_j(line) for line in lines)
-    for raw_line in lines:
+    scope = {} if scope is None else scope
+    results = []
+    entries = [line if isinstance(line, dict) else {"source": line} for line in lines]
+    if worksheet_uses_j is None:
+        worksheet_uses_j = any(isinstance(e.get("source"), str) and _uses_j(e["source"]) for e in entries)
+    for entry in entries:
+        raw_line = entry.get("source")
         name = None
         try:
             if not isinstance(raw_line, str) or len(raw_line) > 2048:
                 raise ValueError("Za długie wyrażenie")
             line = raw_line.strip()
+            prefer = bool(entry.get("prefer") and line not in scope)
+            if prefer:
+                rendered = _calculate_wolfram(entry, scope, worksheet_uses_j)
+                if rendered is not None:
+                    results.append(rendered)
+                    continue
             imag_unit = "j" if (_uses_j(line) or worksheet_uses_j) else "i"
 
             # 0. Natural `solve ...` / `rozwiąż ...` prefix without parens
@@ -1693,6 +1726,11 @@ def calculate(lines):
             rhs_tex = _ast_to_latex(tree, normalized)
             results.append(_finalize_value(value, rhs_tex, rhs_tex, imag_unit, None, False, scope))
         except Exception as error:
+            if not entry.get("prefer"):
+                rendered = _calculate_wolfram(entry, scope, worksheet_uses_j)
+                if rendered is not None:
+                    results.append(rendered)
+                    continue
             results.append({"error": str(error)[:250]})
             if (
                 name

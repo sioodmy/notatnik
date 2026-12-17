@@ -701,7 +701,8 @@ impl Store {
             }
             Job::DecodeQr(bytes) => return Ok(Reply::ScannedQr(decode_invitation(&bytes)?)),
             Job::SaveDraft(note, base)
-                if !self.snapshot_rows.token.is_null() && !note.media.is_empty()
+                if !self.snapshot_rows.token.is_null()
+                    && !note.media.is_empty()
                     && note.media == base.media =>
             {
                 let mut cmd = note.save_fields();

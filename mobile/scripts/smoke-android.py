@@ -28,8 +28,8 @@ def element(label, **attributes):
     raise SystemExit(f"Timed out waiting for {label!r}")
 
 
-def tap(label):
-    bounds = element(label).attrib["bounds"]
+def tap(label, **attributes):
+    bounds = element(label, **attributes).attrib["bounds"]
     left, top, right, bottom = map(int, re.findall(r"\d+", bounds))
     adb("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
 
@@ -38,11 +38,17 @@ def launch():
     adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
 
 
+def open_notes():
+    tap("Biblioteka", clickable="true")
+    tap("Wszystkie")
+
+
 launch()
+open_notes()
 tap("Nowa notatka")
 element("Gotowe")
-adb("shell", "input", "text", "NativeSmoke")
 element("Ukryj klawiaturę")
+adb("shell", "input", "text", "NativeSmoke")
 tap("Zadanie")
 element("Zadanie", selected="true")
 tap("Ukryj klawiaturę")
@@ -50,4 +56,5 @@ tap("Gotowe")
 element("NativeSmoke")
 adb("shell", "am", "force-stop", PACKAGE)
 launch()
+open_notes()
 element("NativeSmoke")

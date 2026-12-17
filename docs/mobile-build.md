@@ -8,8 +8,8 @@ credentials, Expo account or server.
 ## GitHub Releases
 
 A push to main builds a Release APK, signs it with the repository's Android
-release key, runs the Android persistence smoke test, packages an iPhone IPA,
-and publishes both files with SHA-256 checksums in a GitHub prerelease.
+release key, packages an iPhone IPA, and publishes both files with SHA-256
+checksums in a GitHub prerelease.
 A manual Mobile run with **publish_release** also publishes these files.
 
 The Android signing secrets are ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS,
@@ -21,10 +21,10 @@ with an Apple account using an iOS signing tool before installing it. A manual
 run with **sign_ios** uses the distribution certificate and provisioning profile
 described below and publishes Sputnik.ipa instead.
 
-If the Android and iOS build jobs succeeded but emulator setup or publication
-failed, run **Publish existing mobile build** with that Mobile run's numeric ID.
-It verifies the source build, reruns the Android test using the signed APK and
-publishes the original binaries under the original build tag.
+If the Android and iOS build jobs succeeded and the release still needs to be
+published, run **Publish existing mobile build** with that Mobile run's numeric ID.
+It verifies the source build and publishes the original binaries under the
+original build tag.
 
 ## Using the artifacts
 

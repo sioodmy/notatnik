@@ -351,6 +351,7 @@ impl Content {
             let sheet = m.kind == "sheet";
             let pdf = m.kind == "pdf";
             let kanban = m.kind == "kanban";
+            let stash = m.kind == "stash";
             let table = m.kind == "table";
             let form = m.kind == "form";
             let flashcards = m.kind == "flashcards";
@@ -361,7 +362,14 @@ impl Content {
             );
             ensure!(
                 (pdf || m.pages.is_none())
-                    && (pdf || kanban || table || form || flashcards || routine || m.text.is_none()),
+                    && (pdf
+                        || kanban
+                        || stash
+                        || table
+                        || form
+                        || flashcards
+                        || routine
+                        || m.text.is_none()),
                 "Unexpected document metadata"
             );
             ensure!(
@@ -418,6 +426,12 @@ impl Content {
                         && m.text.as_deref().is_some_and(|text| {
                             serde_json::from_str::<crate::note_widgets::Board>(text).is_ok()
                         }))
+                    || (stash
+                        && m.files.is_empty()
+                        && m.text
+                            .as_deref()
+                            .and_then(crate::note_widgets::Stash::parse)
+                            .is_some())
                     || (table
                         && m.files.is_empty()
                         && m.text
@@ -427,10 +441,15 @@ impl Content {
                     || (form
                         && m.files.is_empty()
                         && crate::note_table::valid_label(&m.title)
-                        && m.text.as_deref().and_then(crate::note_table::Form::parse).is_some())
+                        && m.text
+                            .as_deref()
+                            .and_then(crate::note_table::Form::parse)
+                            .is_some())
                     || (routine
                         && m.files.is_empty()
-                        && m.text.as_deref().and_then(crate::routines::Routine::parse)
+                        && m.text
+                            .as_deref()
+                            .and_then(crate::routines::Routine::parse)
                             .is_some_and(|routine| routine.title == m.title))
                     || (flashcards
                         && m.files.is_empty()
@@ -574,7 +593,8 @@ impl Entry {
     }
     pub fn write(id: Id, content: Arc<Content>, key: Option<&Secret>) -> Result<Self> {
         let revision = Id::new_v4();
-        let modified = crate::archive::now().max(content.variable_times.iter().copied().max().unwrap_or(0));
+        let modified =
+            crate::archive::now().max(content.variable_times.iter().copied().max().unwrap_or(0));
         let value = if let Some(key) = key {
             let media_bytes = content.validate()?;
             let json = Zeroizing::new(serde_json::to_vec(&content)?);

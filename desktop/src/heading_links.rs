@@ -28,6 +28,7 @@ fn headings(body: &str, note_id: &str, note_title: &str) -> Vec<HeadingChoice> {
             .map(|run| match run {
                 Run::Text { text, .. } => text,
                 Run::Query(q) => q.label("…", "pl"),
+                Run::Formula(source) => source,
                 Run::Link(link) => link.label(),
                 Run::Date(tag) => tag.to_markdown(),
             })

@@ -5,19 +5,20 @@ mod crypto;
 pub mod dates_nlp;
 pub mod feed;
 pub mod flashcards;
+pub mod inline_math;
+mod inbox;
 mod model;
 pub mod note_links;
 pub mod note_table;
-pub mod table_query;
 pub mod note_widgets;
-pub mod social_preview;
 pub mod pdf;
 pub mod queries;
 mod reconcile;
 pub mod routines;
-mod inbox;
+pub mod social_preview;
 mod storage;
 mod sync;
+pub mod table_query;
 #[cfg(test)]
 mod tests;
 pub mod themes;
@@ -47,11 +48,16 @@ pub fn is_pairing_invitation(code: &str) -> bool {
 
 /// Replaces a recording's media marker with editable transcript paragraphs.
 /// Older notes can have attachments without a marker, so append in that case.
-pub fn replace_audio_with_transcript(body: &str, media_id: &str, transcript: &str) -> Option<String> {
+pub fn replace_audio_with_transcript(
+    body: &str,
+    media_id: &str,
+    transcript: &str,
+) -> Option<String> {
     use grep_matcher::Matcher;
-    static TIMESTAMP: std::sync::LazyLock<grep_regex::RegexMatcher> = std::sync::LazyLock::new(|| {
-        grep_regex::RegexMatcher::new(r"^\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]\s*").unwrap()
-    });
+    static TIMESTAMP: std::sync::LazyLock<grep_regex::RegexMatcher> =
+        std::sync::LazyLock::new(|| {
+            grep_regex::RegexMatcher::new(r"^\[[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?\]\s*").unwrap()
+        });
     let paragraphs: Vec<_> = transcript
         .lines()
         .map(str::trim)
@@ -159,7 +165,9 @@ enum Command {
         day: chrono::NaiveDate,
         checked: bool,
     },
-    DeleteRoutine { id: Id },
+    DeleteRoutine {
+        id: Id,
+    },
     CaptureQuickNote {
         book_id: Id,
         text: String,
@@ -170,8 +178,11 @@ enum Command {
         revision: Id,
         target_id: Option<Id>,
         target_revision: Option<Id>,
+        stash_id: Option<String>,
     },
-    Upcoming { day: chrono::NaiveDate },
+    Upcoming {
+        day: chrono::NaiveDate,
+    },
     Move {
         id: Id,
         direction: i8,
@@ -363,7 +374,13 @@ pub struct Engine {
 }
 
 fn variable_clock(book: &Book) -> u64 {
-    let last = book.data.notes.iter().map(|note| note.modified).max().unwrap_or(0);
+    let last = book
+        .data
+        .notes
+        .iter()
+        .map(|note| note.modified)
+        .max()
+        .unwrap_or(0);
     variables::next_change_time(archive::now(), last)
 }
 
@@ -433,7 +450,11 @@ fn sweep_expired_audio(
                     title: current.title.clone(),
                     emoji: current.emoji.clone(),
                     body: current.body.clone(),
-                    variable_times: variables::retime(&current.body, &[(&current.body, &current.variable_times, entry.modified)], entry.modified),
+                    variable_times: variables::retime(
+                        &current.body,
+                        &[(&current.body, &current.variable_times, entry.modified)],
+                        entry.modified,
+                    ),
                     media: updated_media,
                 });
                 let mut updated = Entry::write(entry.id, updated_content, key.filter(|_| private))?;
@@ -583,8 +604,15 @@ impl Engine {
         self.indexed_library = Arc::downgrade(library);
         Ok(())
     }
-    fn calendar_notes<'a>(&'a self, library: &'a Library) -> impl Iterator<Item = (Id, &'a Indexed)> {
-        library.books.iter().flat_map(|b| &b.data.notes).filter(|n| !n.inbox)
+    fn calendar_notes<'a>(
+        &'a self,
+        library: &'a Library,
+    ) -> impl Iterator<Item = (Id, &'a Indexed)> {
+        library
+            .books
+            .iter()
+            .flat_map(|b| &b.data.notes)
+            .filter(|n| !n.inbox)
             .filter_map(|n| Some((n.id, self.index.get(&n.id)?)))
     }
 
@@ -761,6 +789,16 @@ impl Engine {
     }
 
     pub fn execute(&mut self, command: Value) -> Result<Value> {
+        if command["op"] == "renderInlineMath" {
+            let source = command["source"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Missing formula"))?;
+            let color = command["color"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0);
+            return Ok(serde_json::to_value(inline_math::render(source, color))?);
+        }
         ensure!(
             command["op"] != "saveNote" || command["subnote"].is_null(),
             "Subnote creation is no longer supported"
@@ -791,17 +829,32 @@ impl Engine {
                 }
                 return self.snapshot(&next, None, base, None);
             }
-            PreviewVariables { book_id, id, title, body } => {
-                ensure!(body.len() <= 1024 * 1024 && title.len() <= 4096, "Note text is too long");
+            PreviewVariables {
+                book_id,
+                id,
+                title,
+                body,
+            } => {
+                ensure!(
+                    body.len() <= 1024 * 1024 && title.len() <= 4096,
+                    "Note text is too long"
+                );
                 self.refresh(&next)?;
-                let book = next.books.iter().find(|b| b.id == book_id).context("Notebook not found")?;
+                let book = next
+                    .books
+                    .iter()
+                    .find(|b| b.id == book_id)
+                    .context("Notebook not found")?;
                 if let Some(id) = id {
                     ensure!(
-                        book.data.notes.iter().any(|entry| entry.id == id) && self.index.contains_key(&id),
+                        book.data.notes.iter().any(|entry| entry.id == id)
+                            && self.index.contains_key(&id),
                         "Note unavailable"
                     );
                 }
-                return Ok(serde_json::to_value(self.book_variables(book, Some((id, &title, &body))))?);
+                return Ok(serde_json::to_value(
+                    self.book_variables(book, Some((id, &title, &body))),
+                )?);
             }
             Addresses => return Ok(json!(transport::addresses()?)),
             TouchMedia { media_id, note_id } => {
@@ -829,7 +882,11 @@ impl Engine {
                 }
                 return Ok(Value::Null);
             }
-            Search { query, book_id, link_draft } => {
+            Search {
+                query,
+                book_id,
+                link_draft,
+            } => {
                 ensure!(query.len() <= 2048, "Query too long");
                 self.refresh(&next)?;
                 let draft = if let Some(draft) = link_draft {
@@ -842,13 +899,19 @@ impl Engine {
                         draft.body.len() <= 1024 * 1024 && draft.title.len() <= 4096,
                         "Note text is too long"
                     );
-                    Some((draft.id.unwrap_or(Id::nil()), Indexed::new(Id::nil(), Arc::new(Content {
-                        title: draft.title,
-                        body: draft.body,
-                        emoji: String::new(),
-                        variable_times: vec![],
-                        media: vec![],
-                    }))))
+                    Some((
+                        draft.id.unwrap_or(Id::nil()),
+                        Indexed::new(
+                            Id::nil(),
+                            Arc::new(Content {
+                                title: draft.title,
+                                body: draft.body,
+                                emoji: String::new(),
+                                variable_times: vec![],
+                                media: vec![],
+                            }),
+                        ),
+                    ))
                 } else {
                     None
                 };
@@ -870,60 +933,145 @@ impl Engine {
                 self.refresh(&next)?;
                 return queries::upcoming(self.calendar_notes(&next), day);
             }
-            CaptureQuickNote { book_id, text, audio } => {
+            CaptureQuickNote {
+                book_id,
+                text,
+                audio,
+            } => {
                 let library = Arc::make_mut(&mut next);
                 let english = library.settings.language == "en";
                 let b = library.book_mut(book_id)?;
                 created = Some(inbox::capture(b, text, audio, english)?);
                 library.quick_book = Some(book_id);
             }
-            FileQuickNote { id, revision, target_id, target_revision } => {
-                ensure!(target_id.is_some() == target_revision.is_some(), "Missing target revision");
+            FileQuickNote {
+                id,
+                revision,
+                target_id,
+                target_revision,
+                stash_id,
+            } => {
+                ensure!(
+                    target_id.is_some() == target_revision.is_some(),
+                    "Missing target revision"
+                );
+                ensure!(
+                    stash_id.is_none() || target_id.is_some(),
+                    "Missing target note"
+                );
                 let (book, index) = Arc::make_mut(&mut next).locate(id)?;
                 let key = self.keys.get(&book.id);
-                created = Some(inbox::file(book, index, revision, target_id.zip(target_revision), key)?);
+                created = Some(inbox::file(
+                    book,
+                    index,
+                    revision,
+                    target_id.zip(target_revision),
+                    stash_id.as_deref(),
+                    key,
+                )?);
             }
-            SaveRoutine { id, title, items, day } => {
-                routines::edit(&mut Arc::make_mut(&mut next).routines, id, title, items, day)?;
+            SaveRoutine {
+                id,
+                title,
+                items,
+                day,
+            } => {
+                routines::edit(
+                    &mut Arc::make_mut(&mut next).routines,
+                    id,
+                    title,
+                    items,
+                    day,
+                )?;
             }
-            PreviewRoutine { routine, title, items, day } => {
-                return Ok(serde_json::to_value(routines::Routine::edited(routine, title, items, day)?)?);
+            PreviewRoutine {
+                routine,
+                title,
+                items,
+                day,
+            } => {
+                return Ok(serde_json::to_value(routines::Routine::edited(
+                    routine, title, items, day,
+                )?)?);
             }
-            SubmitTableForm { book_id, source_note_id, target_note_id, form, row } => {
+            SubmitTableForm {
+                book_id,
+                source_note_id,
+                target_note_id,
+                form,
+                row,
+            } => {
                 let table_id = form.table.as_deref().context("Connect a table first")?;
                 let book = Arc::make_mut(&mut next).book_mut(book_id)?;
                 book.writable()?;
                 let key = self.keys.get(&book_id);
                 let source_hidden = if let Some(source) = source_note_id {
-                    book.data.notes.iter().find(|entry| entry.id == source && !entry.inbox)
-                        .context("Form note unavailable")?.hidden()
+                    book.data
+                        .notes
+                        .iter()
+                        .find(|entry| entry.id == source && !entry.inbox)
+                        .context("Form note unavailable")?
+                        .hidden()
                 } else {
                     false
                 };
-                let entry = book.data.notes.iter_mut().find(|entry| {
-                    entry.id == target_note_id && !entry.inbox && entry.conflict_of.is_none()
-                }).context("Table note unavailable")?;
-                ensure!(source_hidden == entry.hidden(), "Form and table must have the same privacy");
+                let entry = book
+                    .data
+                    .notes
+                    .iter_mut()
+                    .find(|entry| {
+                        entry.id == target_note_id && !entry.inbox && entry.conflict_of.is_none()
+                    })
+                    .context("Table note unavailable")?;
+                ensure!(
+                    source_hidden == entry.hidden(),
+                    "Form and table must have the same privacy"
+                );
                 let mut content = entry.read(key)?.context("Unlock the notebook first")?;
                 let content_mut = Arc::make_mut(&mut content);
-                ensure!(routines::is_placed(&content_mut.body, table_id), "Table is no longer in the note");
-                let media = content_mut.media.iter_mut().find(|media| media.id == table_id && media.kind == "table")
+                ensure!(
+                    routines::is_placed(&content_mut.body, table_id),
+                    "Table is no longer in the note"
+                );
+                let media = content_mut
+                    .media
+                    .iter_mut()
+                    .find(|media| media.id == table_id && media.kind == "table")
                     .context("Table widget not found")?;
-                let mut table = media.text.as_deref().and_then(note_table::Table::parse).context("Table unavailable")?;
+                let mut table = media
+                    .text
+                    .as_deref()
+                    .and_then(note_table::Table::parse)
+                    .context("Table unavailable")?;
                 let count = table.rows.len();
                 table.append_response(&form, row)?;
                 if count != table.rows.len() {
                     media.text = Some(serde_json::to_string(&table)?.into());
-                    let edit = (!entry.hidden()).then(|| (entry.revision, reconcile::EditSpan::between(&content.body, &content.body)));
-                    let mut updated = Entry::write(target_note_id, content, key.filter(|_| entry.hidden()))?;
+                    let edit = (!entry.hidden()).then(|| {
+                        (
+                            entry.revision,
+                            reconcile::EditSpan::between(&content.body, &content.body),
+                        )
+                    });
+                    let mut updated =
+                        Entry::write(target_note_id, content, key.filter(|_| entry.hidden()))?;
                     updated.edit = edit;
                     *entry = updated;
                 }
             }
-            CheckRoutine { id, note_id, media_id, item_id, day, checked } => {
+            CheckRoutine {
+                id,
+                note_id,
+                media_id,
+                item_id,
+                day,
+                checked,
+            } => {
                 let library = Arc::make_mut(&mut next);
                 match (note_id, media_id) {
-                    (None, None) => routines::set_check(&mut library.routines, id, item_id, day, checked)?,
+                    (None, None) => {
+                        routines::set_check(&mut library.routines, id, item_id, day, checked)?
+                    }
                     (Some(note_id), Some(media_id)) => {
                         let (book, index) = library.locate(note_id)?;
                         book.writable()?;
@@ -932,14 +1080,25 @@ impl Engine {
                         let key = self.keys.get(&book.id);
                         let mut content = entry.read(key)?.context("Unlock the notebook first")?;
                         let content_mut = Arc::make_mut(&mut content);
-                        ensure!(routines::is_placed(&content_mut.body, &media_id), "Routine is no longer in the note");
-                        let media = content_mut.media.iter_mut().find(|media| media.id == media_id && media.kind == "routine")
+                        ensure!(
+                            routines::is_placed(&content_mut.body, &media_id),
+                            "Routine is no longer in the note"
+                        );
+                        let media = content_mut
+                            .media
+                            .iter_mut()
+                            .find(|media| media.id == media_id && media.kind == "routine")
                             .context("Routine widget not found")?;
-                        let mut routine = media.text.as_deref().and_then(routines::Routine::parse)
-                            .filter(|routine| routine.id == id).context("Routine changed")?;
+                        let mut routine = media
+                            .text
+                            .as_deref()
+                            .and_then(routines::Routine::parse)
+                            .filter(|routine| routine.id == id)
+                            .context("Routine changed")?;
                         routine.set_checked(item_id, day, checked)?;
                         media.text = Some(serde_json::to_string(&routine)?.into());
-                        let mut updated = Entry::write(note_id, content, key.filter(|_| entry.hidden()))?;
+                        let mut updated =
+                            Entry::write(note_id, content, key.filter(|_| entry.hidden()))?;
                         updated.conflict_of = entry.conflict_of;
                         *entry = updated;
                     }
@@ -1013,7 +1172,13 @@ impl Engine {
                     }
                 }
                 let now = variable_clock(b);
-                let mut content = Content { title, emoji, body, media, variable_times: Vec::new() };
+                let mut content = Content {
+                    title,
+                    emoji,
+                    body,
+                    media,
+                    variable_times: Vec::new(),
+                };
                 if let Some(id) = id {
                     let entry = b
                         .data
@@ -1027,7 +1192,9 @@ impl Engine {
                     ensure!(!private || key.is_some(), "Unlock the notebook first");
                     let current = entry.read(key)?.context("Unlock the notebook first")?;
                     content.variable_times = variables::retime(
-                        &content.body, &[(&current.body, &current.variable_times, entry.modified)], now,
+                        &content.body,
+                        &[(&current.body, &current.variable_times, entry.modified)],
+                        now,
                     );
                     let content = Arc::new(content);
                     let mut merged = Some(content.clone());
@@ -1069,7 +1236,9 @@ impl Engine {
                     ensure!(revision.is_none(), "Unexpected revision");
                     let id = Id::new_v4();
                     content.variable_times = variables::retime(&content.body, &[], now);
-                    b.data.notes.push(Entry::write(id, Arc::new(content), None)?);
+                    b.data
+                        .notes
+                        .push(Entry::write(id, Arc::new(content), None)?);
                     created = Some(id);
                 }
             }
@@ -1077,8 +1246,10 @@ impl Engine {
                 ensure!(matches!(direction, -1 | 1), "Invalid direction");
                 let (b, pos) = Arc::make_mut(&mut next).locate(id)?;
                 b.writable()?;
-                let visible = |i: usize| !b.data.notes[i].inbox
-                    && (!b.data.notes[i].hidden() || self.keys.contains_key(&b.id));
+                let visible = |i: usize| {
+                    !b.data.notes[i].inbox
+                        && (!b.data.notes[i].hidden() || self.keys.contains_key(&b.id))
+                };
                 ensure!(visible(pos), "Unlock the notebook first");
                 let other = if direction < 0 {
                     (0..pos).rev().find(|&i| visible(i))
@@ -1197,7 +1368,9 @@ impl Engine {
                 let modified = b.data.notes[i].modified;
                 let mut content = (*content).clone();
                 content.variable_times = variables::retime(
-                    &content.body, &[(&content.body, &content.variable_times, modified)], modified,
+                    &content.body,
+                    &[(&content.body, &content.variable_times, modified)],
+                    modified,
                 );
                 let mut updated = Entry::write(id, Arc::new(content), hidden.then_some(key))?;
                 updated.inbox = b.data.notes[i].inbox;
@@ -1246,8 +1419,14 @@ impl Engine {
                 );
                 let library = Arc::make_mut(&mut next);
                 library.settings = backup.settings;
-                let existing: HashSet<_> = library.routines.iter().map(|routine| routine.id).collect();
-                library.routines.extend(backup.routines.into_iter().filter(|routine| !existing.contains(&routine.id)));
+                let existing: HashSet<_> =
+                    library.routines.iter().map(|routine| routine.id).collect();
+                library.routines.extend(
+                    backup
+                        .routines
+                        .into_iter()
+                        .filter(|routine| !existing.contains(&routine.id)),
+                );
                 for mut document in backup.books {
                     document.validate()?;
                     document.detach_ids();
@@ -1317,7 +1496,10 @@ impl Engine {
                     .context("Notebook not paired")?
                     .revoke(device_id)?;
             }
-            Sync { book_id, changes_only } => {
+            Sync {
+                book_id,
+                changes_only,
+            } => {
                 self.sync_book(book_id)?;
                 let current = self.db()?.library.clone();
                 if changes_only && self.displayed_library.ptr_eq(&Arc::downgrade(&current)) {
@@ -1393,7 +1575,11 @@ impl Engine {
                     title: current.title.clone(),
                     emoji: current.emoji.clone(),
                     body: current.body.clone(),
-                    variable_times: variables::retime(&current.body, &[(&current.body, &current.variable_times, entry.modified)], entry.modified),
+                    variable_times: variables::retime(
+                        &current.body,
+                        &[(&current.body, &current.variable_times, entry.modified)],
+                        entry.modified,
+                    ),
                     media: updated_media,
                 });
                 let mut updated_entry =
@@ -1484,7 +1670,11 @@ impl Engine {
                     title: current.title.clone(),
                     emoji: current.emoji.clone(),
                     body: current.body.clone(),
-                    variable_times: variables::retime(&current.body, &[(&current.body, &current.variable_times, entry.modified)], entry.modified),
+                    variable_times: variables::retime(
+                        &current.body,
+                        &[(&current.body, &current.variable_times, entry.modified)],
+                        entry.modified,
+                    ),
                     media: updated_media,
                 });
                 let mut updated_entry =
@@ -1518,7 +1708,8 @@ impl Engine {
                     .into_iter()
                     .map(|(range, tag)| {
                         // React Native selection offsets are UTF-16 code units.
-                        let start = last_offset + text[last_byte..range.start].encode_utf16().count();
+                        let start =
+                            last_offset + text[last_byte..range.start].encode_utf16().count();
                         let end = start + text[range.clone()].encode_utf16().count();
                         last_byte = range.end;
                         last_offset = end;

@@ -2,6 +2,7 @@ import { BoardPreview } from './Kanban';
 import { readBoard } from './kanbanData';
 import { NoteTable } from './NoteTable';
 import { Flashcards } from './Flashcards';
+import { readStash } from './stashData';
 import { readRoutine } from './routineData';
 import { RoutineCard } from './RoutineWidget';
 import { today } from './dates';
@@ -57,6 +58,8 @@ export function MediaBlock({ block, compact, showStory, note, writable, onConver
   }
   if (block.kind === 'kanban') return <BoardPreview board={readBoard(block)} compact={compact} open={onBoard ?? (() => {})} />;
   if (block.kind === 'flashcards') return <Flashcards media={block} compact={compact} open={onBoard} />;
+  if (block.kind === 'stash') return onBoard ? <Row icon="file-tray-outline" label={block.title || 'Stash'}
+    detail={String(readStash(block).items.filter(item => !item.archived).length)} onPress={onBoard} /> : <Txt>{block.title || 'Stash'}</Txt>;
   if (block.kind === 'form') return onBoard ? <Row icon="clipboard-outline" label={block.title}
     detail={t('Formularz', 'Form')} onPress={onBoard} /> : <Txt>{block.title}</Txt>;
   if (block.kind === 'table') return <NoteTable media={block} compact open={onBoard} />;

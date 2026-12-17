@@ -15,7 +15,7 @@ export function headings(body: string, noteId: string, title: string, language: 
     if (block.type !== 'text') return [];
     const level = headingLevel(block);
     if (level === undefined) return [];
-    const heading = block.runs.map(run => run.type === 'text' ? run.text : run.type === 'link' ? linkLabel(run.link) : run.type === 'query' ? [run.query.prefix, '…', run.query.suffix].filter(Boolean).join(' ') : tagText(run.tag)).join('').trim();
+    const heading = block.runs.map(run => (run.type === 'text' || run.type === 'formula') ? run.text : run.type === 'link' ? linkLabel(run.link) : run.type === 'query' ? [run.query.prefix, '…', run.query.suffix].filter(Boolean).join(' ') : tagText(run.tag)).join('').trim();
     if (!heading || heading.length > 1024) return [];
     const occurrence = seen.get(heading) ?? 0;
     seen.set(heading, occurrence + 1);

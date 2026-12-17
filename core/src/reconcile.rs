@@ -135,7 +135,10 @@ impl Ancestor {
             } else {
                 crate::variables::retime(
                     &body,
-                    &[(&local.body, &local.variable_times, times.0), (&remote.body, &remote.variable_times, times.1)],
+                    &[
+                        (&local.body, &local.variable_times, times.0),
+                        (&remote.body, &remote.variable_times, times.1),
+                    ],
                     crate::archive::now(),
                 )
             },

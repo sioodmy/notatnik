@@ -43,6 +43,18 @@ class WorksheetTests(unittest.TestCase):
         self.assertIn("exp(-2*t)", eqs[2]["value"])
         self.assertEqual(eqs[3]["value"], "-b/a")
 
+    def test_wolfram_fallback_keeps_the_worksheet_scope(self):
+        results = calculate([
+            "a := 3",
+            {"source": "area = Integrate[a*x, {x, 0, 2}]", "fallback": "area = integrate(a*x, (x, 0, 2))"},
+            "area/2",
+            {"source": "lim x/|x| as x->0+", "fallback": "limit_above(x/Abs(x), x, 0)",
+             "latex": r"\lim_{x\to 0^{+}} \frac{x}{|x|}"},
+            {"source": "sin^2 x", "fallback": "sin(x)^2", "prefer": True},
+        ])
+        self.assertEqual([r["value"] for r in results], ["3", "6", "3", "1", "sin(x)**2"])
+        self.assertTrue(results[3]["inputLatex"].startswith(r"\lim"))
+
     def test_natural_units_parallel_phasor_and_auto_simplification(self):
         res = calculate(
             [

@@ -7,18 +7,16 @@ mod emoji;
 mod feed;
 mod flashcards;
 mod heading_links;
-mod image_search;
 mod home;
-#[path = "../../assets/sputnik/sputnik.rs"]
-#[allow(dead_code)]
-mod sputnik_asset;
+mod image_search;
+mod inline_math;
 mod kanban;
 mod media;
 mod motion;
+mod note_form;
 mod note_links;
 mod note_search;
 mod note_table;
-mod note_form;
 mod panels;
 mod pdf_viewer;
 mod proofreading;
@@ -28,11 +26,15 @@ mod scroll;
 mod search_list;
 mod sheet;
 mod social_preview;
+#[path = "../../assets/sputnik/sputnik.rs"]
+#[allow(dead_code)]
+mod sputnik_asset;
+mod stash;
 mod store;
+mod table_query;
 mod themes;
 mod transcript;
 mod ui;
-mod table_query;
 mod variable_picker;
 mod variable_ui;
 mod whisper;
@@ -156,6 +158,7 @@ enum Panel {
     Join,
     Date,
     TableQuery,
+    Formula,
     VariablePicker,
     Variables,
     Album,
@@ -259,6 +262,7 @@ struct Notebook {
     mic_mode: MicUiMode,
     variable_history: Option<variable_ui::History>,
     table_query: Option<table_query::Setup>,
+    formula_target: Option<(usize, usize, String)>,
     variable_picker: Option<variable_picker::Picker>,
     variable_jump: Option<(String, usize, usize)>,
     note_link_jump: Option<(String, usize)>,
@@ -429,6 +433,7 @@ impl Notebook {
             mic_mode: MicUiMode::Idle,
             variable_history: None,
             table_query: None,
+            formula_target: None,
             variable_picker: None,
             variable_jump: None,
             note_link_jump: None,
@@ -535,7 +540,9 @@ impl Notebook {
         self.book(self.selected.as_deref()?)
     }
     fn note(&self, id: &str) -> Option<&Note> {
-        self.note_indices.get(id).map(|&index| &self.db.notes[index])
+        self.note_indices
+            .get(id)
+            .map(|&index| &self.db.notes[index])
     }
     fn writable(&self, id: &str) -> bool {
         self.book(id).is_some_and(|b| !b.read_only)
@@ -558,8 +565,12 @@ impl Notebook {
             self.message = None;
         }
         if self.worker.send((self.epoch, effect, job)).is_err() {
-            if let Effect::RoutineCheck(id) = effect { self.home.checks_pending.remove(&id); }
-            if effect == Effect::SubmitForm { self.form_pending = None; }
+            if let Effect::RoutineCheck(id) = effect {
+                self.home.checks_pending.remove(&id);
+            }
+            if effect == Effect::SubmitForm {
+                self.form_pending = None;
+            }
             self.busy = None;
             self.message = Some(
                 self.t(
@@ -602,7 +613,9 @@ impl Notebook {
         {
             return;
         }
-        if let Effect::RoutineCheck(id) = effect { self.home.checks_pending.remove(&id); }
+        if let Effect::RoutineCheck(id) = effect {
+            self.home.checks_pending.remove(&id);
+        }
         if effect == Effect::BackgroundSync {
             self.live_sync_failed = result.is_err();
             self.live_sync_pending = false;
@@ -807,7 +820,10 @@ impl Notebook {
                 if matches!(effect, Effect::HomeEdit | Effect::FileQuick) {
                     self.dismiss(w, cx);
                     if effect == Effect::FileQuick {
-                        self.message = Some(self.t("Przeniesiono do notatki.", "Moved to note.").into());
+                        self.message = Some(
+                            self.t("Przeniesiono szybką notatkę.", "Quick note moved.")
+                                .into(),
+                        );
                     }
                 }
                 if matches!(effect, Effect::RoutineCheck(_) | Effect::HomeEdit) {
@@ -914,7 +930,9 @@ impl Notebook {
                     self.finish_note_link_jump(w, cx);
                 }
                 self.calendar(cx);
-                if self.home.active { self.refresh_upcoming(cx); }
+                if self.home.active {
+                    self.refresh_upcoming(cx);
+                }
                 self.enqueue_lazy_transcriptions();
                 self.update_conflict(cx);
                 self.sync_note_feeds(cx);
@@ -1149,7 +1167,10 @@ impl Notebook {
         self.refresh_image_library();
         self.db.variables.clear();
         self.variable_history = None;
-        if matches!(self.panel, Panel::VariablePicker | Panel::TableQuery) {
+        if matches!(
+            self.panel,
+            Panel::VariablePicker | Panel::TableQuery | Panel::Formula
+        ) {
             self.dismiss(w, cx);
         }
         self.variable_jump = None;

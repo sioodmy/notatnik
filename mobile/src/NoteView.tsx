@@ -1,3 +1,4 @@
+import { InlineFormula } from './InlineFormula';
 import { tableSources, type TableSource } from './formData';
 import { querySizes, type TableQuery } from './tableQuery';
 import { faviconUrl, linkLabel, resolvePosition, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
@@ -15,8 +16,9 @@ import { InlineVariable, variableChipArrow, variableChipContent, variableChipExt
 import { projectVariables, type VariableChip } from './variables';
 import { Action, Icon, Txt, styles, noteTypeface, useUI } from './ui';
 
-export function Paragraph({ line, querySources, onQuery, press, toggle, onDate, compact, selectedTag, variables, variableRawLine, selectedVariable, onVariable, onLink, onExpandLink, onResizeNoteLink, isLinkCompact }: {
+export function Paragraph({ line, querySources, onQuery, onFormula, press, toggle, onDate, compact, selectedTag, variables, variableRawLine, selectedVariable, onVariable, onLink, onExpandLink, onResizeNoteLink, isLinkCompact }: {
   querySources?: TableSource[]; onQuery?: (query: TableQuery, range: Range) => void;
+  onFormula?: (source: string, range: Range) => void;
   onLink?: (link: NoteLink) => void;
   onExpandLink?: (run: number, link: WebLink | FeedLink) => void;
   onResizeNoteLink?: (run: number, link: PositionLink) => void;
@@ -35,6 +37,7 @@ export function Paragraph({ line, querySources, onQuery, press, toggle, onDate, 
   const heading = kind === 'heading';
   const projection = projectBlock(runs, language);
   const { text, spans } = projection;
+  const hasFormula = spans.some(span => span.type === 'formula');
   const prose = withoutLinkLabels(projection);
   const chips = projectVariables(prose, variables, variableRawLine ?? line);
   const dateRanges = spans.filter(s => s.type === 'date').map(s => ({ start: s.start, end: s.end }));
@@ -66,7 +69,7 @@ export function Paragraph({ line, querySources, onQuery, press, toggle, onDate, 
       style={[styles.center, { marginTop: 4, width: 20, height: 20, borderRadius: 10, borderWidth: 1.5, borderColor: done ? c.accent : `${c.dim}88`, backgroundColor: done ? c.accent : undefined }]}>
       {done && <Icon name="checkmark" size={14} color={c.paper} />}
     </Pressable> : parsed.disclosure && compact ? <Icon name="chevron-down" size={12} color={c.dim} /> : kind === 'bullet' && !parsed.disclosure ? <Txt muted style={{ lineHeight: 27, fontSize: 13, width: 18, textAlign: 'center' }}>•</Txt> : null}
-    <Pressable style={styles.grow} onPress={press} disabled={!press} onLayout={dates.size || chips.length || webSamples.size ? e => setWidth(e.nativeEvent.layout.width) : undefined}>
+    <Pressable style={styles.grow} onPress={press} disabled={!press} onLayout={dates.size || chips.length || webSamples.size || hasFormula ? e => setWidth(e.nativeEvent.layout.width) : undefined}>
       {Array.from(new Set(dates.values())).map(label => {
         const key = `${fontScale}:${width}:${label}`;
         if (dateWidths[key] !== undefined) return null;
@@ -102,7 +105,7 @@ export function Paragraph({ line, querySources, onQuery, press, toggle, onDate, 
       })}
       <Txt style={{
         fontSize: heading ? (compact ? (level === 1 ? 22 : level === 3 ? 18 : 20) : (level === 1 ? 23 : level === 3 ? 19 : 21)) : 17,
-        lineHeight: heading ? 29 : 27,
+        lineHeight: hasFormula ? undefined : heading ? 29 : 27,
         ...noteTypeface(heading ? '700' : '400'),
         letterSpacing: heading ? -0.65 : -0.25,
         includeFontPadding: false,
@@ -111,6 +114,10 @@ export function Paragraph({ line, querySources, onQuery, press, toggle, onDate, 
       }}>
         {spans.map(span => {
           const key = `${span.runIndex}:${span.start}`;
+          if (span.type === 'formula') {
+            return <InlineFormula key={key} source={span.text} color={done ? c.dim : c.ink} width={width}
+              onPress={onFormula ? () => onFormula(span.text, { start: span.start, end: span.end }) : undefined} />;
+          }
           if (span.query) {
             const q = span.query;
             return <Text key={key} style={{ ...noteTypeface('700'), fontSize: querySizes[q.size],

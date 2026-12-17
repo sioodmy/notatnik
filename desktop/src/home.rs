@@ -55,6 +55,7 @@ pub struct Home {
     items: Vec<(Option<String>, Field)>,
     delete_routine: bool,
     filing: Option<String>,
+    file_target: Option<String>,
 }
 
 impl Home {
@@ -81,6 +82,7 @@ impl Home {
             items: Vec::new(),
             delete_routine: false,
             filing: None,
+            file_target: None,
         }
     }
 
@@ -89,6 +91,7 @@ impl Home {
         self.delete_routine = false;
         self.routine = None;
         self.filing = None;
+        self.file_target = None;
         self.search_origin = None;
         self.search_return = None;
     }
@@ -122,6 +125,9 @@ impl Notebook {
     }
 
     fn capture_book(&self) -> Option<&Book> {
+        if self.home.inbox {
+            return self.active().filter(|book| !book.read_only);
+        }
         self.home
             .quick_book
             .as_deref()
@@ -146,10 +152,13 @@ impl Notebook {
     }
 
     pub fn quick_key(&mut self, key: &str, ctrl: bool, w: &mut Window, cx: &mut Cx) -> bool {
-        if self.panel != Panel::None || self.draft.is_some() || !self.home.active {
+        if self.panel != Panel::None
+            || self.draft.is_some()
+            || !(self.home.active || self.home.inbox)
+        {
             return false;
         }
-        if ctrl && key == "k" {
+        if ctrl && key == "k" && self.home.active {
             self.launch_home_search(w, cx);
         } else if ctrl && key == "enter" && self.home.quick.read(cx).focus_handle(cx).is_focused(w)
         {
@@ -521,7 +530,7 @@ impl Notebook {
             },
             |book| book.name.clone(),
         );
-        let inbox = target.map(|book| book.id.clone());
+        let inbox = target.filter(|_| !self.home.inbox).map(|book| book.id.clone());
         let count = inbox.as_ref().map_or(0, |id| {
             self.db.inbox.iter().filter(|n| &n.book_id == id).count()
         });
@@ -530,7 +539,7 @@ impl Notebook {
             .gap_2()
             .when_some(target, |r, book| r.child(book_icon(&book.color)))
             .child(self.caption(destination).truncate());
-        let destination = if self
+        let destination = if !self.home.inbox && self
             .db
             .books
             .iter()
@@ -1384,17 +1393,28 @@ impl Notebook {
             .p_6()
             .gap_3()
             .child(
-                div()
-                    .text_size(px(28.))
-                    .line_height(px(38.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(self.t("Skrzynka", "Inbox")),
+                col()
+                    .child(
+                        div()
+                            .text_size(px(28.))
+                            .line_height(px(38.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(self.t("Skrzynka", "Inbox")),
+                    )
+                    .child(self.caption(book.name.clone())),
             );
+        if !book.read_only {
+            content = content.child(self.quick_composer(cx));
+        }
         if entries.is_empty() {
-            content = content.child(self.caption(self.t(
-                "Szybkie notatki z ekranu Dzisiaj pojawią się tutaj.",
-                "Quick notes from Today will appear here.",
-            )));
+            content = content.child(
+                col()
+                    .items_center()
+                    .gap_2()
+                    .py_6()
+                    .child(icon(I::Inbox).size(px(23.)).text_color(c.dim))
+                    .child(self.caption(self.t("Skrzynka jest pusta", "Your inbox is empty"))),
+            );
         }
         for note in entries {
             let id = note.id.clone();
@@ -1455,9 +1475,10 @@ impl Notebook {
                                 self.t("Przenieś do…", "Move to…"),
                                 move |s, w, cx| {
                                     s.home.filing = Some(id.clone());
+                                    s.home.file_target = None;
                                     s.form = input(
                                         "",
-                                        s.t("Znajdź notatkę…", "Find a note…"),
+                                        s.t("Znajdź notatkę lub Stash…", "Find a note or Stash…"),
                                         false,
                                         w,
                                         cx,
@@ -1476,7 +1497,8 @@ impl Notebook {
                                     s.form.update(cx, |field, cx| field.focus(w, cx));
                                 },
                             )
-                            .bg(c.wash),
+                            .bg(c.peach)
+                            .text_color(c.red),
                         ),
                 );
             }
@@ -1496,7 +1518,7 @@ impl Notebook {
             Panel::Routine if self.can_edit_routine() => self.t("Edytuj rutynę", "Edit routine"),
             Panel::Routine => self.t("Nowa rutyna", "New routine"),
             Panel::QuickDestination => self.t("Zapisz do skrzynki", "Save to inbox"),
-            _ => self.t("Przenieś do notatki", "Move to note"),
+            _ => self.t("Przenieś szybką notatkę", "Move quick note"),
         };
         let mut panel = col()
             .w(px(440.))
@@ -1645,6 +1667,82 @@ impl Notebook {
                     .as_ref()
                     .and_then(|id| self.db.inbox.iter().find(|n| &n.id == id))
                 {
+                    panel = panel.child(self.caption(source.title.clone()).truncate());
+                    if let Some(note) = self
+                        .home
+                        .file_target
+                        .as_deref()
+                        .and_then(|id| self.note(id))
+                    {
+                        let title = if note.title.is_empty() {
+                            self.t("Bez tytułu", "Untitled")
+                        } else {
+                            &note.title
+                        };
+                        let id = note.id.clone();
+                        let mut options = col().gap_1();
+                        for stash in crate::stash::stashes(note) {
+                            let stash_id = stash.id.clone();
+                            let note_id = id.clone();
+                            options = options.child(
+                                btn(
+                                    cx,
+                                    format!("file-stash-{stash_id}"),
+                                    row()
+                                        .gap_2()
+                                        .child(icon(I::Inbox).text_color(c.red))
+                                        .child(div().truncate().child(stash.title.clone())),
+                                    move |s, _, cx| {
+                                        s.file_quick(Some(&note_id), Some(&stash_id), cx)
+                                    },
+                                )
+                                .justify_start()
+                                .w_full()
+                                .h(px(39.))
+                                .tab_index(0),
+                            );
+                        }
+                        options = options.child(
+                            btn(
+                                cx,
+                                "file-note-body",
+                                label(
+                                    I::FileText,
+                                    self.t("Dopisz do treści notatki", "Append to note body"),
+                                ),
+                                move |s, _, cx| s.file_quick(Some(&id), None, cx),
+                            )
+                            .justify_start()
+                            .w_full()
+                            .h(px(39.))
+                            .tab_index(0),
+                        );
+                        return panel
+                            .child(
+                                btn(
+                                    cx,
+                                    "file-back",
+                                    row()
+                                        .gap_2()
+                                        .child(icon(I::ChevronLeft).text_color(c.dim))
+                                        .child(div().truncate().child(title.to_owned())),
+                                    |s, w, cx| {
+                                        s.home.file_target = None;
+                                        s.form.update(cx, |field, cx| field.focus(w, cx));
+                                    },
+                                )
+                                .justify_start()
+                                .bg(c.wash)
+                                .tab_index(0),
+                            )
+                            .child(
+                                div()
+                                    .id("file-stashes")
+                                    .max_h(px(300.))
+                                    .overflow_y_scroll()
+                                    .child(options),
+                            );
+                    }
                     let query = self.form.read(cx).value();
                     let mut destinations: Vec<_> = self
                         .db
@@ -1652,15 +1750,31 @@ impl Notebook {
                         .iter()
                         .filter(|n| n.book_id == source.book_id)
                         .filter_map(|n| {
-                            notatnik_core::note_widgets::match_rank(&n.title, &query)
-                                .map(|rank| (rank, n))
+                            let title = if n.title.is_empty() {
+                                self.t("Bez tytułu", "Untitled")
+                            } else {
+                                &n.title
+                            };
+                            let stashes = crate::stash::stashes(n);
+                            let rank = std::iter::once(title)
+                                .chain(stashes.iter().map(|stash| stash.title.as_str()))
+                                .filter_map(|label| {
+                                    notatnik_core::note_widgets::match_rank(label, &query)
+                                })
+                                .min()?;
+                            Some((rank, n, stashes.len()))
                         })
                         .collect();
                     destinations
-                        .sort_by_key(|(rank, note)| (*rank, std::cmp::Reverse(note.modified)));
+                        .sort_by_key(|(rank, note, _)| (*rank, std::cmp::Reverse(note.modified)));
                     let mut list = col().gap_1();
+                    if destinations.is_empty() {
+                        list = list.child(
+                            self.caption(self.t("Brak pasujących notatek.", "No matching notes.")),
+                        );
+                    }
                     let has_more = destinations.len() > 60;
-                    for (_, note) in destinations.into_iter().take(60) {
+                    for (_, note, stashes) in destinations.into_iter().take(60) {
                         let id = note.id.clone();
                         let title = if note.title.is_empty() {
                             self.t("Bez tytułu", "Untitled").into()
@@ -1680,12 +1794,33 @@ impl Notebook {
                                             .text_color(c.dim),
                                     )
                                     .child(div().flex_1().truncate().child(title))
-                                    .child(icon(I::ChevronRight).size(px(15.)).text_color(c.dim)),
-                                move |s, _, cx| s.file_quick(Some(&id), cx),
+                                    .child(self.caption(if stashes > 0 {
+                                        format!("Stash · {stashes}")
+                                    } else {
+                                        self.t("Dopisz do treści", "Append to note").to_owned()
+                                    }))
+                                    .child(
+                                        icon(if stashes > 0 {
+                                            I::ChevronRight
+                                        } else {
+                                            I::ArrowRight
+                                        })
+                                        .size(px(15.))
+                                        .text_color(c.dim),
+                                    ),
+                                move |s, w, cx| {
+                                    if stashes > 0 {
+                                        s.home.file_target = Some(id.clone());
+                                        s.focus.focus(w, cx);
+                                    } else {
+                                        s.file_quick(Some(&id), None, cx);
+                                    }
+                                },
                             )
                             .w_full()
                             .h(px(39.))
-                            .justify_start(),
+                            .justify_start()
+                            .tab_index(0),
                         );
                     }
                     if has_more {
@@ -1710,10 +1845,11 @@ impl Notebook {
                                 row().gap_2().child(icon(I::Plus).size(px(16.))).child(
                                     self.t("Utwórz z tego notatkę", "Create a note from this"),
                                 ),
-                                |s, _, cx| s.file_quick(None, cx),
+                                |s, _, cx| s.file_quick(None, None, cx),
                             )
                             .self_start()
-                            .text_color(c.red),
+                            .text_color(c.red)
+                            .tab_index(0),
                         );
                 }
             }
@@ -1722,7 +1858,7 @@ impl Notebook {
         panel
     }
 
-    fn file_quick(&mut self, destination: Option<&str>, cx: &mut Cx) {
+    fn file_quick(&mut self, destination: Option<&str>, stash: Option<&str>, cx: &mut Cx) {
         let Some(source) = self
             .home
             .filing
@@ -1740,6 +1876,7 @@ impl Notebook {
             json!({
                 "op":"fileQuickNote", "id":source.id, "revision":source.revision,
                 "targetId":target.map(|n| &n.id), "targetRevision":target.map(|n| &n.revision),
+                "stashId":stash,
             }),
             cx,
         );

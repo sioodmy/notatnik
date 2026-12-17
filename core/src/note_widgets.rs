@@ -36,7 +36,12 @@ impl HeadingLink {
     }
 
     pub fn markup(&self) -> String {
-        format!("@<{}|{}|{}>", self.note_id, self.occurrence, encode_label(&self.heading))
+        format!(
+            "@<{}|{}|{}>",
+            self.note_id,
+            self.occurrence,
+            encode_label(&self.heading)
+        )
     }
 
     pub fn pill(&self) -> String {
@@ -103,6 +108,38 @@ pub fn match_rank(value: &str, query: &str) -> Option<u8> {
         Some(2)
     } else {
         None
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stash {
+    pub items: Vec<StashItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StashItem {
+    pub id: uuid::Uuid,
+    pub text: String,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+}
+
+impl Stash {
+    pub fn parse(text: &str) -> Option<Self> {
+        let stash: Self = serde_json::from_str(text).ok()?;
+        let mut ids = std::collections::HashSet::new();
+        stash
+            .items
+            .iter()
+            .all(|item| {
+                ids.insert(item.id)
+                    && (!item.text.trim().is_empty() || !item.attachments.is_empty())
+            })
+            .then_some(stash)
     }
 }
 

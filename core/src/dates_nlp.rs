@@ -710,7 +710,7 @@ mod tests {
         remap_date_dismissals("jutro, pojutrze", "🌿 jutro, pojutrze", &mut ranges);
         assert_eq!(ranges, [5..10, 12..20]);
         remap_date_dismissals("🌿 jutro, pojutrze", "🌿 dziś, pojutrze", &mut ranges);
-        assert_eq!(ranges, [12..20]);
+        assert_eq!(ranges.as_slice(), std::slice::from_ref(&(12..20)));
     }
 
     #[test]

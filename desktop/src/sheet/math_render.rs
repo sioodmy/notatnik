@@ -14,7 +14,7 @@ use ratex_types::math_style::MathStyle;
 use resvg::tiny_skia;
 use resvg::usvg;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -24,7 +24,7 @@ pub const HANDWRITING_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/Han
 
 /// Current math formula card render version. Bump whenever typography/layout changes so
 /// existing saved sheets automatically refresh stale cards on recalc.
-pub const MATH_RENDER_VERSION: u32 = 6;
+pub const MATH_RENDER_VERSION: u32 = 7;
 
 pub const STARTER_EXAMPLES: &[(&str, &str)] = &[
     ("R = 4 kOhm", "R = 4 kOhm"),
@@ -307,26 +307,54 @@ fn run_math_engine_raw(payload_bytes: &[u8]) -> Result<Vec<u8>> {
         stdin.write_all(payload_bytes)?;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("Brak wyjścia silnika obliczeń.")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .context("Brak wyjścia diagnostycznego silnika obliczeń.")?;
+    std::thread::scope(|scope| {
+        // Drain both pipes while SymPy runs, including large plots and formula batches.
+        let stdout = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let stderr = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                outcome => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return match outcome {
+                        Err(error) => Err(error.into()),
+                        _ => Err(anyhow!("Obliczenie przekroczyło limit czasu (15 s).")),
+                    };
+                }
+            }
+        };
+        let output = stdout
+            .join()
+            .expect("reading the child pipe cannot panic")?;
+        let errors = stderr
+            .join()
+            .expect("reading the child pipe cannot panic")?;
+        if !status.success() {
+            let errors = String::from_utf8_lossy(&errors);
+            let msg = errors.lines().last().unwrap_or("Błąd silnika obliczeń.");
+            return Err(anyhow!("{msg}"));
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(anyhow!("Obliczenie przekroczyło limit czasu (15 s)."));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let msg = err.lines().last().unwrap_or("Błąd silnika obliczeń.");
-        return Err(anyhow!("{msg}"));
-    }
-    Ok(output.stdout)
+        Ok(output)
+    })
 }
 
 /// Evaluate multiple independent marker-to-marker scope groups in a single Python/SymPy run.
@@ -334,7 +362,16 @@ pub fn run_math_engine_scoped(groups: &[Vec<String>]) -> Result<Vec<Vec<MathEval
     if groups.is_empty() {
         return Ok(Vec::new());
     }
-    let payload = serde_json::to_vec(&serde_json::json!({ "scopes": groups }))?;
+    let scopes: Vec<Vec<_>> = groups
+        .iter()
+        .map(|scope| {
+            scope
+                .iter()
+                .map(|source| super::wolfram::WorksheetFormula::new(source))
+                .collect()
+        })
+        .collect();
+    let payload = serde_json::to_vec(&serde_json::json!({ "scopes": scopes }))?;
     let stdout = run_math_engine_raw(&payload)?;
     let parsed: Vec<Vec<MathEvalResult>> =
         serde_json::from_slice(&stdout).context("Nieprawidłowa odpowiedź silnika obliczeń.")?;

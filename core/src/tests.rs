@@ -85,7 +85,12 @@ fn legacy_subnote_creation_cannot_save_a_dangling_link() -> Result<()> {
         "subnote": {"id": id, "title": "Rozdział"}
     }));
     assert!(result.is_err());
-    assert!(snapshot(&mut engine)["notes"].as_array().unwrap().is_empty());
+    assert!(
+        snapshot(&mut engine)["notes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -492,12 +497,19 @@ fn calendar_tracks_date_tags_on_kanban_cards() -> Result<()> {
             {"id": "legacy", "text": "Bez daty"}
         ]
     }]});
-    let saved = run(&mut engine, json!({
-        "op": "saveNote", "bookId": book, "title": "Plan", "body": body, "emoji": "",
-        "media": [{"id": "board", "kind": "kanban", "title": "Kanban", "files": [], "text": board.to_string()}]
-    }));
-    let note = saved["notes"].as_array().unwrap().iter()
-        .find(|note| note["id"] == saved["createdId"]).unwrap();
+    let saved = run(
+        &mut engine,
+        json!({
+            "op": "saveNote", "bookId": book, "title": "Plan", "body": body, "emoji": "",
+            "media": [{"id": "board", "kind": "kanban", "title": "Kanban", "files": [], "text": board.to_string()}]
+        }),
+    );
+    let note = saved["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|note| note["id"] == saved["createdId"])
+        .unwrap();
     let february = json!({"op":"calendar","month":"2028-02"});
     let hits = run(&mut engine, february.clone());
     assert_eq!(hits.as_array().unwrap().len(), 1);
@@ -515,10 +527,17 @@ fn calendar_tracks_date_tags_on_kanban_cards() -> Result<()> {
     assert_eq!(hits.as_array().unwrap().len(), 1);
     assert_eq!(hits[0]["date"], "2028-02-10");
 
-    let current = saved["notes"].as_array().unwrap().iter()
-        .find(|current| current["id"] == note["id"]).unwrap();
+    let current = saved["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|current| current["id"] == note["id"])
+        .unwrap();
     let mut cmd = update(current, body);
-    board["columns"][0]["cards"][0].as_object_mut().unwrap().remove("dateTag");
+    board["columns"][0]["cards"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("dateTag");
     cmd["media"][0]["text"] = json!(board.to_string());
     run(&mut engine, cmd);
     assert_eq!(run(&mut engine, february), json!([]));
@@ -908,15 +927,29 @@ fn replaces_voice_note_with_editable_text_in_place() -> Result<()> {
         }),
     );
     let note_id = saved["createdId"].as_str().unwrap();
-    assert!(engine.execute(json!({
-        "op":"convertAudioToText","noteId":note_id,"mediaId":"other","plain":true
-    })).is_err());
-    let converted = run(&mut engine, json!({
-        "op":"convertAudioToText","noteId":note_id,"mediaId":"voice","plain":true
-    }));
-    let note = converted["notes"].as_array().unwrap().iter()
-        .find(|note| note["id"] == note_id).unwrap();
-    assert_eq!(note["body"], "Wstęp\n\tPierwszy fragment.\n\tSpotkanie @{2026-12-17}.\nKoniec\n!{other}");
+    assert!(
+        engine
+            .execute(json!({
+                "op":"convertAudioToText","noteId":note_id,"mediaId":"other","plain":true
+            }))
+            .is_err()
+    );
+    let converted = run(
+        &mut engine,
+        json!({
+            "op":"convertAudioToText","noteId":note_id,"mediaId":"voice","plain":true
+        }),
+    );
+    let note = converted["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|note| note["id"] == note_id)
+        .unwrap();
+    assert_eq!(
+        note["body"],
+        "Wstęp\n\tPierwszy fragment.\n\tSpotkanie @{2026-12-17}.\nKoniec\n!{other}"
+    );
     let media = note["media"].as_array().unwrap();
     assert_eq!(media.len(), 1);
     assert_eq!(media[0]["id"], "other");
@@ -1258,61 +1291,132 @@ fn notebook_variables_replay_dated_declarations_and_follow_the_vault() -> Result
     let book_key = book.as_str().unwrap();
     let reader = add(&mut engine, &book, "Wydatki: $wydatki");
     let zero = add(&mut engine, &book, "@x");
-    let first = add(&mut engine, &book, "🌿 @wydatki = 34\n$obecnytemat = \"renesans\"");
-    let later = add(&mut engine, &book, "$wydatki += 15\n$wplywy = 100\nSaldo $wplywy - $wydatki");
+    let first = add(
+        &mut engine,
+        &book,
+        "🌿 @wydatki = 34\n$obecnytemat = \"renesans\"",
+    );
+    let later = add(
+        &mut engine,
+        &book,
+        "$wydatki += 15\n$wplywy = 100\nSaldo $wplywy - $wydatki",
+    );
     let initial = snapshot(&mut engine);
     let scope = &initial["variables"][book_key];
     let history = scope["history"]["wydatki"].as_array().unwrap();
     assert_eq!(scope["values"]["wydatki"].as_f64(), Some(49.));
     assert_eq!(scope["values"]["obecnytemat"], "renesans");
-    assert_eq!(scope["notes"][zero["id"].as_str().unwrap()]["0"][0]["value"].as_f64(), Some(0.));
-    assert_eq!(scope["notes"][first["id"].as_str().unwrap()]["0"][0]["value"].as_f64(), Some(49.));
+    assert_eq!(
+        scope["notes"][zero["id"].as_str().unwrap()]["0"][0]["value"].as_f64(),
+        Some(0.)
+    );
+    assert_eq!(
+        scope["notes"][first["id"].as_str().unwrap()]["0"][0]["value"].as_f64(),
+        Some(49.)
+    );
     assert_eq!(history[0]["chip"]["value"].as_f64(), Some(34.));
     let reader_id = reader["id"].as_str().unwrap();
-    assert_eq!(scope["notes"][reader_id]["0"][0]["value"].as_f64(), Some(49.));
-    assert_eq!(scope["notes"][later["id"].as_str().unwrap()]["2"][0]["value"].as_f64(), Some(51.));
+    assert_eq!(
+        scope["notes"][reader_id]["0"][0]["value"].as_f64(),
+        Some(49.)
+    );
+    assert_eq!(
+        scope["notes"][later["id"].as_str().unwrap()]["2"][0]["value"].as_f64(),
+        Some(51.)
+    );
     assert_eq!(history[0]["chip"]["start"], 3);
     assert_eq!(history[0]["before"], "🌿 ");
     assert_eq!(history[1]["chip"]["operation"], "add");
     assert!(history[0]["modified"].as_u64() < history[1]["modified"].as_u64());
 
-    let other = run(&mut engine, json!({"op":"createBook","name":"Inny","color":"#5b83cd"}))["createdId"].clone();
+    let other = run(
+        &mut engine,
+        json!({"op":"createBook","name":"Inny","color":"#5b83cd"}),
+    )["createdId"]
+        .clone();
     add(&mut engine, &other, "$wydatki = 900");
-    let updated = run(&mut engine, update(&first, "Nagłówek\n🌿 @wydatki = 34\n$obecnytemat = \"renesans\""));
+    let updated = run(
+        &mut engine,
+        update(
+            &first,
+            "Nagłówek\n🌿 @wydatki = 34\n$obecnytemat = \"renesans\"",
+        ),
+    );
     let scope = &updated["variables"][book_key];
     assert_eq!(scope["values"]["wydatki"].as_f64(), Some(49.));
-    assert_eq!(scope["history"]["wydatki"][0]["modified"], history[0]["modified"]);
+    assert_eq!(
+        scope["history"]["wydatki"][0]["modified"],
+        history[0]["modified"]
+    );
     assert_eq!(scope["history"]["wydatki"][0]["line"], 1);
 
-    let preview = run(&mut engine, json!({"op":"previewVariables","bookId":book,"id":later["id"],"title":"Test","body":"$wydatki *= 2"}));
+    let preview = run(
+        &mut engine,
+        json!({"op":"previewVariables","bookId":book,"id":later["id"],"title":"Test","body":"$wydatki *= 2"}),
+    );
     assert_eq!(preview["values"]["wydatki"].as_f64(), Some(68.));
-    assert_eq!(preview["notes"][reader_id]["0"][0]["value"].as_f64(), Some(68.));
+    assert_eq!(
+        preview["notes"][reader_id]["0"][0]["value"].as_f64(),
+        Some(68.)
+    );
 
-    let new_draft = run(&mut engine, json!({
-        "op":"previewVariables","bookId":book,"title":"Test","body":"$saldo = $wplywy - $wydatki + $wydatki"
-    }));
+    let new_draft = run(
+        &mut engine,
+        json!({
+            "op":"previewVariables","bookId":book,"title":"Test","body":"$saldo = $wplywy - $wydatki + $wydatki"
+        }),
+    );
     let formula = &new_draft["notes"][""]["0"][0];
     assert_eq!(formula["value"].as_f64(), Some(100.));
-    assert_eq!(formula["occurrences"], json!([
-        {"start":0,"end":6,"name":"saldo"},
-        {"start":9,"end":16,"name":"wplywy"},
-        {"start":19,"end":27,"name":"wydatki"},
-        {"start":30,"end":38,"name":"wydatki"},
-    ]));
+    assert_eq!(
+        formula["occurrences"],
+        json!([
+            {"start":0,"end":6,"name":"saldo"},
+            {"start":9,"end":16,"name":"wplywy"},
+            {"start":19,"end":27,"name":"wydatki"},
+            {"start":30,"end":38,"name":"wydatki"},
+        ])
+    );
     assert_eq!(new_draft["history"]["wydatki"].as_array().unwrap().len(), 2);
-    assert_eq!(snapshot(&mut engine)["variables"][book_key]["values"]["wydatki"].as_f64(), Some(49.));
+    assert_eq!(
+        snapshot(&mut engine)["variables"][book_key]["values"]["wydatki"].as_f64(),
+        Some(49.)
+    );
 
-    run(&mut engine, json!({"op":"unlock","bookId":book,"password":"test-private-variables"}));
+    run(
+        &mut engine,
+        json!({"op":"unlock","bookId":book,"password":"test-private-variables"}),
+    );
     let first_id = first["id"].as_str().unwrap();
-    let updated_note = updated["notes"].as_array().unwrap().iter().find(|note| note["id"] == first_id).unwrap();
-    let hidden = run(&mut engine, json!({"op":"protect","id":first_id,"revision":updated_note["revision"],"hidden":true}));
+    let updated_note = updated["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|note| note["id"] == first_id)
+        .unwrap();
+    let hidden = run(
+        &mut engine,
+        json!({"op":"protect","id":first_id,"revision":updated_note["revision"],"hidden":true}),
+    );
     let locked_scope = &hidden["variables"][book_key];
     assert!(locked_scope["values"]["wydatki"].is_null());
     assert!(locked_scope["history"]["obecnytemat"].is_null());
-    assert_eq!(locked_scope["history"]["wydatki"][0]["chip"]["problem"], "undefined");
-    let unlocked = run(&mut engine, json!({"op":"unlock","bookId":book,"password":"test-private-variables"}));
-    assert_eq!(unlocked["variables"][book_key]["values"]["wydatki"].as_f64(), Some(49.));
-    assert_eq!(unlocked["variables"][book_key]["history"]["wydatki"][0]["modified"], history[0]["modified"]);
+    assert_eq!(
+        locked_scope["history"]["wydatki"][0]["chip"]["problem"],
+        "undefined"
+    );
+    let unlocked = run(
+        &mut engine,
+        json!({"op":"unlock","bookId":book,"password":"test-private-variables"}),
+    );
+    assert_eq!(
+        unlocked["variables"][book_key]["values"]["wydatki"].as_f64(),
+        Some(49.)
+    );
+    assert_eq!(
+        unlocked["variables"][book_key]["history"]["wydatki"][0]["modified"],
+        history[0]["modified"]
+    );
     Ok(())
 }
 
@@ -1329,32 +1433,54 @@ fn shared_variables_keep_both_dated_operations_after_an_offline_merge() -> Resul
     let joined = run(&mut peer, json!({"op":"join","invite":invite_code}));
     let peer_book = &joined["createdId"];
     let host_edit = run(&mut owner, update(&note, "Pierwszy $x *= 3\n$x = 4\nDrugi"));
-    let peer_edit = run(&mut peer, update(&joined["notes"][0], "Pierwszy\n$x = 4\nDrugi $x += 2"));
+    let peer_edit = run(
+        &mut peer,
+        update(&joined["notes"][0], "Pierwszy\n$x = 4\nDrugi $x += 2"),
+    );
     let sync = json!({"op":"sync","bookId":peer_book});
     let merged = run(&mut peer, sync.clone());
     let host_history = &host_edit["variables"][book.as_str().unwrap()]["history"]["x"];
     let peer_history = &peer_edit["variables"][peer_book.as_str().unwrap()]["history"]["x"];
     let scope = &merged["variables"][peer_book.as_str().unwrap()];
     assert_eq!(scope["values"]["x"].as_f64(), Some(14.));
-    assert_eq!(scope["history"]["x"][1]["modified"], host_history[1]["modified"]);
-    assert_eq!(scope["history"]["x"][2]["modified"], peer_history[1]["modified"]);
-    assert_eq!(run(&mut peer, sync)["variables"][peer_book.as_str().unwrap()], *scope);
-    assert_eq!(snapshot(&mut owner)["variables"][book.as_str().unwrap()], *scope);
+    assert_eq!(
+        scope["history"]["x"][1]["modified"],
+        host_history[1]["modified"]
+    );
+    assert_eq!(
+        scope["history"]["x"][2]["modified"],
+        peer_history[1]["modified"]
+    );
+    assert_eq!(
+        run(&mut peer, sync)["variables"][peer_book.as_str().unwrap()],
+        *scope
+    );
+    assert_eq!(
+        snapshot(&mut owner)["variables"][book.as_str().unwrap()],
+        *scope
+    );
     Ok(())
 }
 
 #[test]
 fn kanban_with_canvas_and_heading_links_round_trips() -> Result<()> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use crate::note_widgets::HeadingLink;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let dir = tempdir()?;
     let mut engine = Engine::open(dir.path())?;
     let book = first(&mut engine);
-    let note = run(&mut engine, json!({
-        "op":"saveNote","bookId":book,"title":"Projekt","body":"## Żółty plan","emoji":"","media":[]
-    }));
+    let note = run(
+        &mut engine,
+        json!({
+            "op":"saveNote","bookId":book,"title":"Projekt","body":"## Żółty plan","emoji":"","media":[]
+        }),
+    );
     let target: String = serde_json::from_value(note["createdId"].clone())?;
-    let link = HeadingLink { note_id: target, occurrence: 0, heading: "Żółty plan | 50%".into() };
+    let link = HeadingLink {
+        note_id: target,
+        occurrence: 0,
+        heading: "Żółty plan | 50%".into(),
+    };
     let card = json!({"id":"card","text":"Sprawdź plan","links":[link],"canvasId":"canvas"});
     let board = json!({"columns":[{"id":"todo","title":"Do zrobienia","cards":[card]}]});
     let scene = STANDARD.encode(br#"{"version":1,"paper":"blank","elements":[],"files":{}}"#);
@@ -1366,14 +1492,22 @@ fn kanban_with_canvas_and_heading_links_round_trips() -> Result<()> {
         ]}
     ]);
     let body = format!("Patrz {}\n!{{board}}", link.markup());
-    let saved = run(&mut engine, json!({
-        "op":"saveNote","bookId":book,"title":"Tablica","body":body,"emoji":"","media":media
-    }));
+    let saved = run(
+        &mut engine,
+        json!({
+            "op":"saveNote","bookId":book,"title":"Tablica","body":body,"emoji":"","media":media
+        }),
+    );
     let id = saved["createdId"].clone();
     drop(engine);
     let mut engine = Engine::open(dir.path())?;
     let notes = snapshot(&mut engine)["notes"].clone();
-    let note = notes.as_array().unwrap().iter().find(|note| note["id"] == id).unwrap();
+    let note = notes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|note| note["id"] == id)
+        .unwrap();
     assert_eq!(note["body"], body);
     assert_eq!(note["media"], media);
     let (decoded, _) = HeadingLink::from_prefix(body.strip_prefix("Patrz ").unwrap()).unwrap();
@@ -1402,7 +1536,8 @@ fn typed_table_media_round_trips_and_rejects_invalid_cells() -> Result<()> {
         }]
     });
     let body = "Plan nauki\n!{table}\nNotatki z lekcji";
-    let media = json!([{"id":"table","kind":"table","title":"Lekcje","text":table.to_string(),"files":[]}]);
+    let media =
+        json!([{"id":"table","kind":"table","title":"Lekcje","text":table.to_string(),"files":[]}]);
     let mut command = json!({
         "op":"saveNote","bookId":book,"title":"Matematyka","body":body,"emoji":"","media":media
     });
@@ -1420,7 +1555,12 @@ fn typed_table_media_round_trips_and_rejects_invalid_cells() -> Result<()> {
     drop(engine);
     let mut engine = Engine::open(dir.path())?;
     let snapshot = snapshot(&mut engine);
-    let note = snapshot["notes"].as_array().unwrap().iter().find(|note| note["id"] == id).unwrap();
+    let note = snapshot["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|note| note["id"] == id)
+        .unwrap();
     assert_eq!(note["body"], body);
     assert_eq!(note["media"], media);
 
@@ -1440,7 +1580,11 @@ fn link_search_uses_the_draft_and_stays_in_its_notebook() -> Result<()> {
     let book = first(&mut engine);
     let source = add(&mut engine, &book, "stara wersja");
     let target = add(&mut engine, &book, "zwykły akapit\nŁódź i zadania");
-    let other = run(&mut engine, json!({"op":"createBook","name":"Inny","color":"#5b83cd"}))["createdId"].clone();
+    let other = run(
+        &mut engine,
+        json!({"op":"createBook","name":"Inny","color":"#5b83cd"}),
+    )["createdId"]
+        .clone();
     add(&mut engine, &other, "Łódź i zadania");
 
     let mut request = json!({
@@ -1450,8 +1594,14 @@ fn link_search_uses_the_draft_and_stays_in_its_notebook() -> Result<()> {
     let results = run(&mut engine, request.clone());
     let hits = results.as_array().unwrap();
     assert_eq!(hits.len(), 2);
-    assert!(hits.iter().any(|hit| hit["id"] == target["id"] && hit["line"] == 2));
-    assert!(hits.iter().any(|hit| hit["id"] == source["id"] && hit["line"] == 1));
+    assert!(
+        hits.iter()
+            .any(|hit| hit["id"] == target["id"] && hit["line"] == 2)
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| hit["id"] == source["id"] && hit["line"] == 1)
+    );
 
     request["query"] = json!("stara wersja");
     assert_eq!(run(&mut engine, request.clone()), json!([]));
@@ -1465,10 +1615,12 @@ fn flashcard_deck_round_trips_as_note_media() -> Result<()> {
     let dir = tempdir()?;
     let mut engine = Engine::open(dir.path())?;
     let book = first(&mut engine);
-    let card = json!({"id":"first", "front":"Jak jest «źródło» po angielsku?", "back":"Source\n/soʊrs/"});
+    let card =
+        json!({"id":"first", "front":"Jak jest «źródło» po angielsku?", "back":"Source\n/soʊrs/"});
     let deck = json!({"tone":"mint", "cards":[card]});
     let body = "Słownictwo\n!{deck}";
-    let media = json!([{"id":"deck","kind":"flashcards","title":"","text":deck.to_string(),"files":[]}]);
+    let media =
+        json!([{"id":"deck","kind":"flashcards","title":"","text":deck.to_string(),"files":[]}]);
     let command = json!({
         "op":"saveNote","bookId":book,"title":"Angielski","body":body,"emoji":"","media":media
     });
@@ -1503,23 +1655,32 @@ fn flashcard_deck_round_trips_as_note_media() -> Result<()> {
 fn routine_checks_survive_rename_and_reload() -> Result<()> {
     let dir = tempdir()?;
     let mut engine = Engine::open(dir.path())?;
-    let snapshot = run(&mut engine, json!({
-        "op":"saveRoutine", "title":"Poranek", "day":"2028-02-28",
-        "items":[{"label":"Woda"},{"label":"Spacer"}]
-    }));
+    let snapshot = run(
+        &mut engine,
+        json!({
+            "op":"saveRoutine", "title":"Poranek", "day":"2028-02-28",
+            "items":[{"label":"Woda"},{"label":"Spacer"}]
+        }),
+    );
     let routine = &snapshot["routines"][0];
     let id = &routine["id"];
     let water = &routine["items"][0]["id"];
     let walk = &routine["items"][1]["id"];
     for item in [water, walk] {
-        run(&mut engine, json!({
-            "op":"checkRoutine", "id":id, "itemId":item, "day":"2028-02-28", "checked":true
-        }));
+        run(
+            &mut engine,
+            json!({
+                "op":"checkRoutine", "id":id, "itemId":item, "day":"2028-02-28", "checked":true
+            }),
+        );
     }
-    run(&mut engine, json!({
-        "op":"saveRoutine", "id":id, "title":"Po przebudzeniu", "day":"2028-02-29",
-        "items":[{"id":water,"label":"Szklanka wody"},{"label":"Czytanie"}]
-    }));
+    run(
+        &mut engine,
+        json!({
+            "op":"saveRoutine", "id":id, "title":"Po przebudzeniu", "day":"2028-02-29",
+            "items":[{"id":water,"label":"Szklanka wody"},{"label":"Czytanie"}]
+        }),
+    );
     drop(engine);
     let mut engine = Engine::open(dir.path())?;
     let result = run(&mut engine, json!({"op":"snapshot"}));
@@ -1530,12 +1691,19 @@ fn routine_checks_survive_rename_and_reload() -> Result<()> {
     assert_eq!(saved["items"][2]["archivedOn"], "2028-02-29");
     assert_eq!(saved["checks"]["2028-02-28"].as_array().unwrap().len(), 2);
     assert!(saved["checks"]["2028-02-29"].is_null());
-    assert!(engine.execute(json!({
-        "op":"checkRoutine", "id":id, "itemId":walk, "day":"2028-02-29", "checked":true
-    })).is_err());
-    let saved = run(&mut engine, json!({
-        "op":"checkRoutine", "id":id, "itemId":water, "day":"2028-02-28", "checked":false
-    }));
+    assert!(
+        engine
+            .execute(json!({
+                "op":"checkRoutine", "id":id, "itemId":walk, "day":"2028-02-29", "checked":true
+            }))
+            .is_err()
+    );
+    let saved = run(
+        &mut engine,
+        json!({
+            "op":"checkRoutine", "id":id, "itemId":water, "day":"2028-02-28", "checked":false
+        }),
+    );
     assert_eq!(saved["routines"][0]["checks"]["2028-02-28"], json!([walk]));
     Ok(())
 }
@@ -1551,23 +1719,43 @@ fn quick_note_moves_atomically_and_syncs_with_its_notebook() -> Result<()> {
     listen(&mut host, &book);
     let code = invite(&mut host, &book, false);
     let peer_book = run(&mut peer, json!({"op":"join","invite":code}))["createdId"].clone();
-    let result = run(&mut peer, json!({
-        "op":"captureQuickNote","bookId":peer_book,"text":"Unikalna myśl @{2028-03-01}",
-        "audio":{"id":"voice-inbox","kind":"audio","title":"Głosówka","files":[{"mime":"audio/mpeg","data":"AAAA"}]}
-    }));
+    let result = run(
+        &mut peer,
+        json!({
+            "op":"captureQuickNote","bookId":peer_book,"text":"Unikalna myśl @{2028-03-01}",
+            "audio":{"id":"voice-inbox","kind":"audio","title":"Głosówka","files":[{"mime":"audio/mpeg","data":"AAAA"}]}
+        }),
+    );
     assert_eq!(result["quickBook"], peer_book);
-    let capture = result["notes"].as_array().unwrap().iter().find(|row| row["id"] == result["createdId"]).unwrap();
+    let capture = result["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == result["createdId"])
+        .unwrap();
     assert_eq!(capture["inbox"], true);
     run(&mut peer, json!({"op":"sync","bookId":peer_book}));
-    assert_eq!(run(&mut host, json!({"op":"search","query":"Unikalna myśl"})), json!([]));
-    assert_eq!(run(&mut host, json!({"op":"upcoming","day":"2028-02-28"})), json!([]));
+    assert_eq!(
+        run(&mut host, json!({"op":"search","query":"Unikalna myśl"})),
+        json!([])
+    );
+    assert_eq!(
+        run(&mut host, json!({"op":"upcoming","day":"2028-02-28"})),
+        json!([])
+    );
 
     let mut file = json!({
         "op":"fileQuickNote", "id":capture["id"], "revision":capture["revision"],
         "targetId":target["id"], "targetRevision":Id::nil()
     });
     assert!(host.execute(file.clone()).is_err());
-    assert!(snapshot(&mut host)["notes"].as_array().unwrap().iter().any(|row| row["id"] == capture["id"]));
+    assert!(
+        snapshot(&mut host)["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == capture["id"])
+    );
     file["targetRevision"] = target["revision"].clone();
     run(&mut host, file.clone());
     assert!(host.execute(file).is_err());
@@ -1575,11 +1763,103 @@ fn quick_note_moves_atomically_and_syncs_with_its_notebook() -> Result<()> {
     let rows = received["notes"].as_array().unwrap();
     assert!(!rows.iter().any(|row| row["id"] == capture["id"]));
     let note = rows.iter().find(|row| row["id"] == target["id"]).unwrap();
-    assert_eq!(note["body"], "Oryginał\n\nUnikalna myśl @{2028-03-01}\n\n!{voice-inbox}");
+    assert_eq!(
+        note["body"],
+        "Oryginał\n\nUnikalna myśl @{2028-03-01}\n\n!{voice-inbox}"
+    );
     assert_eq!(note["media"][0]["id"], "voice-inbox");
     let upcoming = run(&mut peer, json!({"op":"upcoming","day":"2028-02-28"}));
     assert_eq!(upcoming[0]["id"], target["id"]);
     assert_eq!(upcoming[0]["date"], "2028-03-01");
+    Ok(())
+}
+
+#[test]
+fn inbox_files_into_one_stash_and_syncs_its_archive() -> Result<()> {
+    use crate::note_widgets::{Stash, StashItem};
+
+    let host_dir = tempdir()?;
+    let peer_dir = tempdir()?;
+    let mut host = Engine::open(host_dir.path())?;
+    let mut peer = Engine::open(peer_dir.path())?;
+    let book = first(&mut host);
+    let body = "Otwarcie\n!{first-stash}\nMiędzy\n\t!{second-stash}\nKoniec";
+    let mut first_stash = Stash {
+        items: vec![StashItem {
+            id: Id::new_v4(),
+            text: "Dodana bezpośrednio".into(),
+            created_at: 1,
+            attachments: vec![],
+            archived: false,
+        }],
+    };
+    let saved = run(
+        &mut host,
+        json!({
+            "op":"saveNote", "bookId":book, "title":"Plan", "emoji":"", "body":body,
+            "media":[
+                {"id":"first-stash","kind":"stash","title":"Stash","files":[],"text":serde_json::to_string(&first_stash)?},
+                {"id":"second-stash","kind":"stash","title":"Stash 2","files":[],"text":"{\"items\":[]}"},
+                {"id":"unplaced","kind":"stash","title":"Unplaced","files":[],"text":"{\"items\":[]}"}
+            ]
+        }),
+    );
+    let target = &saved["notes"][0];
+    let capture = run(
+        &mut host,
+        json!({
+            "op":"captureQuickNote","bookId":book,"text":"Dwa pomysły\nDruga linia",
+            "audio":{"id":"stash-voice","kind":"audio","title":"Głosówka","files":[{"mime":"audio/mpeg","data":"AAAA"}]}
+        }),
+    );
+    let capture_id = &capture["createdId"];
+    let quick = capture["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == *capture_id)
+        .unwrap();
+    let mut command = json!({
+        "op":"fileQuickNote","id":capture_id,"revision":quick["revision"],
+        "targetId":target["id"],"targetRevision":target["revision"],"stashId":"unplaced"
+    });
+    assert!(host.execute(command.clone()).is_err());
+    command["stashId"] = json!("second-stash");
+    let moved = run(&mut host, command.clone());
+    assert!(host.execute(command).is_err());
+    let rows = moved["notes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let destination = &rows[0];
+    assert_eq!(destination["body"], body);
+    assert_eq!(
+        destination["media"][0]["text"],
+        serde_json::to_string(&first_stash)?
+    );
+    let mut second_stash = Stash::parse(destination["media"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(second_stash.items.len(), 1);
+    let item = &second_stash.items[0];
+    assert_eq!(json!(item.id), *capture_id);
+    assert_eq!(item.text, "Dwa pomysły\nDruga linia");
+    assert_eq!(item.attachments, ["stash-voice"]);
+    assert!(!item.archived);
+    assert_eq!(destination["media"][3]["files"][0]["data"], "AAAA");
+
+    first_stash.items[0].archived = true;
+    second_stash.items[0].archived = true;
+    let mut media = destination["media"].clone();
+    media[0]["text"] = json!(serde_json::to_string(&first_stash)?);
+    media[1]["text"] = json!(serde_json::to_string(&second_stash)?);
+    run(
+        &mut host,
+        json!({
+            "op":"saveNote","bookId":book,"id":destination["id"],"revision":destination["revision"],
+            "title":"Plan","emoji":"","body":body,"media":media
+        }),
+    );
+    listen(&mut host, &book);
+    let code = invite(&mut host, &book, false);
+    let received = run(&mut peer, json!({"op":"join","invite":code}));
+    assert_eq!(received["notes"][0]["media"], media);
     Ok(())
 }
 
@@ -1590,17 +1870,23 @@ fn routine_widget_checks_update_its_note_and_follow_notebook_access() -> Result<
     let mut host = Engine::open(host_dir.path())?;
     let mut peer = Engine::open(peer_dir.path())?;
     let book = first(&mut host);
-    let routine = run(&mut host, json!({
-        "op":"previewRoutine", "title":"Poranek", "day":"2028-02-28",
-        "items":[{"label":"Spacer"},{"label":"Woda"}]
-    }));
+    let routine = run(
+        &mut host,
+        json!({
+            "op":"previewRoutine", "title":"Poranek", "day":"2028-02-28",
+            "items":[{"label":"Spacer"},{"label":"Woda"}]
+        }),
+    );
     assert_eq!(snapshot(&mut host)["routines"], json!([]));
-    let state = run(&mut host, json!({
-        "op":"saveNote", "bookId":book, "title":"Plan", "emoji":"",
-        "body":"Przed pracą\n\t!{poranek}", "media":[{
-            "id":"poranek","title":routine["title"],"kind":"routine","files":[],"text":routine.to_string()
-        }]
-    }));
+    let state = run(
+        &mut host,
+        json!({
+            "op":"saveNote", "bookId":book, "title":"Plan", "emoji":"",
+            "body":"Przed pracą\n\t!{poranek}", "media":[{
+                "id":"poranek","title":routine["title"],"kind":"routine","files":[],"text":routine.to_string()
+            }]
+        }),
+    );
     let note = &state["notes"][0];
     let check = json!({
         "op":"checkRoutine", "id":routine["id"], "itemId":routine["items"][0]["id"],
@@ -1611,7 +1897,10 @@ fn routine_widget_checks_update_its_note_and_follow_notebook_access() -> Result<
     assert_eq!(updated_note["body"], note["body"]);
     assert_ne!(updated_note["revision"], note["revision"]);
     let saved: Value = serde_json::from_str(updated_note["media"][0]["text"].as_str().unwrap())?;
-    assert_eq!(saved["checks"]["2028-02-28"], json!([routine["items"][0]["id"]]));
+    assert_eq!(
+        saved["checks"]["2028-02-28"],
+        json!([routine["items"][0]["id"]])
+    );
 
     listen(&mut host, &book);
     let code = invite(&mut host, &book, true);
@@ -1619,10 +1908,16 @@ fn routine_widget_checks_update_its_note_and_follow_notebook_access() -> Result<
     assert_eq!(peer_state["notes"][0]["media"], updated_note["media"]);
     assert!(peer.execute(check.clone()).is_err());
 
-    run(&mut host, json!({"op":"unlock","bookId":book,"password":"rutyny tylko dla mnie"}));
-    run(&mut host, json!({
-        "op":"protect","id":note["id"],"revision":updated_note["revision"],"hidden":true
-    }));
+    run(
+        &mut host,
+        json!({"op":"unlock","bookId":book,"password":"rutyny tylko dla mnie"}),
+    );
+    run(
+        &mut host,
+        json!({
+            "op":"protect","id":note["id"],"revision":updated_note["revision"],"hidden":true
+        }),
+    );
     run(&mut host, json!({"op":"lock"}));
     assert_eq!(snapshot(&mut host)["notes"], json!([]));
     assert!(host.execute(check).is_err());
@@ -1658,18 +1953,38 @@ fn table_form_appends_to_the_linked_note_and_validates_the_latest_schema() -> Re
     let response = json!({"op":"submitTableForm","bookId":book,"sourceNoteId":source,"targetNoteId":target,"form":form,
         "row":{"id":"first-response","cells":{"mood":"2.5","day":"2028-02-29","status":"Rested","cost":"-12.50"}}});
     let saved = run(&mut engine, response.clone());
-    let saved_target = saved["notes"].as_array().unwrap().iter().find(|note| note["id"] == target).unwrap();
+    let saved_target = saved["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|note| note["id"] == target)
+        .unwrap();
     let retry = run(&mut engine, response.clone());
-    let retry_target = retry["notes"].as_array().unwrap().iter().find(|note| note["id"] == target).unwrap();
+    let retry_target = retry["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|note| note["id"] == target)
+        .unwrap();
     assert_eq!(saved_target["revision"], retry_target["revision"]);
     assert_eq!(retry_target["body"], "Private journal data\n!{mood-table}");
-    let mut stored = crate::note_table::Table::parse(retry_target["media"][0]["text"].as_str().unwrap()).unwrap();
+    let mut stored =
+        crate::note_table::Table::parse(retry_target["media"][0]["text"].as_str().unwrap())
+            .unwrap();
     assert_eq!(stored.rows.len(), 1);
     assert_eq!(stored.rows[0].cells["mood"], "2.5");
     assert_eq!(stored.rows[0].cells["cost"], "-12.50");
-    let cost_summary = stored.columns.iter().find(|column| column.id == "cost").unwrap();
+    let cost_summary = stored
+        .columns
+        .iter()
+        .find(|column| column.id == "cost")
+        .unwrap();
     assert_eq!(
-        cost_summary.summary.unwrap().calculate(cost_summary, &stored.rows).as_deref(),
+        cost_summary
+            .summary
+            .unwrap()
+            .calculate(cost_summary, &stored.rows)
+            .as_deref(),
         Some("-12.50")
     );
     let kind = crate::note_table::Kind::Number;
@@ -1679,7 +1994,12 @@ fn table_form_appends_to_the_linked_note_and_validates_the_latest_schema() -> Re
     stored.set_cell("first-response", "cost", "0".into());
     stored.set_cell("first-response", "cost", "1.2.3".into());
     assert_eq!(stored.rows[0].cells["cost"], "0");
-    let mut cost = stored.columns.iter().find(|column| column.id == "cost").unwrap().clone();
+    let mut cost = stored
+        .columns
+        .iter()
+        .find(|column| column.id == "cost")
+        .unwrap()
+        .clone();
     cost.kind = crate::note_table::Kind::Text;
     assert!(stored.replace_column(cost.clone()));
     stored.set_cell("first-response", "cost", "15,25".into());
@@ -1693,17 +2013,29 @@ fn table_form_appends_to_the_linked_note_and_validates_the_latest_schema() -> Re
     assert!(!stored.replace_column(cost));
     assert_eq!(stored.rows[0].cells["cost"], "unpaid");
 
-
     let mut rejected = response.clone();
     rejected["row"]["id"] = json!("next-response");
-    for (column, bad) in [("mood", "2.25"), ("day", "2027-02-29"), ("status", "Removed option"), ("cost", "not a number"), ("cost", "12,5")] {
+    for (column, bad) in [
+        ("mood", "2.25"),
+        ("day", "2027-02-29"),
+        ("status", "Removed option"),
+        ("cost", "not a number"),
+        ("cost", "12,5"),
+    ] {
         let mut invalid = rejected.clone();
         invalid["row"]["cells"][column] = json!(bad);
         assert!(engine.execute(invalid).is_err());
     }
-    rejected["row"]["cells"].as_object_mut().unwrap().remove("mood");
+    rejected["row"]["cells"]
+        .as_object_mut()
+        .unwrap()
+        .remove("mood");
     assert!(engine.execute(rejected).is_err());
-    let other_book = run(&mut engine, json!({"op":"createBook","name":"Other","color":"#5b83cd"}))["createdId"].clone();
+    let other_book = run(
+        &mut engine,
+        json!({"op":"createBook","name":"Other","color":"#5b83cd"}),
+    )["createdId"]
+        .clone();
     let mut wrong_book = response;
     wrong_book["bookId"] = other_book;
     assert!(engine.execute(wrong_book).is_err());
@@ -1714,29 +2046,54 @@ fn table_form_appends_to_the_linked_note_and_validates_the_latest_schema() -> Re
 fn table_summaries_keep_decimal_precision_and_use_only_the_given_rows() {
     use crate::note_table::{Kind, Summary, Table};
 
-    let mut table = Table::parse(&json!({
-        "columns": [
-            {"id":"cost","title":"Cost","kind":"number","summary":"sum"},
-            {"id":"mood","title":"Mood","kind":"rating","summary":"average"}
-        ],
-        "rows": [
-            {"id":"first","cells":{"cost":"9007199254740993.10","mood":"2.5"}},
-            {"id":"second","cells":{"cost":"-9007199254740993.09","mood":"4"}},
-            {"id":"blank","cells":{}},
-            {"id":"zero","cells":{"cost":"0"}}
-        ]
-    }).to_string()).unwrap();
+    let mut table = Table::parse(
+        &json!({
+            "columns": [
+                {"id":"cost","title":"Cost","kind":"number","summary":"sum"},
+                {"id":"mood","title":"Mood","kind":"rating","summary":"average"}
+            ],
+            "rows": [
+                {"id":"first","cells":{"cost":"9007199254740993.10","mood":"2.5"}},
+                {"id":"second","cells":{"cost":"-9007199254740993.09","mood":"4"}},
+                {"id":"blank","cells":{}},
+                {"id":"zero","cells":{"cost":"0"}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
 
     let cost = &table.columns[0];
     let mood = &table.columns[1];
-    assert_eq!(Summary::Sum.calculate(cost, &table.rows).as_deref(), Some("0.01"));
-    assert_eq!(Summary::Count.calculate(cost, &table.rows).as_deref(), Some("3"));
-    assert_eq!(Summary::Min.calculate(cost, &table.rows).as_deref(), Some("-9007199254740993.09"));
-    assert_eq!(Summary::Max.calculate(cost, &table.rows).as_deref(), Some("9007199254740993.10"));
-    assert_eq!(Summary::Sum.calculate(cost, &table.rows[..1]).as_deref(), Some("9007199254740993.10"));
-    assert_eq!(Summary::Average.calculate(mood, &table.rows).as_deref(), Some("3.25"));
+    assert_eq!(
+        Summary::Sum.calculate(cost, &table.rows).as_deref(),
+        Some("0.01")
+    );
+    assert_eq!(
+        Summary::Count.calculate(cost, &table.rows).as_deref(),
+        Some("3")
+    );
+    assert_eq!(
+        Summary::Min.calculate(cost, &table.rows).as_deref(),
+        Some("-9007199254740993.09")
+    );
+    assert_eq!(
+        Summary::Max.calculate(cost, &table.rows).as_deref(),
+        Some("9007199254740993.10")
+    );
+    assert_eq!(
+        Summary::Sum.calculate(cost, &table.rows[..1]).as_deref(),
+        Some("9007199254740993.10")
+    );
+    assert_eq!(
+        Summary::Average.calculate(mood, &table.rows).as_deref(),
+        Some("3.25")
+    );
     assert_eq!(Summary::Average.calculate(mood, &table.rows[2..]), None);
-    assert_eq!(Summary::Count.calculate(mood, &table.rows[2..]).as_deref(), Some("0"));
+    assert_eq!(
+        Summary::Count.calculate(mood, &table.rows[2..]).as_deref(),
+        Some("0")
+    );
     let mut renamed = cost.clone();
     renamed.title = "Expenses".into();
     renamed.summary = None;

@@ -32,7 +32,7 @@ fn styled_transcript_text(
             Run::Text { text, .. } => {
                 plain.push_str(&text);
             }
-            Run::Query(_) => plain.push('\u{fffc}'),
+            Run::Query(_) | Run::Formula(_) => plain.push('\u{fffc}'),
             Run::Link(link) => plain.push_str(&link.pill()),
             Run::Date(tag) => {
                 plain.push('\u{00A0}');
@@ -331,10 +331,17 @@ impl Notebook {
                     self.home.finishing = false;
                     self.home.clip = Some(Media {
                         id: uuid::Uuid::new_v4().simple().to_string(),
-                        title: default_title, kind: "audio".into(), peaks,
-                        pages: None, text: None, transcript: None,
-                        duration_secs: Some(duration_secs), recorded_at: Some(now_ms),
-                        audio_policy: None, pdf_annotations: Vec::new(), files: vec![file],
+                        title: default_title,
+                        kind: "audio".into(),
+                        peaks,
+                        pages: None,
+                        text: None,
+                        transcript: None,
+                        duration_secs: Some(duration_secs),
+                        recorded_at: Some(now_ms),
+                        audio_policy: None,
+                        pdf_annotations: Vec::new(),
+                        files: vec![file],
                     });
                     self.capture_quick(cx);
                     return;
@@ -372,7 +379,6 @@ impl Notebook {
                     self.mic_mode = MicUiMode::Idle;
                 }
             }
-
         }
     }
 
@@ -623,7 +629,10 @@ impl Notebook {
             if draft.read_only {
                 return;
             }
-            let Some(pos) = draft.media.iter().position(|m| m.id == media_id && m.kind == "audio")
+            let Some(pos) = draft
+                .media
+                .iter()
+                .position(|m| m.id == media_id && m.kind == "audio")
             else {
                 return;
             };
@@ -637,8 +646,13 @@ impl Notebook {
             };
             draft.media.remove(pos);
             draft.media_changed = true;
-            draft.body.update(cx, |editor, cx| editor.set_from_markdown(&body, cx));
-        } else if self.note(note_id).is_some_and(|n| self.writable(&n.book_id)) {
+            draft
+                .body
+                .update(cx, |editor, cx| editor.set_from_markdown(&body, cx));
+        } else if self
+            .note(note_id)
+            .is_some_and(|n| self.writable(&n.book_id))
+        {
             self.command(
                 Effect::AudioAction,
                 json!({
@@ -655,7 +669,8 @@ impl Notebook {
         if self.player.id == format!("{note_id}/{media_id}") {
             self.sound(Action::Stop);
         }
-        self.expanded_transcripts.remove(&(note_id.into(), media_id.into()));
+        self.expanded_transcripts
+            .remove(&(note_id.into(), media_id.into()));
         self.invalidate_note(note_id);
         cx.notify();
     }
@@ -1582,6 +1597,9 @@ impl Notebook {
         if block.kind == "kanban" {
             return self.board_preview(block, note, full, cx);
         }
+        if block.kind == "stash" {
+            return self.stash_preview(block, note, cx);
+        }
         if block.kind == "flashcards" {
             return self.flashcard_preview(block, note, cx);
         }
@@ -2362,11 +2380,7 @@ impl Notebook {
         pane
     }
 
-    pub fn receive_whisper_event(
-        &mut self,
-        event: whisper::WhisperEvent,
-        cx: &mut Cx,
-    ) {
+    pub fn receive_whisper_event(&mut self, event: whisper::WhisperEvent, cx: &mut Cx) {
         match event {
             whisper::WhisperEvent::State(st) => {
                 self.whisper_state = st;
@@ -2460,7 +2474,6 @@ impl Notebook {
                     self.message = Some(format!("Transkrypcja: {error}"));
                 }
             }
-
         }
         cx.notify();
     }

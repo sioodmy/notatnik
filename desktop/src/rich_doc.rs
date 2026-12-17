@@ -160,6 +160,7 @@ pub enum Run {
     Date(DateTag),
     Link(NoteLink),
     Query(Box<Query>),
+    Formula(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +350,7 @@ pub enum DisplaySpanKind {
     Date(DateTag),
     Link(NoteLink),
     Query(Box<Query>),
+    Formula(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -386,7 +388,7 @@ pub fn normalize_runs(runs: Vec<Run>) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::with_capacity(runs.len());
     for run in runs {
         match run {
-            run @ (Run::Date(_) | Run::Link(_) | Run::Query(_)) => out.push(run),
+            run @ (Run::Date(_) | Run::Link(_) | Run::Query(_) | Run::Formula(_)) => out.push(run),
             Run::Text { text, marks } => {
                 if text.is_empty() {
                     continue;
@@ -519,6 +521,14 @@ fn parse_inline_inner(input: &str, active: Marks) -> Vec<Run> {
     let bytes = syntax.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'@'
+            && let Some((source, len)) = notatnik_core::inline_math::from_prefix(&input[i..])
+        {
+            flush(&mut out, &mut buf, active);
+            out.push(Run::Formula(source));
+            i += len;
+            continue;
+        }
         if bytes[i] == b'@'
             && let Some((query, len)) = Query::from_prefix(&input[i..])
         {
@@ -681,6 +691,10 @@ pub fn serialize_inline_runs(runs: &[Run]) -> String {
                 close_until(&mut out, &mut open, Marks::default());
                 out.push_str(&tag.to_markdown());
             }
+            Run::Formula(source) => {
+                close_until(&mut out, &mut open, Marks::default());
+                out.push_str(&notatnik_core::inline_math::markup(&source));
+            }
             Run::Query(query) => {
                 close_until(&mut out, &mut open, Marks::default());
                 out.push_str(&query.markup());
@@ -824,6 +838,14 @@ pub fn project_runs(runs: &[Run], lang: &str) -> ProjectedBlock {
                     kind: DisplaySpanKind::Text(*marks),
                 });
             }
+            Run::Formula(source) => {
+                text.push('\u{fffc}');
+                spans.push(DisplaySpan {
+                    range: start..text.len(),
+                    run_index,
+                    kind: DisplaySpanKind::Formula(source.clone()),
+                });
+            }
             Run::Query(query) => {
                 // A fixed object character keeps selection offsets stable as results change.
                 text.push('\u{fffc}');
@@ -871,6 +893,7 @@ pub fn plain_snippet(line: &str, lang: &str, agenda: bool) -> String {
                 match run {
                     Run::Text { text, .. } => out.push_str(&text),
                     Run::Query(query) => out.push_str(&query.label("…", lang)),
+                    Run::Formula(source) => out.push_str(&source),
                     Run::Link(link) => out.push_str(&link.label()),
                     Run::Date(tag) => {
                         if agenda {
@@ -1146,7 +1169,8 @@ impl RichDoc {
                                 DisplaySpanKind::Text(m) => m,
                                 DisplaySpanKind::Date(_)
                                 | DisplaySpanKind::Link(_)
-                                | DisplaySpanKind::Query(_) => Marks::default(),
+                                | DisplaySpanKind::Query(_)
+                                | DisplaySpanKind::Formula(_) => Marks::default(),
                             };
                         }
                     }
@@ -1155,7 +1179,8 @@ impl RichDoc {
                         DisplaySpanKind::Text(m) => m,
                         DisplaySpanKind::Date(_)
                         | DisplaySpanKind::Link(_)
-                        | DisplaySpanKind::Query(_) => Marks::default(),
+                        | DisplaySpanKind::Query(_)
+                        | DisplaySpanKind::Formula(_) => Marks::default(),
                     };
                 }
             }
@@ -1517,7 +1542,7 @@ impl RichDoc {
                 }
                 Run::Text { text, .. } => start += text.len(),
                 Run::Date(tag) => start += tag.display_label(lang).len(),
-                Run::Query(_) => start += '\u{fffc}'.len_utf8(),
+                Run::Query(_) | Run::Formula(_) => start += '\u{fffc}'.len_utf8(),
                 Run::Link(link) => start += link.pill().len(),
             }
         }
@@ -1554,7 +1579,7 @@ impl RichDoc {
                 }
                 Run::Text { text, .. } => start += text.len(),
                 Run::Date(tag) => start += tag.display_label(lang).len(),
-                Run::Query(_) => start += '\u{fffc}'.len_utf8(),
+                Run::Query(_) | Run::Formula(_) => start += '\u{fffc}'.len_utf8(),
                 Run::Link(link) => start += link.pill().len(),
             }
         }
@@ -2342,6 +2367,7 @@ impl RichDoc {
                         }
                         let replacement = match &span.kind {
                             DisplaySpanKind::Link(NoteLink::Web { url, .. }) => url.as_str(),
+                            DisplaySpanKind::Formula(source) => source.as_str(),
                             DisplaySpanKind::Query(_) => results
                                 .get(&(bi, span.run_index))
                                 .map_or("—", String::as_str),
@@ -2668,7 +2694,7 @@ pub fn split_runs_at(runs: &[Run], offset: usize, lang: &str) -> (Vec<Run>, Vec<
             right.push(runs[span.run_index].clone());
         } else {
             match &runs[span.run_index] {
-                run @ (Run::Date(_) | Run::Link(_) | Run::Query(_)) => {
+                run @ (Run::Date(_) | Run::Link(_) | Run::Query(_) | Run::Formula(_)) => {
                     if offset - span.range.start >= span.range.end - offset {
                         left.push(run.clone());
                     } else {

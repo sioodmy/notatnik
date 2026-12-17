@@ -46,6 +46,7 @@ rustPlatform.buildRustPackage {
   inherit src;
 
   cargoLock.lockFile = ../Cargo.lock;
+  cargoLock.outputHashes."mathtosvg-0.1.0" = "sha256-ukok0gLqZGZPirE8sFpkJBEkXznMVt1QuQcxJS8csgM=";
   cargoRoot = "desktop";
   buildAndTestSubdir = "desktop";
 

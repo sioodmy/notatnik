@@ -198,8 +198,7 @@ impl Recorder {
             SampleFormat::I32 => record!(i32),
             _ => bail!("Nieobsługiwany format mikrofonu"),
         };
-        let file =
-            BufWriter::new(tempfile::tempfile().context("Nie można utworzyć bufora audio")?);
+        let file = BufWriter::new(tempfile::tempfile().context("Nie można utworzyć bufora audio")?);
         stream.play()?;
         Ok(Self {
             stream: Some(stream),

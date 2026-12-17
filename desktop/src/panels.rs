@@ -70,6 +70,7 @@ impl Notebook {
         self.feed.reader = None;
         self.variable_history = None;
         self.table_query = None;
+        self.formula_target = None;
         self.variable_picker = None;
         self.delete_target = None;
         self.secret = input("", "", true, w, cx);
@@ -142,10 +143,7 @@ impl Notebook {
             Panel::Search => {
                 self.scope = self.selected.is_some();
                 let hint = if self.link_search.is_some() {
-                    self.t(
-                        "Znajdź miejsce…",
-                        "Find a place…",
-                    )
+                    self.t("Znajdź miejsce…", "Find a place…")
                 } else {
                     self.t("Szukaj tekstu lub zdjęć…", "Search text or photos…")
                 };
@@ -1334,10 +1332,18 @@ impl Notebook {
             .child(dialog_scrim(frame.scrim))
             .occlude();
         let surface = frame.panel_enter;
-        if matches!(self.panel, Panel::Routine | Panel::QuickDestination | Panel::FileQuick) {
-            return overlay.items_center().child(dialog_surface(self.home_panel(cx), surface, false));
+        if matches!(
+            self.panel,
+            Panel::Routine | Panel::QuickDestination | Panel::FileQuick
+        ) {
+            return overlay.items_center().child(dialog_surface(
+                self.home_panel(cx),
+                surface,
+                false,
+            ));
         }
-        if self.panel == Panel::Search && surface < 1.
+        if self.panel == Panel::Search
+            && surface < 1.
             && let Some(origin) = self.home.search_origin
         {
             return overlay.child(self.home_search_morph(origin, surface, w, cx));
@@ -1352,8 +1358,20 @@ impl Notebook {
                 false,
             ));
         }
+        if self.panel == Panel::Formula {
+            return overlay
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, w, cx| s.dismiss(w, cx)),
+                )
+                .child(dialog_surface(self.formula_dialog(w, cx), surface, false));
+        }
         if self.panel == Panel::TableQuery {
-            return overlay.on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.dismiss(w, cx)))
+            return overlay
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, w, cx| s.dismiss(w, cx)),
+                )
                 .child(dialog_surface(self.query_dialog(w, cx), surface, false));
         }
         if self.panel == Panel::VariablePicker {

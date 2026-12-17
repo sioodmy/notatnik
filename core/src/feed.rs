@@ -535,12 +535,11 @@ fn parse_rdf(root: roxmltree::Node<'_, '_>, feed_url: &str) -> Result<Feed> {
 }
 
 fn extract_feed_icon(node: roxmltree::Node<'_, '_>, base: &str) -> Option<String> {
-    if let Some(icon) = child(node, &["image"]) {
-        if let Some(url) = child(icon, &["url"]) {
-            if let Some(resolved) = resolve_url(base, &node_text(url)) {
-                return Some(resolved);
-            }
-        }
+    if let Some(icon) = child(node, &["image"])
+        && let Some(url) = child(icon, &["url"])
+        && let Some(resolved) = resolve_url(base, &node_text(url))
+    {
+        return Some(resolved);
     }
     for name in ["icon", "logo", "favicon"] {
         if let Some(icon) = child(node, &[name]) {
@@ -550,16 +549,10 @@ fn extract_feed_icon(node: roxmltree::Node<'_, '_>, base: &str) -> Option<String
             }
         }
     }
-    if let Some(icon) = node
-        .descendants()
+    node.descendants()
         .find(|node| node.is_element() && local_name(*node) == "image")
         .and_then(|image| image.attribute("href").or_else(|| image.attribute("url")))
-    {
-        if let Some(resolved) = resolve_url(base, icon) {
-            return Some(resolved);
-        }
-    }
-    None
+        .and_then(|icon| resolve_url(base, icon))
 }
 
 fn parse_rss_item(item: roxmltree::Node<'_, '_>, base: &str) -> Option<FeedItem> {
@@ -1233,7 +1226,7 @@ impl Converter {
                                 && name.local.as_ref().eq_ignore_ascii_case("li")
                             {
                                 let mut spans = Vec::new();
-                                collect_inline(&child, &self.base, &mut spans);
+                                collect_inline(child, &self.base, &mut spans);
                                 let spans = normalize_spans(spans);
                                 if !spans.is_empty() {
                                     items.push(spans);
@@ -1255,11 +1248,7 @@ impl Converter {
                                 false
                             }
                         });
-                        if has_block_child {
-                            self.flush_inline();
-                            self.walk_children(node);
-                            self.flush_inline();
-                        } else if tag == "p" {
+                        if has_block_child || tag == "p" {
                             self.flush_inline();
                             self.walk_children(node);
                             self.flush_inline();
@@ -1279,33 +1268,31 @@ impl Converter {
     }
 
     fn collect_images(&mut self, node: &Handle, caption: &str, found: &mut bool) {
-        match &node.data {
-            NodeData::Element { name, attrs, .. } => {
-                let tag = name.local.as_ref().to_ascii_lowercase();
-                if tag == "img" {
-                    let attrs: Vec<(String, String)> = attrs
-                        .borrow()
-                        .iter()
-                        .map(|attr| {
-                            (
-                                attr.name.local.as_ref().to_ascii_lowercase(),
-                                attr.value.to_string(),
-                            )
-                        })
-                        .collect();
-                    if self.push_image_from_attrs(&attrs, caption, None) {
-                        *found = true;
-                    }
-                    return;
-                }
-                if matches!(tag.as_str(), "script" | "style" | "noscript" | "svg") {
-                    return;
-                }
-                for child in node.children.borrow().iter() {
-                    self.collect_images(child, caption, found);
-                }
+        let NodeData::Element { name, attrs, .. } = &node.data else {
+            return;
+        };
+        let tag = name.local.as_ref().to_ascii_lowercase();
+        if tag == "img" {
+            let attrs: Vec<(String, String)> = attrs
+                .borrow()
+                .iter()
+                .map(|attr| {
+                    (
+                        attr.name.local.as_ref().to_ascii_lowercase(),
+                        attr.value.to_string(),
+                    )
+                })
+                .collect();
+            if self.push_image_from_attrs(&attrs, caption, None) {
+                *found = true;
             }
-            _ => {}
+            return;
+        }
+        if matches!(tag.as_str(), "script" | "style" | "noscript" | "svg") {
+            return;
+        }
+        for child in node.children.borrow().iter() {
+            self.collect_images(child, caption, found);
         }
     }
 
@@ -1510,10 +1497,9 @@ fn extract_title(html: &str) -> String {
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 let content = attr("content").unwrap_or_default();
-                if property == "og:title" || property == "twitter:title" {
-                    if og_title.is_empty() {
-                        og_title = content;
-                    }
+                if matches!(property.as_str(), "og:title" | "twitter:title") && og_title.is_empty()
+                {
+                    og_title = content;
                 }
             } else if tag == "title" && title.is_empty() {
                 title = collect_text(&node);
@@ -1532,21 +1518,18 @@ fn extract_title(html: &str) -> String {
     clean_text(&strip_html(&title), MAX_LABEL)
 }
 
-fn extract_meta(
-    html: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<i64>,
-    Option<String>,
-    Option<String>,
-) {
+#[derive(Default)]
+struct ArticleMetadata {
+    byline: Option<String>,
+    site_name: Option<String>,
+    published: Option<i64>,
+    hero: Option<String>,
+    canonical: Option<String>,
+}
+
+fn extract_meta(html: &str) -> ArticleMetadata {
     let dom = parse_html(html);
-    let mut byline = None;
-    let mut site_name = None;
-    let mut published = None;
-    let mut hero = None;
-    let mut canonical = None;
+    let mut metadata = ArticleMetadata::default();
     let mut nodes = Vec::new();
     collect_nodes(&dom.document, &mut nodes);
     for node in nodes {
@@ -1569,37 +1552,41 @@ fn extract_meta(
                     continue;
                 }
                 match key.as_str() {
-                    "author" | "article:author" | "og:article:author" if byline.is_none() => {
-                        byline = Some(clean_text(&content, 160));
+                    "author" | "article:author" | "og:article:author"
+                        if metadata.byline.is_none() =>
+                    {
+                        metadata.byline = Some(clean_text(&content, 160));
                     }
-                    "og:site_name" if site_name.is_none() => {
-                        site_name = Some(clean_text(&content, 160));
+                    "og:site_name" if metadata.site_name.is_none() => {
+                        metadata.site_name = Some(clean_text(&content, 160));
                     }
                     "article:published_time" | "og:published_time" | "pubdate" | "date"
-                        if published.is_none() =>
+                        if metadata.published.is_none() =>
                     {
-                        published = parse_date(&content);
+                        metadata.published = parse_date(&content);
                     }
                     "og:image" | "og:image:url" | "twitter:image" | "twitter:image:src"
-                        if hero.is_none() =>
+                        if metadata.hero.is_none() =>
                     {
-                        hero = Some(content);
+                        metadata.hero = Some(content);
                     }
                     _ => {}
                 }
-            } else if tag == "time" && published.is_none() {
+            } else if tag == "time" && metadata.published.is_none() {
                 if let Some(datetime) = attr("datetime") {
-                    published = parse_date(&datetime);
+                    metadata.published = parse_date(&datetime);
                 }
             } else if tag == "link" {
                 let rel = attr("rel").unwrap_or_default().to_ascii_lowercase();
-                if rel.split_whitespace().any(|part| part == "canonical") && canonical.is_none() {
-                    canonical = attr("href");
+                if rel.split_whitespace().any(|part| part == "canonical")
+                    && metadata.canonical.is_none()
+                {
+                    metadata.canonical = attr("href");
                 }
             }
         }
     }
-    (byline, site_name, published, hero, canonical)
+    metadata
 }
 
 fn parse_html(html: &str) -> RcDom {
@@ -1905,9 +1892,10 @@ pub fn extract_article(bytes: &[u8], url: &str, content_type: Option<&str>) -> R
     }
     let dom = parse_html(&html);
     let title = extract_title(&html);
-    let (byline, site_name, published, hero_raw, canonical) = extract_meta(&html);
-    let hero_image = hero_raw.and_then(|raw| resolve_url(&base, &raw));
-    let canonical_url = canonical
+    let metadata = extract_meta(&html);
+    let hero_image = metadata.hero.and_then(|raw| resolve_url(&base, &raw));
+    let canonical_url = metadata
+        .canonical
         .and_then(|raw| resolve_url(&base, &raw))
         .unwrap_or_else(|| base.clone());
     let root = select_content_root(&dom.document);
@@ -1940,9 +1928,9 @@ pub fn extract_article(bytes: &[u8], url: &str, content_type: Option<&str>) -> R
     }
     Ok(finish_article(
         title,
-        byline,
-        site_name,
-        published,
+        metadata.byline,
+        metadata.site_name,
+        metadata.published,
         Some(canonical_url),
         hero_image,
         blocks,

@@ -15,17 +15,6 @@ on:
         description: Export a signed IPA for devices registered in the ad hoc profile
         type: boolean
         default: false
-  push:
-    branches: [main]
-    paths:
-      - 'mobile/**'
-      - 'core/**'
-      - '.github/workflows/mobile.yml'
-  pull_request:
-    paths:
-      - 'mobile/**'
-      - 'core/**'
-      - '.github/workflows/mobile.yml'
 
 permissions:
   contents: read

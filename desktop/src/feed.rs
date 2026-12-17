@@ -1,3 +1,4 @@
+use crate::rich_doc::hidden_blocks;
 use crate::rich_editor::RichEditor;
 use crate::*;
 use chrono::{Datelike, Local, TimeZone};
@@ -90,10 +91,11 @@ impl Cache {
         let Ok(bytes) = serde_json::to_vec(value) else {
             return;
         };
-        let path = self.path(name);
-        let temp = self.path(&format!("{name}.tmp"));
-        if std::fs::write(&temp, bytes).is_ok() {
-            let _ = std::fs::rename(temp, path);
+        use std::io::Write as _;
+        if let Ok(mut temp) = tempfile::NamedTempFile::new_in(&self.dir)
+            && temp.write_all(&bytes).is_ok()
+        {
+            let _ = temp.persist(self.path(name));
         }
     }
 
@@ -361,38 +363,103 @@ fn fetch_feed_task(
     Ok((feed, fetched_at, response.etag, response.last_modified))
 }
 
-fn probe_feed_task(url: &str, allow_cache: bool) -> Result<(String, Feed, i64), String> {
-    let canonical = core_feed::normalize_feed_url(url).ok_or_else(|| "blocked".to_owned())?;
+enum WebPreview {
+    Feed(Feed),
+    Page(Article),
+}
+
+fn load_web_preview(
+    url: &str,
+    detect_feed: bool,
+    private: bool,
+    force: bool,
+) -> (Result<WebPreview, String>, bool) {
+    let key = key_for("web-article", url);
+    let cached: Option<CachedArticle> = (!private).then(|| cache().read(&key)).flatten();
+    if let Some(entry) = &cached
+        && !force
+        && now_ms().saturating_sub(entry.fetched_at) < ARTICLE_TTL_MS
+    {
+        return (Ok(WebPreview::Page(entry.article.clone())), false);
+    }
+    let outcome = fetch_web_preview(url, &key, detect_feed, private, cached.as_ref());
+    match (outcome, cached) {
+        (Err(_), Some(entry)) => (Ok(WebPreview::Page(entry.article)), true),
+        (result, _) => (result, false),
+    }
+}
+
+fn fetch_web_preview(
+    url: &str,
+    key: &str,
+    detect_feed: bool,
+    private: bool,
+    cached: Option<&CachedArticle>,
+) -> Result<WebPreview, String> {
     let response = http_get(
-        &canonical,
-        "application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml;q=0.9, */*;q=0.2",
-        None,
-        None,
-        core_feed::MAX_FEED_BYTES as u64,
+        url,
+        "text/html, application/xhtml+xml, application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, */*;q=0.5",
+        cached.and_then(|entry| entry.etag.as_deref()),
+        cached.and_then(|entry| entry.last_modified.as_deref()),
+        core_feed::MAX_ARTICLE_BYTES as u64,
     )
     .map_err(str::to_owned)?;
+    let fetched_at = now_ms();
+    if detect_feed
+        && (200..300).contains(&response.status)
+        && let Ok(feed) = core_feed::parse_feed(
+            &response.body,
+            &response.final_url,
+            response.content_type.as_deref(),
+        )
+    {
+        if !private {
+            cache().write_feed(
+                url,
+                &CachedFeed {
+                    fetched_at,
+                    etag: response.etag,
+                    last_modified: response.last_modified,
+                    feed: feed.clone(),
+                },
+            );
+        }
+        return Ok(WebPreview::Feed(feed));
+    }
+    let entry = if response.status == 304 {
+        let cached = cached.ok_or("http")?;
+        CachedArticle {
+            fetched_at,
+            etag: response.etag.or_else(|| cached.etag.clone()),
+            last_modified: response
+                .last_modified
+                .or_else(|| cached.last_modified.clone()),
+            article: cached.article.clone(),
+        }
+    } else {
+        CachedArticle {
+            fetched_at,
+            article: extract_response_article(&response)?,
+            etag: response.etag,
+            last_modified: response.last_modified,
+        }
+    };
+    if !private {
+        cache().write(key, &entry);
+    }
+    Ok(WebPreview::Page(entry.article))
+}
+
+fn extract_response_article(response: &HttpResult) -> Result<Article, String> {
     if !(200..300).contains(&response.status) {
         return Err("http".into());
     }
-    let feed = core_feed::parse_feed(
+    core_feed::extract_article(
         &response.body,
         &response.final_url,
         response.content_type.as_deref(),
     )
-    .map_err(|_| "invalid".to_owned())?;
-    let fetched_at = now_ms();
-    if allow_cache {
-        cache().write_feed(
-            &canonical,
-            &CachedFeed {
-                fetched_at,
-                etag: response.etag,
-                last_modified: response.last_modified,
-                feed: feed.clone(),
-            },
-        );
-    }
-    Ok((canonical, feed, fetched_at))
+    .map_err(|_| "invalid".to_owned())
 }
 
 fn fetch_article_task(
@@ -431,15 +498,7 @@ fn fetch_article_task(
         }
         return Err("http".into());
     }
-    if !(200..300).contains(&response.status) {
-        return Err("http".into());
-    }
-    let extracted = core_feed::extract_article(
-        &response.body,
-        &response.final_url,
-        response.content_type.as_deref(),
-    )
-    .map_err(|_| "invalid".to_owned())?;
+    let extracted = extract_response_article(&response)?;
     let article = core_feed::merge_article(fallback, extracted);
     if allow_cache {
         cache().write_article(
@@ -558,8 +617,9 @@ pub struct FeedUiState {
 }
 
 pub struct ReaderState {
-    pub feed_url: String,
-    pub item_id: String,
+    site_url: String,
+    source_url: Option<String>,
+    web_page: bool,
     pub fallback: Article,
     pub feed_title: String,
     pub feed_icon: Option<String>,
@@ -570,11 +630,17 @@ pub struct ReaderState {
     pub seq: u64,
 }
 
+#[derive(Default)]
+struct WebPageState {
+    article: Option<Article>,
+    loading: bool,
+    error: Option<String>,
+}
+
 pub struct FeedStore {
     pub states: HashMap<String, FeedUiState>,
-    pub probed: HashMap<String, bool>,
-    pub probing: HashSet<String>,
-    pub skip_probe: HashSet<String>,
+    pages: HashMap<String, WebPageState>,
+    skip_probe: HashSet<String>,
     pub reader: Option<ReaderState>,
     pub reader_seq: u64,
     pub scope: u64,
@@ -585,8 +651,7 @@ impl FeedStore {
     pub fn new() -> Self {
         Self {
             states: HashMap::new(),
-            probed: HashMap::new(),
-            probing: HashSet::new(),
+            pages: HashMap::new(),
             skip_probe: HashSet::new(),
             reader: None,
             reader_seq: 0,
@@ -598,8 +663,7 @@ impl FeedStore {
     pub fn clear_memory(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.states.clear();
-        self.probed.clear();
-        self.probing.clear();
+        self.pages.clear();
         self.skip_probe.clear();
         self.reader = None;
         self.reader_seq = self.reader_seq.wrapping_add(1);
@@ -642,8 +706,7 @@ impl Notebook {
 
     pub fn prepare_note_feeds(&mut self, cx: &mut Cx) {
         self.feed.scope = self.feed.scope.wrapping_add(1);
-        self.feed.probed.clear();
-        self.feed.probing.clear();
+        self.feed.pages.clear();
         self.feed.skip_probe.clear();
         self.feed.reader = None;
         if let Some(draft) = self.draft.as_ref() {
@@ -660,29 +723,24 @@ impl Notebook {
         let Some(draft) = self.draft.as_ref() else {
             return;
         };
-        let links = draft.body.read(cx).links();
+        let editor = draft.body.read(cx);
+        let hidden = hidden_blocks(&editor.doc.blocks);
         let private = draft.original.hidden;
-        let mut feeds = Vec::new();
-        let mut probes = Vec::new();
-        let mut seen_feed = HashSet::new();
-        for (block, run, link) in links {
-            match link {
+        let mut feeds = HashSet::new();
+        let mut pages = Vec::new();
+        for (block, run, link) in editor.links() {
+            match &link {
                 NoteLink::Feed { url, .. } => {
-                    let url = url.to_string();
-                    if seen_feed.insert(url.clone()) {
-                        feeds.push(url);
-                    }
+                    feeds.insert(url.to_string());
                 }
-                NoteLink::Web { ref url, .. } => {
-                    if PreviewSource::for_url(url).is_some() {
+                NoteLink::Web { url, .. } if PreviewSource::for_url(url).is_none() => {
+                    if hidden[block].is_some() || editor.link_is_compact(block, run, &link) {
                         continue;
                     }
-                    let raw = url.to_string();
-                    if !self.feed.skip_probe.contains(&raw)
-                        && !self.feed.probed.contains_key(&raw)
-                        && !self.feed.probing.contains(&raw)
-                    {
-                        probes.push((block, run, raw));
+                    if let Some(canonical) = core_feed::normalize_feed_url(url.as_str()) {
+                        let detect_feed =
+                            !draft.read_only && !self.feed.skip_probe.contains(url.as_str());
+                        pages.push((canonical, detect_feed));
                     }
                 }
                 _ => {}
@@ -691,21 +749,72 @@ impl Notebook {
         for url in feeds {
             self.ensure_feed_loaded(&url, private, cx);
         }
-        for (block, run, url) in probes {
-            self.feed.probing.insert(url.clone());
-            let scope = self.feed.scope;
-            let generation = self.feed.generation;
+        for (url, detect_feed) in pages {
+            self.load_web_page(&url, detect_feed, false, cx);
+        }
+    }
+
+    fn load_web_page(&mut self, url: &str, detect_feed: bool, force: bool, cx: &mut Cx) {
+        if self
+            .feed
+            .pages
+            .get(url)
+            .is_some_and(|page| page.loading || !force)
+        {
+            return;
+        }
+        let private = self.draft_private();
+        let page = self.feed.pages.entry(url.to_owned()).or_default();
+        page.loading = true;
+        page.error = None;
+        self.sync_web_reader(url);
+
+        let scope = self.feed.scope;
+        let url = url.to_owned();
+        cx.spawn(async move |entity, cx| {
             let request = url.clone();
-            cx.spawn(async move |entity, cx| {
-                let outcome = cx
-                    .background_executor()
-                    .spawn(async move { probe_feed_task(&request, !private) })
-                    .await;
-                let _ = entity.update(cx, |s, cx| {
-                    s.finish_probe(&url, block, run, scope, generation, outcome, cx);
-                });
-            })
-            .detach();
+            let (outcome, stale) = cx
+                .background_executor()
+                .spawn(async move { load_web_preview(&request, detect_feed, private, force) })
+                .await;
+            let _ = entity.update(cx, |s, cx| {
+                if scope != s.feed.scope {
+                    return;
+                }
+                let Some(page) = s.feed.pages.get_mut(&url) else {
+                    return;
+                };
+                page.loading = false;
+                match outcome {
+                    Ok(WebPreview::Page(article)) => {
+                        page.article = Some(article);
+                        page.error = stale.then(|| "stale".into());
+                    }
+                    Ok(WebPreview::Feed(feed)) => {
+                        if !s.upgrade_web_links(&url, feed, cx)
+                            && let Some(page) = s.feed.pages.get_mut(&url)
+                        {
+                            page.error = Some("invalid".into());
+                        }
+                    }
+                    Err(error) => page.error = Some(error),
+                }
+                s.sync_web_reader(&url);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_web_reader(&mut self, url: &str) {
+        if let Some(reader) = self.feed.reader.as_mut()
+            && reader.web_page
+            && reader.site_url == url
+            && let Some(page) = self.feed.pages.get(url)
+        {
+            reader.article.clone_from(&page.article);
+            reader.error.clone_from(&page.error);
+            reader.loading = page.loading;
         }
     }
 
@@ -837,47 +946,53 @@ impl Notebook {
         cx.notify();
     }
 
-    fn finish_probe(
-        &mut self,
-        original_url: &str,
-        block: usize,
-        run: usize,
-        scope: u64,
-        generation: u64,
-        outcome: Result<(String, Feed, i64), String>,
-        cx: &mut Cx,
-    ) {
-        self.feed.probing.remove(original_url);
-        if generation != self.feed.generation || scope != self.feed.scope {
+    fn upgrade_web_links(&mut self, canonical: &str, feed: Feed, cx: &mut Cx) -> bool {
+        let Some(draft) = self.draft.as_ref().filter(|draft| !draft.read_only) else {
+            return false;
+        };
+        let editor = draft.body.clone();
+        let links = editor.read(cx).links();
+        self.feed.states.insert(
+            canonical.to_owned(),
+            FeedUiState {
+                feed: Some(feed),
+                fetched_at: Some(now_ms()),
+                ..Default::default()
+            },
+        );
+        let mut upgraded = false;
+        for (block, run, link) in links {
+            if let NoteLink::Web { url, .. } = link
+                && core_feed::normalize_feed_url(url.as_str()).as_deref() == Some(canonical)
+            {
+                upgraded = true;
+                editor.update(cx, |editor, cx| {
+                    editor.upgrade_link_to_feed(block, run, url.as_str(), canonical, cx);
+                });
+            }
+        }
+        upgraded
+    }
+
+    fn open_web_reader(&mut self, url: &str, cx: &mut Cx) {
+        let Some(canonical) = core_feed::normalize_feed_url(url) else {
             return;
-        }
-        match outcome {
-            Ok((canonical, feed, fetched_at)) => {
-                self.feed.probed.insert(original_url.to_owned(), true);
-                self.feed.states.insert(
-                    canonical.clone(),
-                    FeedUiState {
-                        feed: Some(feed),
-                        fetched_at: Some(fetched_at),
-                        loading: false,
-                        error: None,
-                        from_cache: false,
-                        last_attempt: None,
-                        request: 0,
-                    },
-                );
-                if let Some(draft) = self.draft.as_ref() {
-                    let expected = original_url.to_owned();
-                    let feed_url = canonical.clone();
-                    draft.body.update(cx, |editor, cx| {
-                        editor.upgrade_link_to_feed(block, run, &expected, &feed_url, cx);
-                    });
-                }
-            }
-            Err(_) => {
-                self.feed.probed.insert(original_url.to_owned(), false);
-            }
-        }
+        };
+        self.feed.reader_seq = self.feed.reader_seq.wrapping_add(1);
+        self.feed.reader = Some(ReaderState {
+            site_url: canonical.clone(),
+            source_url: Some(url.to_owned()),
+            web_page: true,
+            fallback: Article::default(),
+            feed_title: domain_of(url),
+            feed_icon: None,
+            article: None,
+            loading: false,
+            error: None,
+            scroll: ScrollHandle::new(),
+            seq: self.feed.reader_seq,
+        });
+        self.sync_web_reader(&canonical);
         cx.notify();
     }
 
@@ -901,8 +1016,9 @@ impl Notebook {
         self.feed.reader_seq = self.feed.reader_seq.wrapping_add(1);
         let seq = self.feed.reader_seq;
         self.feed.reader = Some(ReaderState {
-            feed_url: feed_url.to_owned(),
-            item_id: item_id.to_owned(),
+            site_url: feed_url.to_owned(),
+            source_url: item.url.clone(),
+            web_page: false,
             fallback: fallback.clone(),
             feed_title: feed.title.clone(),
             feed_icon,
@@ -1006,7 +1122,7 @@ impl Notebook {
         let Some(reader) = self.feed.reader.as_mut() else {
             return;
         };
-        if reader.seq != seq {
+        if reader.web_page || reader.seq != seq {
             return;
         }
         reader.loading = false;
@@ -1171,6 +1287,7 @@ fn feed_image(
 fn feed_icon_view(
     icon_url: Option<&str>,
     fallback_url: &str,
+    fallback_icon: I,
     size: f32,
     w: &mut Window,
     cx: &mut Cx,
@@ -1197,7 +1314,7 @@ fn feed_icon_view(
         })
         .when(!has_image, |frame| {
             frame.child(
-                crate::ui::icon(I::Rss)
+                crate::ui::icon(fallback_icon)
                     .size(px(size * 0.5))
                     .text_color(c.red),
             )
@@ -1268,6 +1385,159 @@ fn styled_spans(spans: &[Span], c: Colors) -> StyledText {
 }
 
 impl Notebook {
+    pub fn web_article_card(
+        &self,
+        editor: &Entity<RichEditor>,
+        (block, run): (usize, usize),
+        link: &NoteLink,
+        url: &str,
+        can_collapse: bool,
+        cx: &mut Cx,
+    ) -> Option<Stateful<Div>> {
+        let canonical = core_feed::normalize_feed_url(url)?;
+        let c = self.colors();
+        let page = self.feed.pages.get(&canonical);
+        let article = page.and_then(|page| page.article.as_ref());
+        let loading = page.is_none_or(|page| page.loading);
+        let open = link.clone();
+        let mut actions = row().gap_1().flex_none().child(
+            tip_btn_plain(
+                cx,
+                "web-article-original",
+                icon(I::ExternalLink).size(px(15.)),
+                self.t("Otwórz w przeglądarce", "Open in browser"),
+                move |s, w, cx| s.follow_note_link(&open, w, cx),
+            )
+            .size(px(30.))
+            .px_0()
+            .text_color(c.dim)
+            .hover(|d| d.bg(c.wash)),
+        );
+        if can_collapse {
+            let editor = editor.clone();
+            let link = link.clone();
+            actions = actions.child(
+                tip_btn_plain(
+                    cx,
+                    "web-article-collapse",
+                    icon(I::Minimize2).size(px(15.)),
+                    self.t("Zwiń do chipa", "Collapse to chip"),
+                    move |_, _, cx| {
+                        editor.update(cx, |ed, cx| ed.toggle_link_preview(block, run, &link, cx));
+                    },
+                )
+                .size(px(30.))
+                .px_0()
+                .text_color(c.dim)
+                .hover(|d| d.bg(c.wash)),
+            );
+        }
+        let title = article.map_or_else(|| link.label(), |article| article.title.clone());
+        let mut card = col()
+            .id(SharedString::from(format!("web-article-{block}-{run}")))
+            .w_full()
+            .max_w(px(560.))
+            .mt(px(7.))
+            .mb(px(6.))
+            .p(px(12.))
+            .gap(px(8.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(c.line)
+            .bg(c.paper)
+            .cursor_default()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        row()
+                            .size(px(32.))
+                            .flex_none()
+                            .justify_center()
+                            .rounded(px(9.))
+                            .bg(c.peach)
+                            .child(icon(I::Newspaper).size(px(16.)).text_color(c.red)),
+                    )
+                    .child(
+                        col()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(c.dim)
+                                    .child(domain_of(url)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
+                    )
+                    .child(actions),
+            );
+        if let Some(article) = article {
+            let url = url.to_owned();
+            card = card
+                .when(!article.excerpt.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(19.))
+                            .line_clamp(3)
+                            .child(article.excerpt.clone()),
+                    )
+                })
+                .child(
+                    btn_plain(
+                        cx,
+                        "web-article-read",
+                        self.t("Otwórz czytnik", "Open reader"),
+                        move |s, _, cx| s.open_web_reader(&url, cx),
+                    )
+                    .self_start()
+                    .text_color(c.red)
+                    .hover(|d| d.bg(c.wash)),
+                );
+        } else {
+            card = card.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(c.dim)
+                    .child(if loading {
+                        self.t("Wczytywanie podglądu…", "Loading preview…")
+                    } else {
+                        self.t(
+                            "Podgląd czytnika jest niedostępny.",
+                            "Reader preview is unavailable.",
+                        )
+                    }),
+            );
+            if !loading {
+                card = card.child(
+                    btn_plain(
+                        cx,
+                        "web-article-retry",
+                        self.t("Spróbuj ponownie", "Try again"),
+                        move |s, _, cx| {
+                            s.load_web_page(&canonical, false, true, cx);
+                            cx.notify();
+                        },
+                    )
+                    .self_start()
+                    .text_color(c.dim)
+                    .hover(|d| d.bg(c.wash)),
+                );
+            }
+        }
+        Some(card)
+    }
+
     pub fn feed_widget(
         &self,
         editor: &Entity<RichEditor>,
@@ -1373,7 +1643,15 @@ impl Notebook {
                 row()
                     .gap(px(10.))
                     .items_center()
-                    .child(feed_icon_view(icon_source.as_deref(), url, 32., w, cx, c))
+                    .child(feed_icon_view(
+                        icon_source.as_deref(),
+                        url,
+                        I::Rss,
+                        32.,
+                        w,
+                        cx,
+                        c,
+                    ))
                     .child(
                         col()
                             .flex_1()
@@ -1648,23 +1926,20 @@ impl Notebook {
             .map(|article| article.title.clone())
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| reader.feed_title.clone());
-        let open_source = article.and_then(|article| article.url.clone()).or_else(|| {
-            self.feed
-                .states
-                .get(&reader.feed_url)
-                .and_then(|state| state.feed.as_ref())
-                .and_then(|feed| {
-                    feed.items
-                        .iter()
-                        .find(|item| item.id == reader.item_id)
-                        .and_then(|item| item.url.clone())
-                })
-        });
-        let open_source_refresh = open_source.clone();
-        let icon_url = reader
-            .feed_icon
-            .clone()
-            .or_else(|| icon_for(None, &reader.feed_url));
+        let open_source = if reader.web_page {
+            reader.source_url.clone()
+        } else {
+            article
+                .and_then(|article| article.url.clone())
+                .or_else(|| reader.source_url.clone())
+        };
+        let site_title = if reader.web_page {
+            article
+                .and_then(|article| article.site_name.as_deref())
+                .unwrap_or(&reader.feed_title)
+        } else {
+            &reader.feed_title
+        };
 
         let toolbar = row()
             .w_full()
@@ -1691,8 +1966,13 @@ impl Notebook {
                 .hover(|b| b.bg(c.wash).text_color(c.ink)),
             )
             .child(feed_icon_view(
-                icon_url.as_deref(),
-                &reader.feed_url,
+                reader.feed_icon.as_deref(),
+                &reader.site_url,
+                if reader.web_page {
+                    I::Newspaper
+                } else {
+                    I::Rss
+                },
                 26.,
                 w,
                 cx,
@@ -1707,7 +1987,7 @@ impl Notebook {
                             .truncate()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(reader.feed_title.clone()),
+                            .child(site_title.to_owned()),
                     )
                     .child(
                         div()
@@ -1732,20 +2012,14 @@ impl Notebook {
                     .hover(|b| b.bg(c.wash).text_color(c.ink)),
                 )
             })
-            .when_some(open_source_refresh, |bar, _| {
+            .when(open_source.is_some() && !reader.loading, |bar| {
                 bar.child(
                     tip_btn_plain(
                         cx,
                         "feed-reader-refresh",
                         icon(I::RefreshCw).size(px(16.)),
                         self.t("Odśwież artykuł", "Refresh article"),
-                        |s, _, cx| {
-                            let seq = s.feed.reader.as_ref().map(|r| r.seq);
-                            if seq.is_none() {
-                                return;
-                            }
-                            s.refresh_reader_force(cx);
-                        },
+                        |s, _, cx| s.refresh_reader_force(cx),
                     )
                     .size(px(32.))
                     .px_0()
@@ -1770,10 +2044,17 @@ impl Notebook {
                         .bg(c.wash)
                         .text_size(px(12.5))
                         .text_color(c.dim)
-                        .child(self.t(
-                            "Nie udało się odświeżyć artykułu — pokazano treść z kanału.",
-                            "Could not refresh the article — showing content from the feed.",
-                        )),
+                        .child(if reader.web_page {
+                            self.t(
+                                "Nie udało się odświeżyć artykułu. Pokazano zapisaną kopię.",
+                                "Could not refresh the article. Showing the saved copy.",
+                            )
+                        } else {
+                            self.t(
+                                "Nie udało się odświeżyć artykułu — pokazano treść z kanału.",
+                                "Could not refresh the article — showing content from the feed.",
+                            )
+                        }),
                 );
             }
             if let Some(hero) = article.hero_image.as_deref() {
@@ -2091,30 +2372,24 @@ impl Notebook {
         let Some(reader) = self.feed.reader.as_ref() else {
             return;
         };
-        let feed_url = reader.feed_url.clone();
-        let item_id = reader.item_id.clone();
+        if reader.web_page {
+            let url = reader.site_url.clone();
+            self.load_web_page(&url, false, true, cx);
+            cx.notify();
+            return;
+        }
         let fallback = reader.fallback.clone();
         let url = reader
             .article
             .as_ref()
             .and_then(|article| article.url.clone())
-            .or_else(|| {
-                self.feed
-                    .states
-                    .get(&feed_url)
-                    .and_then(|state| state.feed.as_ref())
-                    .and_then(|feed| {
-                        feed.items
-                            .iter()
-                            .find(|item| item.id == item_id)
-                            .and_then(|item| item.url.clone())
-                    })
-            });
+            .or_else(|| reader.source_url.clone());
         let Some(reader) = self.feed.reader.as_mut() else {
             return;
         };
-        reader.seq = reader.seq.wrapping_add(1);
-        let seq = reader.seq;
+        self.feed.reader_seq = self.feed.reader_seq.wrapping_add(1);
+        let seq = self.feed.reader_seq;
+        reader.seq = seq;
         let private = self.draft_private();
         self.load_reader_article(url, fallback, private, true, seq, cx);
         cx.notify();

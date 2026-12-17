@@ -1,5 +1,5 @@
 use notatnik_core::note_links::NoteLink;
-use notatnik_core::social_preview::PreviewSource;
+use notatnik_core::feed::validate_public_url;
 use notatnik_core::table_query::Query;
 mod assistance;
 
@@ -22,6 +22,7 @@ use std::time::Duration;
 pub enum RichEditorEvent {
     Change,
     Suggestions,
+    LinkPreview,
     OpenVariable(Vec<String>),
     OpenLink(NoteLink),
     OpenQuery(usize, usize, Query),
@@ -561,6 +562,7 @@ impl RichEditor {
                     self.link_preview_overrides
                         .insert(position, expected.clone());
                 }
+                cx.emit(RichEditorEvent::LinkPreview);
                 cx.notify();
             }
         } else if self.doc.toggle_link_preview(block, run, expected) {
@@ -1557,7 +1559,7 @@ impl RichEditor {
                     && self.link_is_compact(pos.block, run, &link)
                     && match &link {
                         NoteLink::Feed { .. } => true,
-                        NoteLink::Web { url, .. } => PreviewSource::for_url(url).is_some(),
+                        NoteLink::Web { url, .. } => validate_public_url(url.as_str()).is_some(),
                         _ => false,
                     }
                 {
@@ -2680,7 +2682,7 @@ impl Element for RichTextBlockElement {
                                         self.block_index,
                                         span.run_index,
                                         link,
-                                    ) && PreviewSource::for_url(url).is_some()
+                                    ) && validate_public_url(url.as_str()).is_some()
                                 }
                                 DisplaySpanKind::Link(link @ NoteLink::Feed { .. }) => self
                                     .editor

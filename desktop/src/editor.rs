@@ -236,6 +236,10 @@ impl Notebook {
                     cx.notify();
                 }
                 RichEditorEvent::Suggestions => cx.notify(),
+                RichEditorEvent::LinkPreview => {
+                    s.sync_note_feeds(cx);
+                    cx.notify();
+                }
                 RichEditorEvent::OpenQuery(block, run, query) => {
                     s.open_query(Some((*block, *run, query.clone())), w, cx);
                 }
@@ -1916,6 +1920,7 @@ impl Notebook {
         let body_state = body_entity.read(cx);
         let hidden = hidden_blocks(&body_state.doc.blocks);
         let mut social_previews = Vec::new();
+        let mut web_previews = Vec::new();
         let mut feed_previews = Vec::new();
         let mut preview_cards = HashMap::<usize, Vec<AnyElement>>::new();
         for (block, item) in body_state.doc.blocks.iter().enumerate() {
@@ -1945,6 +1950,8 @@ impl Notebook {
                     NoteLink::Web { url, .. } => {
                         if let Some(source) = PreviewSource::for_url(url) {
                             social_previews.push(((block, run), link.clone(), source));
+                        } else {
+                            web_previews.push(((block, run), link.clone(), url.to_string()));
                         }
                     }
                     NoteLink::Feed { url, .. } => {
@@ -1968,6 +1975,18 @@ impl Notebook {
                 .entry(position.0)
                 .or_default()
                 .push(card.into_any_element());
+        }
+        for (position, link, url) in web_previews {
+            if let Some(card) = self.web_article_card(
+                &body_entity,
+                position,
+                &link,
+                &url,
+                self.busy != Some(Effect::Save),
+                cx,
+            ) {
+                preview_cards.entry(position.0).or_default().push(card.into_any_element());
+            }
         }
         for (position, link, url) in feed_previews {
             let card = self.feed_widget(

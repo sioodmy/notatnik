@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
 use notatnik_core::note_links::NoteLink;
-use notatnik_core::social_preview::PreviewSource;
+use notatnik_core::feed::validate_public_url;
 use notatnik_core::table_query::Query;
 use std::{collections::HashMap, ops::Range};
 
@@ -625,13 +625,13 @@ pub fn parse_inline_runs(line: &str) -> Vec<Run> {
     parse_inline_inner(line, Marks::default())
 }
 
-fn standalone_social_link(line: &str) -> Option<Vec<Run>> {
+fn standalone_web_link(line: &str) -> Option<Vec<Run>> {
     let trimmed = line.trim();
     let link = NoteLink::web(trimmed)?;
     let NoteLink::Web { url, .. } = &link else {
         return None;
     };
-    PreviewSource::for_url(url)?;
+    validate_public_url(url.as_str())?;
     let start = line.len() - line.trim_start().len();
     let mut runs = Vec::new();
     if start > 0 {
@@ -652,7 +652,7 @@ fn standalone_social_link(line: &str) -> Option<Vec<Run>> {
 }
 
 fn parse_note_line_runs(line: &str) -> Vec<Run> {
-    standalone_social_link(line).unwrap_or_else(|| parse_inline_runs(line))
+    standalone_web_link(line).unwrap_or_else(|| parse_inline_runs(line))
 }
 
 const MARK_ORDER: [Mark; 3] = [Mark::Strike, Mark::Bold, Mark::Italic];
@@ -1824,7 +1824,7 @@ impl RichDoc {
         };
         *runs = match left.as_slice() {
             [Run::Text { text, marks }] if *marks == Marks::default() && right.is_empty() => {
-                standalone_social_link(text).unwrap_or(left)
+                standalone_web_link(text).unwrap_or(left)
             }
             _ => left,
         };
@@ -2317,9 +2317,10 @@ impl RichDoc {
         let Some(Block::Text { runs, .. }) = self.blocks.get(block) else {
             return false;
         };
-        let Some(Run::Link(NoteLink::Web { url, .. })) = runs.get(run) else {
+        let Some(Run::Link(NoteLink::Web { url, compact })) = runs.get(run) else {
             return false;
         };
+        let compact = *compact;
         if url.as_str() != expected_url {
             return false;
         }
@@ -2330,10 +2331,7 @@ impl RichDoc {
         if let Block::Text { runs, .. } = &mut self.blocks[block]
             && let Some(Run::Link(link)) = runs.get_mut(run)
         {
-            *link = NoteLink::Feed {
-                url,
-                compact: false,
-            };
+            *link = NoteLink::Feed { url, compact };
         }
         true
     }

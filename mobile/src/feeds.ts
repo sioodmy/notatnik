@@ -210,6 +210,7 @@ const privateFeedUrls = new Set<string>();
 const imageMemory = new Map<string, string>();
 const imageRequests = new Map<string, Promise<string | undefined>>();
 let generation = 0;
+let privateGeneration = 0;
 
 function notify(url: string) {
   for (const listener of feedListeners.get(url) ?? []) listener();
@@ -222,6 +223,7 @@ function setState(url: string, state: FeedLoadState) {
 
 export function clearFeedMemory() {
   generation++;
+  webRequests.clear();
   feedStates.clear();
   privateFeedUrls.clear();
   imageMemory.clear();
@@ -230,6 +232,10 @@ export function clearFeedMemory() {
 }
 
 export function clearPrivateFeedMemory() {
+  privateGeneration++;
+  for (const key of webRequests.keys()) {
+    if (key.startsWith('true:')) webRequests.delete(key);
+  }
   for (const url of Array.from(privateFeedUrls)) {
     feedStates.delete(url);
     notify(url);
@@ -305,19 +311,75 @@ export function refreshFeed(url: string, privateNote: boolean) {
   void ensureFeed(url, privateNote, true);
 }
 
-export async function probeFeedUrl(url: string, privateNote: boolean): Promise<string | undefined> {
-  const canonical = normalizeFeedUrl(url);
-  if (!canonical) return undefined;
+type WebPreviewResult =
+  | { kind: 'feed'; url: string; feed: Feed }
+  | { kind: 'article'; article: Article; error?: string }
+  | { kind: 'error'; error: string };
+
+const webRequests = new Map<string, Promise<WebPreviewResult>>();
+const ARTICLE_ACCEPT = 'text/html, application/xhtml+xml;q=0.9, text/plain;q=0.5, */*;q=0.2';
+const WEB_PREVIEW_ACCEPT = 'text/html, application/xhtml+xml, application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, */*;q=0.5';
+
+export async function loadWebPreview(url: string, privateNote: boolean, force = false): Promise<WebPreviewResult> {
+  const canonical = validatePublicUrl(url);
+  if (!canonical) return { kind: 'error', error: 'blocked' };
+  const key = `${privateNote}:${canonical}`;
+  const pending = webRequests.get(key);
+  if (pending) return pending;
+  const request = fetchWebPreview(canonical, privateNote, force);
+  webRequests.set(key, request);
   try {
-    const feed = await fetchFeedData(canonical);
-    const fetchedAt = Date.now();
-    if (privateNote) privateFeedUrls.add(canonical);
-    const previous = feedStates.get(canonical);
-    setState(canonical, { feed, fetchedAt, loading: false, fromCache: false, request: (previous?.request ?? 0) + 1 });
-    if (!privateNote) writeCache('feed', canonical, feed, fetchedAt);
-    return canonical;
-  } catch {
-    return undefined;
+    return await request;
+  } finally {
+    if (webRequests.get(key) === request) webRequests.delete(key);
+  }
+}
+
+async function fetchWebPreview(canonical: string, privateNote: boolean, force: boolean): Promise<WebPreviewResult> {
+  pruneOnce();
+  const cached = !privateNote ? await readCache<Article>('web-article', canonical) : undefined;
+  if (cached && !force && Date.now() - cached.fetchedAt < ARTICLE_TTL) {
+    return { kind: 'article', article: cached.data };
+  }
+  try {
+    const response = await fetchLimited(canonical, WEB_PREVIEW_ACCEPT, MAX_ARTICLE_BYTES);
+    const base64 = Buffer.from(response.bytes).toString('base64');
+    const feed = response.bytes.byteLength <= MAX_FEED_BYTES
+      ? await parseFeed(base64, response.finalUrl, response.contentType).catch(() => undefined) as Feed | undefined
+      : undefined;
+    if (feed) {
+      const fetchedAt = Date.now();
+      if (!privateNote) writeCache('feed', canonical, feed, fetchedAt);
+      return { kind: 'feed', url: canonical, feed };
+    }
+    const article = await extractResponseArticle(response, base64);
+    if (!privateNote) writeCache('web-article', canonical, article);
+    return { kind: 'article', article };
+  } catch (error) {
+    const code = errorCode(error);
+    return cached ? { kind: 'article', article: cached.data, error: code } : { kind: 'error', error: code };
+  }
+}
+
+export async function probeFeedUrl(url: string, privateNote: boolean): Promise<string | undefined> {
+  const scope = generation;
+  const privateScope = privateGeneration;
+  const result = await loadWebPreview(url, privateNote);
+  if (result.kind !== 'feed' || scope !== generation || (privateNote && privateScope !== privateGeneration)) return;
+  const previous = feedStates.get(result.url);
+  if (privateNote) privateFeedUrls.add(result.url);
+  setState(result.url, { feed: result.feed, fetchedAt: Date.now(), loading: false, fromCache: false, request: (previous?.request ?? 0) + 1 });
+  return result.url;
+}
+
+async function extractResponseArticle(
+  response: Awaited<ReturnType<typeof fetchLimited>>,
+  base64 = Buffer.from(response.bytes).toString('base64'),
+): Promise<Article> {
+  try {
+    return await extractArticle(base64, response.finalUrl, response.contentType) as Article;
+  } catch (error) {
+    throw new Error(errorCode(error) === 'feed-unsupported' ? 'feed-unsupported' : 'invalid');
   }
 }
 
@@ -367,19 +429,10 @@ export async function loadFeedArticle(
   try {
     const response = await fetchLimited(
       url,
-      'text/html, application/xhtml+xml;q=0.9, text/plain;q=0.5, */*;q=0.2',
+      ARTICLE_ACCEPT,
       MAX_ARTICLE_BYTES,
     );
-    let extracted: Article;
-    try {
-      extracted = await extractArticle(
-        Buffer.from(response.bytes).toString('base64'),
-        response.finalUrl,
-        response.contentType,
-      ) as Article;
-    } catch {
-      throw new Error('invalid');
-    }
+    const extracted = await extractResponseArticle(response);
     let merged: Article;
     try {
       merged = await mergeArticle(JSON.stringify(fallback), JSON.stringify(extracted)) as Article;

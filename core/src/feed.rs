@@ -1407,6 +1407,14 @@ fn is_block_tag(tag: &str) -> bool {
 }
 
 fn is_boilerplate_container(tag: &str, class: &str, id: &str) -> bool {
+    if class.split_ascii_whitespace().any(|name| {
+        matches!(
+            name,
+            "hatnote" | "disambig" | "infobox" | "navbox" | "mw-editsection"
+        )
+    }) {
+        return true;
+    }
     let marker = format!("{} {}", class, id).to_ascii_lowercase();
     let boilerplate = [
         "share",
@@ -1474,13 +1482,10 @@ fn collect_nodes(node: &Handle, out: &mut Vec<Handle>) {
     }
 }
 
-fn extract_title(html: &str) -> String {
-    let dom = parse_html(html);
+fn extract_title(nodes: &[Handle]) -> String {
     let mut title = String::new();
     let mut og_title = String::new();
     let mut h1 = String::new();
-    let mut nodes = Vec::new();
-    collect_nodes(&dom.document, &mut nodes);
     for node in nodes {
         if let NodeData::Element { name, attrs, .. } = &node.data {
             let tag = name.local.as_ref().to_ascii_lowercase();
@@ -1502,9 +1507,9 @@ fn extract_title(html: &str) -> String {
                     og_title = content;
                 }
             } else if tag == "title" && title.is_empty() {
-                title = collect_text(&node);
+                title = collect_text(node);
             } else if tag == "h1" && h1.is_empty() {
-                h1 = collect_text(&node);
+                h1 = collect_text(node);
             }
         }
     }
@@ -1527,11 +1532,8 @@ struct ArticleMetadata {
     canonical: Option<String>,
 }
 
-fn extract_meta(html: &str) -> ArticleMetadata {
-    let dom = parse_html(html);
+fn extract_meta(nodes: &[Handle]) -> ArticleMetadata {
     let mut metadata = ArticleMetadata::default();
-    let mut nodes = Vec::new();
-    collect_nodes(&dom.document, &mut nodes);
     for node in nodes {
         if let NodeData::Element { name, attrs, .. } = &node.data {
             let tag = name.local.as_ref().to_ascii_lowercase();
@@ -1886,13 +1888,24 @@ pub fn extract_article(bytes: &[u8], url: &str, content_type: Option<&str>) -> R
     if bytes.len() > MAX_ARTICLE_BYTES {
         bail!("Page is too large");
     }
+    if let Some(media_type) = content_type.and_then(|value| value.split(';').next())
+        && !media_type.trim().is_empty()
+        && !matches!(
+            media_type.trim().to_ascii_lowercase().as_str(),
+            "text/html" | "application/xhtml+xml" | "text/plain"
+        )
+    {
+        bail!("Page is not HTML or text");
+    }
     let html = decode_text(bytes, content_type);
     if html.trim().is_empty() {
         bail!("Empty page");
     }
     let dom = parse_html(&html);
-    let title = extract_title(&html);
-    let metadata = extract_meta(&html);
+    let mut nodes = Vec::new();
+    collect_nodes(&dom.document, &mut nodes);
+    let title = extract_title(&nodes);
+    let metadata = extract_meta(&nodes);
     let hero_image = metadata.hero.and_then(|raw| resolve_url(&base, &raw));
     let canonical_url = metadata
         .canonical
@@ -1903,7 +1916,13 @@ pub fn extract_article(bytes: &[u8], url: &str, content_type: Option<&str>) -> R
     converter.walk(&root);
     converter.flush_inline();
     let blocks = postprocess_blocks(converter.blocks);
-    if blocks.is_empty() {
+    let has_text = blocks.iter().any(|block| match block {
+        ArticleBlock::Paragraph { spans } | ArticleBlock::Quote { spans } => has_prose(spans),
+        ArticleBlock::List { items, .. } => items.iter().any(|item| has_prose(item)),
+        ArticleBlock::Code { text } => !text.trim().is_empty(),
+        _ => false,
+    });
+    if !has_text {
         bail!("Could not find article text");
     }
     let title = if title.is_empty() {
@@ -1937,6 +1956,12 @@ pub fn extract_article(bytes: &[u8], url: &str, content_type: Option<&str>) -> R
     ))
 }
 
+fn has_prose(spans: &[Span]) -> bool {
+    spans
+        .iter()
+        .any(|span| span.href.is_none() && span.text.chars().any(char::is_alphanumeric))
+}
+
 fn finish_article(
     title: String,
     byline: Option<String>,
@@ -1949,7 +1974,7 @@ fn finish_article(
     let excerpt = blocks
         .iter()
         .find_map(|block| match block {
-            ArticleBlock::Paragraph { spans } => Some(
+            ArticleBlock::Paragraph { spans } if has_prose(spans) => Some(
                 spans
                     .iter()
                     .map(|span| span.text.as_str())
@@ -2263,6 +2288,43 @@ mod tests {
             Some("https://example.net/img.png")
         );
         assert!(json.items[0].full_content);
+    }
+
+    #[test]
+    fn encyclopedia_preview_starts_with_article_prose() {
+        let html = br#"<title>Orbit</title><main>
+          <div class="disambig">See also other uses of the word.</div>
+          <table class="infobox"><tr><td>Catalog data</td></tr></table>
+          <p>An orbit is the path of a body moving around another body.</p>
+          <div><h2>Examples</h2><span class="mw-editsection"><a href="/edit">Edit</a></span></div>
+          <p>Moons orbit planets such as <a href="/wiki/Earth">Earth</a>.</p>
+          <table class="navbox"><tr><td>More topics</td></tr></table>
+        </main>"#;
+        let article =
+            extract_article(html, "https://example.org/wiki/Orbit", Some("text/html")).unwrap();
+        assert_eq!(
+            article.excerpt,
+            "An orbit is the path of a body moving around another body."
+        );
+        let body = format!("{:?}", article.blocks);
+        assert!(body.contains("https://example.org/wiki/Earth"));
+        for chrome in ["other uses", "Catalog data", "Edit", "More topics"] {
+            assert!(!body.contains(chrome), "{chrome} leaked into the article");
+        }
+    }
+
+    #[test]
+    fn article_extraction_rejects_non_pages_and_link_only_directories() {
+        let url = "https://example.org/";
+        assert!(extract_article(b"%PDF-1.6", url, Some("application/pdf")).is_err());
+        assert!(
+            extract_article(
+                br#"<title>Directory</title><main><p><a href="/news">News</a></p></main>"#,
+                url,
+                Some("text/html"),
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -3,9 +3,9 @@ import { ActivityIndicator, Linking, Platform, Pressable, ScrollView, StyleSheet
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { FeedImage } from './FeedImage';
 import { formatFeedDate } from './feedFormat';
-import { errorCode, loadFeedArticle, type Article, type ArticleBlock, type Feed, type FeedItem, type FeedSpan } from './feeds';
+import { errorCode, loadFeedArticle, loadWebPreview, type Article, type ArticleBlock, type Feed, type FeedItem, type FeedSpan } from './feeds';
 
-import { faviconUrl } from './noteLinks';
+import { faviconUrl, webParts } from './noteLinks';
 import { Action, Icon, Layer, Txt, styles, typeface, useBack, useUI } from './ui';
 
 function openUrl(url: string) {
@@ -100,9 +100,10 @@ function BlockView({ block, skipHero, heroImage, privateNote }: {
   }
 }
 
-function ReaderContent({ article, error, privateNote }: {
+function ReaderContent({ article, error, web, privateNote }: {
   article: Article;
   error?: string;
+  web: boolean;
   privateNote: boolean;
 }) {
   const { c, t, language } = useUI();
@@ -115,7 +116,9 @@ function ReaderContent({ article, error, privateNote }: {
     showsVerticalScrollIndicator={false}>
     <View style={{ width: '100%', maxWidth: 682, gap: 18 }}>
       {!!error && <View style={{ paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10, backgroundColor: c.wash }}>
-        <Txt muted style={{ fontSize: 12.5 }}>{t('Nie udało się odświeżyć artykułu — pokazano treść z kanału.', 'Could not refresh the article — showing content from the feed.')}</Txt>
+        <Txt muted style={{ fontSize: 12.5 }}>{web
+          ? t('Nie udało się odświeżyć artykułu. Pokazano zapisaną kopię.', 'Could not refresh the article. Showing the saved copy.')
+          : t('Nie udało się odświeżyć artykułu — pokazano treść z kanału.', 'Could not refresh the article — showing content from the feed.')}</Txt>
       </View>}
       {!!article.heroImage && <FeedImage url={article.heroImage} privateNote={privateNote}
         style={{ width: '100%', aspectRatio: 16 / 9, borderRadius: 18 }} />}
@@ -147,24 +150,35 @@ function ReaderContent({ article, error, privateNote }: {
   </ScrollView>;
 }
 
-export function FeedReader({ feed, item, privateNote, close }: {
-  feed: Feed;
-  item: FeedItem;
+export type ReaderSource =
+  | { kind: 'feed'; feed: Feed; item: FeedItem }
+  | { kind: 'web'; url: string; article: Article; error?: string };
+
+export function FeedReader({ source, privateNote, close }: {
+  source: ReaderSource;
   privateNote: boolean;
   close: () => void;
 }) {
   const { c, t } = useUI();
-  const [article, setArticle] = useState<Article>();
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string>();
+  const web = source.kind === 'web';
+  const [article, setArticle] = useState<Article | undefined>(() => web ? source.article : undefined);
+  const [loading, setLoading] = useState(!web);
+  const [error, setError] = useState<string | undefined>(() => web ? source.error : undefined);
   const [refreshCount, setRefreshCount] = useState(0);
   useBack(close);
 
   useEffect(() => {
+    if (source.kind === 'web' && !refreshCount) return;
     let active = true;
     setLoading(true);
     setError(undefined);
-    void loadFeedArticle(feed, item, privateNote, refreshCount > 0).then(result => {
+    const load = async () => {
+      if (source.kind === 'feed') return loadFeedArticle(source.feed, source.item, privateNote, refreshCount > 0);
+      const result = await loadWebPreview(source.url, privateNote, true);
+      if (result.kind === 'article') return result;
+      throw new Error(result.kind === 'error' ? result.error : 'invalid');
+    };
+    void load().then(result => {
       if (!active) return;
       setArticle(result.article);
       setError(result.error);
@@ -172,15 +186,17 @@ export function FeedReader({ feed, item, privateNote, close }: {
     }).catch(err => {
       if (!active) return;
       setError(errorCode(err));
-      setArticle(undefined);
+      if (source.kind === 'feed') setArticle(undefined);
       setLoading(false);
     });
     return () => { active = false; };
-  }, [feed, item, privateNote, refreshCount]);
+  }, [source, privateNote, refreshCount]);
 
-  const openLink = article?.url || item.url || feed.siteUrl || undefined;
-  const faviconBase = feed.siteUrl || item.url;
-  const feedIcon = feed.iconUrl || (faviconBase ? faviconUrl({ kind: 'feed', url: faviconBase }) : undefined);
+  const openLink = web ? source.url : article?.url || source.item.url || source.feed.siteUrl;
+  const faviconBase = web ? source.url : source.feed.siteUrl || source.item.url;
+  const feedIcon = (!web && source.feed.iconUrl) || (faviconBase ? faviconUrl({ kind: 'feed', url: faviconBase }) : undefined);
+  const icon = web ? 'newspaper-outline' : 'logo-rss';
+  const siteTitle = web ? article?.siteName || webParts(source.url)?.[2] : source.feed.title;
   const hasArticle = !!article && (article.blocks.length > 0 || !error);
 
   return <Layer>
@@ -189,12 +205,12 @@ export function FeedReader({ feed, item, privateNote, close }: {
       <View style={[styles.center, { width: 26, height: 26, borderRadius: 8, backgroundColor: c.tint, overflow: 'hidden' }]}>
         {feedIcon
           ? <FeedImage url={feedIcon} privateNote={privateNote} style={{ width: 26, height: 26, borderRadius: 8 }}
-              fallback={<Icon name="logo-rss" size={14} color={c.accent} />} />
-          : <Icon name="logo-rss" size={14} color={c.accent} />}
+              fallback={<Icon name={icon} size={14} color={c.accent} />} />
+          : <Icon name={icon} size={14} color={c.accent} />}
       </View>
       <View style={styles.grow}>
-        <Txt numberOfLines={1} style={{ fontSize: 13, fontWeight: '700' }}>{feed.title}</Txt>
-        <Txt muted numberOfLines={1} style={{ fontSize: 11 }}>{article?.title || item.title}</Txt>
+        <Txt numberOfLines={1} style={{ fontSize: 13, fontWeight: '700' }}>{siteTitle}</Txt>
+        <Txt muted numberOfLines={1} style={{ fontSize: 11 }}>{article?.title || (web ? source.article.title : source.item.title)}</Txt>
       </View>
       {loading
         ? <ActivityIndicator size="small" color={c.dim} style={{ width: 40 }} />
@@ -203,7 +219,7 @@ export function FeedReader({ feed, item, privateNote, close }: {
       {!!openLink && <Action icon="open-outline" label={t('Otwórz na stronie źródła', 'Open original page')}
         onPress={() => openUrl(openLink)} color={c.dim} size={18} style={{ marginLeft: -6 }} />}
     </View>
-    {hasArticle && article ? <ReaderContent article={article} error={error} privateNote={privateNote} /> : loading ? (
+    {hasArticle && article ? <ReaderContent article={article} error={error} web={web} privateNote={privateNote} /> : loading ? (
       <View style={{ flex: 1, alignItems: 'center', paddingHorizontal: 22, paddingTop: 12 }}>
         <View style={{ width: '100%', maxWidth: 682, gap: 14 }}>
           <View style={{ height: 12, width: 96, borderRadius: 6, backgroundColor: c.wash }} />

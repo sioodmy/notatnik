@@ -1,8 +1,7 @@
 import { formulaMarkup, parseFormula } from './formulaMarkup';
 import { parseQuery, queryMarkup, queryResult, type TableQuery } from './tableQuery';
 import type { TableSource } from './formData';
-import { linkMarkup, linkPill, parseNoteLink, webLink, type NoteLink } from './noteLinks';
-import { socialPreviewSource } from './socialPreviews';
+import { linkMarkup, linkPill, parseNoteLink, validatePublicUrl, webLink, type NoteLink } from './noteLinks';
 import { maskVariableSyntax } from './variables';
 import { formatDate, parseTag, tagText, type Tag } from './dates';
 
@@ -330,9 +329,9 @@ export function serializeInlineRuns(runs: InlineRun[]): string {
 const headingAnyPattern = /^#{1,3} /;
 const taskLinePattern = /^- \[([ xX])\](?: |$)/;
 
-function standaloneSocialLink(line: string): InlineRun[] | undefined {
+function standaloneWebLink(line: string): InlineRun[] | undefined {
   const link = webLink(line);
-  if (!link || !socialPreviewSource(link)) return;
+  if (!link || !validatePublicUrl(link.url)) return;
   const left = line.slice(0, line.length - line.trimStart().length);
   const right = line.slice(left.length + link.url.length);
   const runs: InlineRun[] = [];
@@ -343,7 +342,7 @@ function standaloneSocialLink(line: string): InlineRun[] | undefined {
 }
 
 function parseNoteLineRuns(line: string): InlineRun[] {
-  return standaloneSocialLink(line) ?? parseInlineRuns(line);
+  return standaloneWebLink(line) ?? parseInlineRuns(line);
 }
 
 function blockPrefix(line: string): { kind: TextBlockKind; length: number; level?: number; checked?: boolean; disclosure?: boolean } {
@@ -1052,7 +1051,7 @@ export function splitBlockOnEnter(
   const first = leftRuns[0];
   const standalone = !rightRuns.length && leftRuns.length === 1 && first?.type === 'text' &&
     !first.marks.bold && !first.marks.italic && !first.marks.strike
-    ? standaloneSocialLink(first.text) : undefined;
+    ? standaloneWebLink(first.text) : undefined;
   const leftBlock: TextBlock = { ...block, runs: standalone ?? leftRuns, level: block.kind === 'heading' ? block.level : undefined };
   const rightBlock: TextBlock = {
     id: newBlockId(),

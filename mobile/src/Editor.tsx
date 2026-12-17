@@ -12,14 +12,15 @@ import { FormEditor, NoteForm, type SubmitResponse } from './NoteForm';
 import { newForm, readForm, responseError, tableSources, type TableForm, type TableSource } from './formData';
 import { NoteTable, TableEditor, type TableChange, type TableEdit } from './NoteTable';
 import { maxBytes as maxTableBytes, readTable, validTable, type Table } from './tableData';
-import { draftSearchId, feedLink, linkLabel, linkMarkup, positionLink, resolvePosition, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
+import { draftSearchId, feedLink, linkLabel, linkMarkup, positionLink, resolvePosition, validatePublicUrl, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
 import { SocialPreview } from './SocialPreview';
 import { socialPreviewSource } from './socialPreviews';
 import { FlashcardEditor, Flashcards, type DeckChange, type DeckEdit } from './Flashcards';
 import { readDeck, validTitle as validDeckTitle, type Deck } from './flashcardData';
-import { FeedReader } from './FeedReader';
+import { FeedReader, type ReaderSource } from './FeedReader';
+import { WebPreview } from './WebPreview';
 import { FeedWidget } from './FeedWidget';
-import { clearPrivateFeedMemory, probeFeedUrl, type Feed, type FeedItem } from './feeds';
+import { clearPrivateFeedMemory, probeFeedUrl, type Article, type Feed, type FeedItem } from './feeds';
 import { Search, lineLabel } from './Search';
 import { headingChoices, resolveHeading } from './headingChoices';
 import { randomUUID } from 'expo-crypto';
@@ -605,7 +606,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const [fullTable, setFullTable] = useState<string>();
   const [formEdit, setFormEdit] = useState<string>();
   const [tableEdit, setTableEdit] = useState<{ id: string; edit: TableEdit }>();
-  const [reader, setReader] = useState<{ feed: Feed; item: FeedItem; privateNote: boolean }>();
+  const [reader, setReader] = useState<ReaderSource>();
   const [variablePreview, setVariablePreview] = useState<{ body: string; base?: VariableBook; view: VariableBook }>();
   const savedBody = remote?.body ?? original?.body;
   useEffect(() => {
@@ -723,7 +724,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
 
   const toggleLinkPreview = useCallback((id: string, index: number, expected: PreviewLink) => {
     if (saving) return;
-    if (expected.kind === 'web' && !socialPreviewSource(expected)) return;
+    if (expected.kind === 'web' && !validatePublicUrl(expected.url)) return;
     const current = blocksRef.current;
     const block = current.find(item => item.id === id);
     if (block?.type !== 'text') return;
@@ -1914,6 +1915,13 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
   const probeSkipRef = useRef<Set<string> | null>(null);
   const probedRef = useRef(new Set<string>());
   const probingRef = useRef(new Set<string>());
+  const probeActive = useRef(false);
+  const canUpgradeLinks = useRef(false);
+  canUpgradeLinks.current = !readOnly && !saving;
+  useEffect(() => {
+    probeActive.current = true;
+    return () => { probeActive.current = false; };
+  }, []);
   useEffect(() => {
     if (probeSkipRef.current === null) {
       const skip = new Set<string>();
@@ -1928,10 +1936,9 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     }
     if (readOnly || saving) return;
     const skip = probeSkipRef.current;
-    let active = true;
     for (const block of blocks) {
       if (block.type !== 'text') continue;
-      block.runs.forEach((run, runIndex) => {
+      block.runs.forEach(run => {
         if (run.type !== 'link' || !('kind' in run.link) || run.link.kind !== 'web') return;
         const link = run.link;
         if (socialPreviewSource(link) || probingRef.current.has(link.url) || probedRef.current.has(link.url) || skip.has(link.url)) return;
@@ -1939,22 +1946,26 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
         void probeFeedUrl(link.url, !!original?.hidden).then(canonical => {
           probingRef.current.delete(link.url);
           probedRef.current.add(link.url);
-          if (!active || !canonical) return;
-          const current = blocksRef.current;
-          const target = current.find(item => item.id === block.id);
-          if (!target || target.type !== 'text') return;
-          const candidate = target.runs[runIndex];
-          if (!candidate || candidate.type !== 'link' || !('kind' in candidate.link) || candidate.link.kind !== 'web'
-            || candidate.link.url !== link.url) return;
+          if (!probeActive.current || !canUpgradeLinks.current || !canonical) return;
           const replacement = feedLink(canonical);
           if (!replacement) return;
-          const runs = target.runs.slice();
-          runs[runIndex] = { type: 'link', link: replacement };
-          commitBlocks(current.map(item => item.id === target.id ? { ...target, runs } : item));
+          const current = blocksRef.current;
+          let changed = false;
+          const next = current.map(item => {
+            if (item.type !== 'text') return item;
+            let replaced = false;
+            const runs = item.runs.map(run => {
+              if (run.type !== 'link' || !('kind' in run.link) || run.link.kind !== 'web' || run.link.url !== link.url) return run;
+              replaced = true;
+              return { ...run, link: { ...replacement, compact: run.link.compact } };
+            });
+            changed ||= replaced;
+            return replaced ? { ...item, runs } : item;
+          });
+          if (changed) commitBlocks(next);
         });
       });
     }
-    return () => { active = false; };
   }, [blocks, readOnly, saving, original?.id, original?.hidden, commitBlocks]);
 
   useEffect(() => {
@@ -1964,8 +1975,13 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
 
   const openFeedReader = useCallback((feed: Feed, item: FeedItem) => {
     Keyboard.dismiss();
-    setReader({ feed, item, privateNote: !!original?.hidden });
-  }, [original?.hidden]);
+    setReader({ kind: 'feed', feed, item });
+  }, []);
+
+  const openWebReader = useCallback((url: string, article: Article, error?: string) => {
+    Keyboard.dismiss();
+    setReader({ kind: 'web', url, article, error });
+  }, []);
 
   const firstTextIndex = useMemo(() => blocks.findIndex(b => b.type === 'text'), [blocks]);
   const hasHeadings = useMemo(() => blocks.some(block => headingLevel(block) !== undefined), [blocks]);
@@ -2167,11 +2183,16 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
               }
               if (link.kind === 'web') {
                 const source = socialPreviewSource(link);
-                if (!source) return [];
-                const key = `${runIndex}:${source.endpoint}`;
-                if (!isLinkCompact(item.id, runIndex, link)) return [<SocialPreview key={key} link={link} source={source}
-                  open={() => followLink(link)}
-                  collapse={!saving ? () => toggleLinkPreview(item.id, runIndex, link) : undefined} />];
+                if (!source && !validatePublicUrl(link.url)) return [];
+                const privateNote = !!original?.hidden;
+                const key = `${runIndex}:${source?.endpoint ?? link.url}:${privateNote}`;
+                if (!isLinkCompact(item.id, runIndex, link)) {
+                  const collapse = !saving ? () => toggleLinkPreview(item.id, runIndex, link) : undefined;
+                  return source
+                    ? [<SocialPreview key={key} link={link} source={source} open={() => followLink(link)} collapse={collapse} />]
+                    : [<WebPreview key={key} link={link} privateNote={privateNote} open={() => followLink(link)}
+                        read={(article, error) => openWebReader(link.url, article, error)} collapse={collapse} />];
+                }
                 if (focusedBlockId !== item.id || readOnly) return [];
                 return [<Pressable key={key} accessibilityRole="button"
                   accessibilityLabel={t('Rozwiń podgląd', 'Expand preview')}
@@ -2535,8 +2556,8 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
         openCanvas={(card, media) => openCanvas(media, card)} remove={removeBoard} />}
       {tool?.type === 'canvas' && <Canvas key={tool.media?.id ?? tool.card ?? 'new'} media={tool.media}
         scene={tool.scene} close={closeTool} save={saveCanvas} />}
-      {reader && <FeedReader key={`${reader.feed.title}:${reader.item.id}`} feed={reader.feed} item={reader.item}
-        privateNote={reader.privateNote} close={() => setReader(undefined)} />}
+      {reader && <FeedReader key={reader.kind === 'web' ? reader.url : `${reader.feed.title}:${reader.item.id}`} source={reader}
+        privateNote={!!original?.hidden} close={() => setReader(undefined)} />}
     </>
   );
 }

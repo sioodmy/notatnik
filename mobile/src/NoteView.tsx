@@ -1,7 +1,7 @@
 import { InlineFormula } from './InlineFormula';
 import { tableSources, type TableSource } from './formData';
 import { querySizes, type TableQuery } from './tableQuery';
-import { faviconUrl, linkLabel, resolvePosition, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
+import { faviconUrl, linkLabel, resolvePosition, validatePublicUrl, type FeedLink, type NoteLink, type PositionLink, type WebLink } from './noteLinks';
 import { LinearGradient } from 'expo-linear-gradient';
 import { memo, useMemo, useState } from 'react';
 import { Image, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
@@ -10,7 +10,6 @@ import { MediaBlock, type ShowStory } from './Media';
 import type { AudioPolicy, Book, Draft, Media, Note } from './model';
 import { parseBlockLine, projectBlock, resolveQueries, withoutLinkLabels } from './richText';
 import { mediaPattern, snippet, type Range } from './text';
-import { socialPreviewSource } from './socialPreviews';
 import { extractTimesForDateRanges, splitTextByTimeMatches } from './timeNlp';
 import { InlineVariable, variableChipArrow, variableChipContent, variableChipExtraWidth, variableChipHeight, variableChipOperation, variableChipText, variableChipValue } from './VariableView';
 import { projectVariables, type VariableChip } from './variables';
@@ -131,7 +130,7 @@ export function Paragraph({ line, querySources, onQuery, onFormula, press, toggl
             const pillWidth = dateWidths[`link:${fontScale}:${width}:${linkLabel(link)}`];
             const linkKind = 'kind' in link ? link.kind : undefined;
             const expandable = linkKind === 'feed' ||
-              (linkKind === 'web' && !!socialPreviewSource(link as WebLink));
+              (linkKind === 'web' && !!validatePublicUrl((link as WebLink).url));
             const expand = linkKind && (linkKind === 'web' || linkKind === 'feed') && onExpandLink &&
               (isLinkCompact?.(span.runIndex, link as WebLink | FeedLink) ?? (link as WebLink | FeedLink).compact) && expandable
               ? () => onExpandLink(span.runIndex, link as WebLink | FeedLink) : undefined;

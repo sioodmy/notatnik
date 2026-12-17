@@ -540,6 +540,9 @@ impl Engine {
             return Ok(());
         }
         let vault_changed = book.data.vault != vault;
+        if vault_changed {
+            book.pin_length = None;
+        }
         {
             let mut db = self.db()?;
             ensure!(
@@ -723,6 +726,7 @@ impl Engine {
                 .unwrap_or_default();
             books.push(json!({"id":b.id,"name":b.data.name,"color":b.data.color,
                 "unlocked":self.keys.contains_key(&b.id),"protected":b.data.vault.is_some(),
+                "pinLength":b.pin_length,
                 "connected":b.connection.is_some(),"readOnly":b.read_only(),"address":address,
                 "devices":devices,
                 "listening":address.is_some_and(|a|self.listeners.contains_key(&a))}));
@@ -789,7 +793,7 @@ impl Engine {
     }
 
     pub fn execute(&mut self, command: Value) -> Result<Value> {
-        if command["op"] == "renderInlineMath" {
+        if matches!(command["op"].as_str(), Some("renderInlineMath" | "renderCanvasLatex")) {
             let source = command["source"]
                 .as_str()
                 .ok_or_else(|| anyhow!("Missing formula"))?;
@@ -797,7 +801,12 @@ impl Engine {
                 .as_u64()
                 .and_then(|value| u32::try_from(value).ok())
                 .unwrap_or(0);
-            return Ok(serde_json::to_value(inline_math::render(source, color))?);
+            let formula = if command["op"] == "renderCanvasLatex" {
+                inline_math::render_latex(source, color)
+            } else {
+                inline_math::render(source, color)
+            };
+            return Ok(serde_json::to_value(formula)?);
         }
         ensure!(
             command["op"] != "saveNote" || command["subnote"].is_null(),
@@ -1314,30 +1323,36 @@ impl Engine {
             Unlock { book_id, password } => {
                 let password = Zeroizing::new(password);
                 let b = Arc::make_mut(&mut next).book_mut(book_id)?;
+                let pin_length = Vault::pin_length(&password);
                 if let Some(v) = &b.data.vault {
                     let key = v.unlock(&password)?;
                     for entry in b.data.notes.iter().filter(|n| n.hidden()) {
                         entry.read(Some(&key))?;
                     }
-                    self.keys.insert(book_id, key);
-                    self.indexed_library = Weak::new();
-                    return self.snapshot(&next, None, base, None);
-                }
-                b.writable()?;
-                let shared = b
-                    .connection
-                    .as_ref()
-                    .map(Connection::shared_vault)
-                    .transpose()?
-                    .flatten();
-                let (vault, key) = if let Some(vault) = shared {
-                    let key = vault.unlock(&password)?;
-                    (vault, key)
+                    if b.pin_length == pin_length {
+                        self.keys.insert(book_id, key);
+                        self.indexed_library = Weak::new();
+                        return self.snapshot(&next, None, base, None);
+                    }
+                    key_update = Some((book_id, key));
                 } else {
-                    Vault::create(&password)?
-                };
-                b.data.vault = Some(vault);
-                key_update = Some((book_id, key));
+                    b.writable()?;
+                    let shared = b
+                        .connection
+                        .as_ref()
+                        .map(Connection::shared_vault)
+                        .transpose()?
+                        .flatten();
+                    let (vault, key) = if let Some(vault) = shared {
+                        let key = vault.unlock(&password)?;
+                        (vault, key)
+                    } else {
+                        Vault::create(&password)?
+                    };
+                    b.data.vault = Some(vault);
+                    key_update = Some((book_id, key));
+                }
+                b.pin_length = pin_length;
             }
             Lock { book_id } => {
                 if let Some(id) = book_id {
@@ -1742,6 +1757,7 @@ impl Engine {
         }
         if let Some((id, key)) = key_update {
             self.keys.insert(id, key);
+            self.indexed_library = Weak::new();
         }
         if let Some(id) = close_vault {
             self.keys.remove(&id);

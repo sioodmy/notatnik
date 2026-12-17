@@ -6,6 +6,7 @@ import type { Book, Draft, Hit, Note, Snapshot } from './model';
 import { draftSearchId } from './noteLinks';
 import { mediaPattern, snippet } from './text';
 import { Action, Button, Field, Icon, Layer, Txt, pageInset, styles, useBack, useUI } from './ui';
+import { PrivacyBadge } from './Privacy';
 
 type Destinations = {
   draft: Draft;
@@ -179,6 +180,7 @@ export function Search({ data, book, open, destinations, close, anchor }: {
             <View style={[styles.row, { gap: 7 }]}>
               {!!note.emoji && <Txt style={{ fontSize: 20 }}>{note.emoji}</Txt>}
               <Txt numberOfLines={1} style={[styles.grow, { fontSize: 16, fontWeight: '600' }]}>{note.title || t('Bez tytułu', 'Untitled')}</Txt>
+              {note.hidden && <PrivacyBadge />}
               {(!destinations || item.line > 0) && <Txt muted style={{ fontSize: 12 }}>
                 {item.line ? `${t('Wiersz', 'Line')} ${item.line}` : t('Tytuł', 'Title')}
               </Txt>}

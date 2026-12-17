@@ -197,12 +197,12 @@ export function Group({ title, children }: { title: string; children: ReactNode 
   </View>;
 }
 
-export function Segments<T extends string | number>({ items, value, onChange }: {
-  items: [T, string][]; value: T | null; onChange: (value: T) => void;
+export function Segments<T extends string | number>({ items, value, onChange, disabled }: {
+  items: [T, string][]; value: T | null; onChange: (value: T) => void; disabled?: boolean;
 }) {
   const { c } = useUI();
   return <View style={[styles.row, { padding: 4, backgroundColor: c.wash, borderRadius: 14, gap: 2 }]}>
-    {items.map(([v, title]) => <Pressable key={v} onPress={() => onChange(v)} accessibilityRole="button" accessibilityState={{ selected: v === value }}
+    {items.map(([v, title]) => <Pressable key={v} onPress={() => onChange(v)} disabled={disabled} accessibilityRole="button" accessibilityState={{ selected: v === value, disabled }}
       style={[styles.grow, styles.center, { minHeight: 36, backgroundColor: v === value ? c.paper : 'transparent', borderRadius: 11 }]}>
       <Txt style={{ fontSize: 14, fontWeight: v === value ? '600' : '400', textAlign: 'center' }}>{title}</Txt>
     </Pressable>)}
@@ -267,7 +267,7 @@ export function Layer({
 }
 
 export function Sheet({ title, back, close, children, footer, actions }: {
-  title: string; back?: () => void; close: () => void; children: ReactNode; footer?: ReactNode; actions?: ReactNode;
+  title?: string; back?: () => void; close: () => void; children: ReactNode; footer?: ReactNode; actions?: ReactNode;
 }) {
   const { c, t } = useUI();
   const { top } = useSafeAreaInsets();
@@ -282,7 +282,8 @@ export function Sheet({ title, back, close, children, footer, actions }: {
           style={({ pressed }) => [styles.row, styles.grow, { minHeight: 44, gap: 6, opacity: pressed ? 0.6 : 1 }]}>
           <Icon name="chevron-back" size={15} color={c.dim} />
           <Txt muted numberOfLines={2} style={styles.grow}>{title}</Txt>
-        </Pressable> : <Txt numberOfLines={2} style={[styles.heading, styles.grow, { fontSize: 18 }]}>{title}</Txt>}
+        </Pressable> : title ? <Txt numberOfLines={2} style={[styles.heading, styles.grow, { fontSize: 18 }]}>{title}</Txt>
+          : <View style={styles.grow} />}
         {actions}
         <Action icon="close" label={t('Zamknij', 'Close')} onPress={close} color={c.dim} size={20} />
       </View>

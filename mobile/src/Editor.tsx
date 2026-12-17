@@ -1,5 +1,6 @@
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { Canvas, editableScene } from './Canvas';
+import { canEditCanvas } from './canvasPlatform';
 import { Kanban } from './Kanban';
 import { StashWidget } from './Stash';
 import { readStash, stashAttachmentIds, type Stash } from './stashData';
@@ -57,6 +58,7 @@ import { AlbumSheet, MediaBlock, type ShowStory } from './Media';
 import { maxBytes, mediaBytes, saveCommand, type AudioPolicy, type Book, type Draft, type Media, type Mutate, type Note, type Routine, type RoutineItemEdit } from './model';
 import { execute, renderPdfPage } from './native';
 import { NotePreviewCard, Paragraph } from './NoteView';
+import { PrivacyBadge } from './Privacy';
 import { InlineVariable, VariableHistory, variableProblem } from './VariableView';
 import { VariablePicker } from './VariablePicker';
 import { completionAt, mayContainVariableSyntax, projectVariables, spaceVariableInsertion, valueLabel, type VariableBook, type VariableChange, type VariableChip } from './variables';
@@ -178,7 +180,7 @@ type BlockRowProps = {
   submitResponse?: SubmitResponse;
   onEditTable: (id: string, edit: TableEdit) => void;
   onChangeTable: (id: string, ...args: Parameters<TableChange>) => boolean;
-  onChangeStash: (id: string, apply: (stash: Stash) => Stash) => boolean;
+  onChangeStash: (id: string, apply?: (stash: Stash) => Stash, title?: string) => boolean;
   stashAttachments?: Media[];
   onCanvas: (media: Media) => void;
   onRemoveMedia?: (media: Media) => void;
@@ -277,7 +279,7 @@ const BlockRow = memo(function BlockRow({
         onLayout={onRowLayout}
         style={{ marginVertical: 9, backgroundColor: highlighted ? c.tint : undefined, borderRadius: 14 }}>
         <View style={[styles.row, { alignItems: 'flex-start' }]}>
-        {!readOnly && onWidgetGesture && <View accessibilityRole="button"
+        {!readOnly && onWidgetGesture && (media.kind !== 'sheet' || canEditCanvas) && <View accessibilityRole="button"
           accessibilityLabel={t('Przenieś widget', 'Move widget')} {...widgetPan.panHandlers}
           style={[styles.center, { width: 28, height: 36 }]}>
           <Icon name="reorder-three" size={18} color={c.dim} />
@@ -295,7 +297,8 @@ const BlockRow = memo(function BlockRow({
           remove={readOnly || !onRemoveMedia ? undefined : () => onRemoveMedia(media)} /> : media.kind === 'stash' ? <StashWidget
           media={media} attachments={stashAttachments ?? []}
           initiallyOpen={!original?.media.some(item => item.id === media.id)}
-          update={readOnly ? undefined : apply => onChangeStash(media.id, apply)} /> : <MediaBlock
+          update={readOnly ? undefined : apply => onChangeStash(media.id, apply)}
+          rename={readOnly ? undefined : title => onChangeStash(media.id, undefined, title)} /> : <MediaBlock
           block={media}
           showStory={media.kind === 'sheet' ? () => onCanvas(media) : showStory}
           onBoard={() => onBoard(media)}
@@ -1341,12 +1344,14 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     endEdit();
   };
 
-  const changeStash = useCallback((id: string, apply: (stash: Stash) => Stash) => {
+  const changeStash = useCallback((id: string, apply?: (stash: Stash) => Stash, title?: string) => {
     if (readOnly) return false;
     const current = latest.current.draft.media;
     const media = current.find(item => item.id === id && item.kind === 'stash');
     if (!media) return false;
-    patch({ media: current.map(item => item === media ? { ...media, text: JSON.stringify(apply(readStash(media))) } : item) });
+    const updated = apply ? { ...media, text: JSON.stringify(apply(readStash(media))) }
+      : { ...media, title: title ?? media.title };
+    patch({ media: current.map(item => item === media ? updated : item) });
     return true;
   }, [patch, readOnly]);
 
@@ -1512,25 +1517,30 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const board = apply(previous);
     const kept = canvasIds(board);
     const removed = canvasIds(previous);
+    if (!canEditCanvas && [...removed].some(id => !kept.has(id))) return;
     const next = current.filter(item => (!removed.has(item.id) || kept.has(item.id)) && item.id !== attached?.id)
       .map(item => item.id === boardId ? { ...item, text: JSON.stringify(board) } : item);
     patch({ media: attached ? [...next, attached] : next });
   }, [boardId, patch, readOnly]);
 
   const openCanvas = useCallback((media?: Media, card?: string) => {
-    const scene = !readOnly ? editableScene(media) : undefined;
+    const scene = canEditCanvas && !readOnly ? editableScene(media) : undefined;
     if (scene) openTool({ type: 'canvas', target: !card && !media ? getActiveTarget() : undefined, card, media, scene });
     else if (media) showStory(media, 0);
   }, [readOnly, openTool, showStory, getActiveTarget]);
 
   const saveCanvas = (media: Media) => {
-    if (tool?.type !== 'canvas' || readOnly) return false;
+    if (tool?.type !== 'canvas' || readOnly || saving || !canEditCanvas) return false;
     const total = otherBytes + mediaBytes(latest.current.draft.media.filter(item => item.id !== media.id)) + mediaBytes([media]);
     if (total > maxBytes) {
       Alert.alert(t('Brak miejsca na canvas', 'Canvas storage limit reached'));
       return false;
     }
     const cardId = tool.card;
+    const board = cardId ? latest.current.draft.media.find(item => item.id === boardId) : undefined;
+    if (cardId && (!board || !readBoard(board).columns.some(column =>
+      column.cards.some(card => card.id === cardId)))) return false;
+    if (tool.media && !latest.current.draft.media.some(item => item.id === tool.media?.id)) return false;
     if (cardId) updateBoard(board => ({ columns: board.columns.map(column => ({ ...column,
       cards: column.cards.map(card => card.id === cardId ? { ...card, canvasId: media.id } : card),
     })) }), media);
@@ -1543,6 +1553,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
     const media = latest.current.draft.media.find(item => item.id === boardId);
     if (!media || readOnly) return;
     const attached = canvasIds(readBoard(media));
+    if (!canEditCanvas && attached.size) return;
     commitBlocks(blocksRef.current.filter(block => block.type !== 'media' || block.mediaId !== boardId),
       latest.current.draft.media.filter(item => item.id !== boardId && !attached.has(item.id)));
     setBoardId(undefined);
@@ -2029,7 +2040,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
             ['code-slash-outline', t('Zmienna', 'Variable'), chooseVariable],
             ['images-outline', t('Zdjęcia', 'Photos'), () => openTool({ type: 'album', target: getActiveTarget() })],
             ['calendar-clear-outline', t('Data', 'Date'), chooseDate],
-            ['pencil-outline', 'Canvas', () => openCanvas()],
+            ['pencil-outline', 'Canvas', openCanvas],
             ['grid-outline', 'Kanban', addBoard],
             ['file-tray-outline', 'Stash', addStash],
             ['list-outline', t('Tabela', 'Table'), addTable],
@@ -2039,7 +2050,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
             ['layers-outline', t('Fiszki', 'Flashcards'), addDeck],
             ['checkbox-outline', t('Rutyna', 'Routine'), addRoutine],
             ['document-text-outline', 'PDF', () => void attachPdf()],
-          ] as [IconName, string, () => void][]).map(([icon, label, action]) =>
+          ] as [IconName, string, () => void][]).filter(([, , action]) => canEditCanvas || action !== openCanvas).map(([icon, label, action]) =>
             <Pressable key={label} accessibilityRole="button" onPress={() => { setInsertOpen(false); action(); }}
               style={({ pressed }) => [styles.row, { minHeight: 44, paddingHorizontal: 10, gap: 8, borderRadius: 10,
                 backgroundColor: pressed ? c.wash : action === chooseVariable ? c.tint : undefined }]}>
@@ -2057,7 +2068,7 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       <View style={styles.top}>
         <Action icon="chevron-back" label={t('Wróć', 'Back')} onPress={() => void done()}
           disabled={saving} size={20} color={c.dim} />
-        {original?.hidden && <Icon name="lock-closed-outline" size={15} color={c.dim} />}
+        {original?.hidden && <PrivacyBadge />}
         <Txt muted numberOfLines={1} style={[styles.grow, styles.small]}>
           {book.name}
         </Txt>
@@ -2554,8 +2565,18 @@ export function Editor({ remote, acknowledge, session, book, notes, otherBytes, 
       {boardMedia && <Kanban board={readBoard(boardMedia)} title={draft.title} media={draft.media} readOnly={readOnly}
         close={() => setBoardId(undefined)} update={updateBoard} choices={boardChoices} openHeading={followLink}
         openCanvas={(card, media) => openCanvas(media, card)} remove={removeBoard} />}
-      {tool?.type === 'canvas' && <Canvas key={tool.media?.id ?? tool.card ?? 'new'} media={tool.media}
-        scene={tool.scene} close={closeTool} save={saveCanvas} />}
+      {tool?.type === 'canvas' && !readOnly && canEditCanvas && <Canvas
+        key={tool.media?.id ?? tool.card ?? 'new'} media={tool.media}
+        scene={tool.scene} close={closeTool} save={saveCanvas} limit={available + (tool.media ? mediaBytes([tool.media]) : 0)}
+        pdfs={draft.media.filter(item => item.kind === 'pdf')} remove={tool.media ? () => {
+          const id = tool.media!.id;
+          if (tool.card) updateBoard(board => ({ columns: board.columns.map(column => ({ ...column,
+            cards: column.cards.map(card => card.id === tool.card ? { ...card, canvasId: undefined } : card),
+          })) }));
+          else commitBlocks(blocksRef.current.filter(block => block.type !== 'media' || block.mediaId !== id),
+            latest.current.draft.media.filter(item => item.id !== id));
+          closeTool();
+        } : undefined} />}
       {reader && <FeedReader key={reader.kind === 'web' ? reader.url : `${reader.feed.title}:${reader.item.id}`} source={reader}
         privateNote={!!original?.hidden} close={() => setReader(undefined)} />}
     </>

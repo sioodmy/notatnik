@@ -898,6 +898,7 @@ impl Notebook {
                         .text_color(c.ink)
                         .child(title_str),
                 )
+                .when(note.hidden, |r| r.child(self.privacy_badge()))
                 .when_some(hit.time_label.clone(), |r, time_label| {
                     r.child(
                         row()

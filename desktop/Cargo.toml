@@ -25,7 +25,7 @@ half = "2.7.1"
 lopdf = { version = "0.42", default-features = false }
 unicode-normalization = "0.1"
 shine-rs = "0.1.6"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "ico"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "ico", "bmp", "tiff", "pnm"] }
 ratex-layout = "0.1.16"
 ratex-parser = "0.1.16"
 ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
@@ -55,6 +55,9 @@ x11rb = { version = "0.13", default-features = false, features = ["xinput"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Threading"] }
+
+[patch.crates-io]
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 
 [profile.dev]
 debug = 0

@@ -266,7 +266,7 @@ fn album_photos<'a>(
 ) -> impl Iterator<Item = Photo> + 'a {
     media
         .iter()
-        .filter(|block| block.kind == "album")
+        .filter(|block| matches!(block.kind.as_str(), "album" | "image"))
         .flat_map(move |album| {
             album
                 .files

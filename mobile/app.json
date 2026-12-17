@@ -31,7 +31,8 @@
       ["expo-image-picker", { "photosPermission": "Wybierz zdjęcia do albumu w notatce.", "microphonePermission": "Nagraj wiadomość głosową w notatce." }],
       ["expo-camera", { "cameraPermission": "Zeskanuj kod QR zaproszenia do notatnika.", "recordAudioAndroid": false }],
       ["expo-audio", { "microphonePermission": "Nagraj wiadomość głosową w notatce.", "enableBackgroundRecording": false, "enableBackgroundPlayback": false }],
-      "./plugins/withWhisper"
+      "./plugins/withWhisper",
+      "./plugins/withCanvasMLX"
     ]
   }
 }

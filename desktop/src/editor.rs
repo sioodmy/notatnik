@@ -4,7 +4,7 @@ use crate::rich_doc::{
     parse_inline_runs, project_runs, toggle_parents,
 };
 
-fn widget_title(notebook: &Notebook, media: &Media) -> String {
+pub(super) fn widget_title(notebook: &Notebook, media: &Media) -> String {
     let title = media.title.trim();
     if !title.is_empty() {
         return title.to_owned();
@@ -17,8 +17,11 @@ fn widget_title(notebook: &Notebook, media: &Media) -> String {
         "flashcards" => notebook.t("Fiszki", "Flashcards"),
         "routine" => notebook.t("Rutyna", "Routine"),
         "album" => notebook.t("Album", "Album"),
+        "image" => notebook.t("Obraz", "Image"),
         "sheet" => notebook.t("Kartka", "Sheet"),
         "audio" => notebook.t("Nagranie", "Recording"),
+        "pdf" => "PDF",
+        "transcript" => notebook.t("Transkrypcja", "Transcript"),
         _ => notebook.t("Widget", "Widget"),
     }
     .to_owned()
@@ -134,7 +137,7 @@ fn rich_text_from_runs_with_highlights(
     StyledText::new(plain).with_highlights(highlights)
 }
 
-fn rich_text_from_runs(runs: &[Run], lang: &str, c: Colors) -> StyledText {
+pub(super) fn rich_text_from_runs(runs: &[Run], lang: &str, c: Colors) -> StyledText {
     rich_text_from_runs_with_highlights(runs, lang, c, &[])
 }
 
@@ -298,8 +301,10 @@ impl Notebook {
                             }
                             attached.extend(stash_attachments);
                         }
-                        d.media
-                            .retain(|m| !ids.contains(&m.id) && !attached.contains(&m.id));
+                        d.media.retain(|m| {
+                            d.imported_attachments.contains(&m.id)
+                                || (!ids.contains(&m.id) && !attached.contains(&m.id))
+                        });
                         if d.media.len() != before {
                             d.media_changed = true;
                         }
@@ -327,6 +332,7 @@ impl Notebook {
             emoji,
             body,
             media: note.media.clone(),
+            imported_attachments: HashSet::new(),
             media_changed: false,
             read_only,
             conflict_since: None,
@@ -358,7 +364,26 @@ impl Notebook {
         note.body = body.into();
         note.emoji = draft.emoji.clone();
         note.title = title.to_string();
-        note.media = draft.media.clone();
+        let referenced: HashSet<_> = draft
+            .body
+            .read(cx)
+            .doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Media { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        note.media = draft
+            .media
+            .iter()
+            .filter(|media| {
+                !draft.imported_attachments.contains(&media.id)
+                    || referenced.contains(media.id.as_str())
+            })
+            .cloned()
+            .collect();
         Some(note)
     }
 
@@ -951,6 +976,12 @@ impl Notebook {
 
     pub fn card(&self, note: &Note, index: usize, cx: &Cx) -> Stateful<Div> {
         let c = self.colors();
+        let privacy = vault::colors(c);
+        let surface = if note.hidden {
+            privacy.surface
+        } else {
+            c.paper
+        };
         let id = note.id.clone();
         let title = if note.title.is_empty() {
             self.t("Bez tytułu", "Untitled").to_owned()
@@ -1017,9 +1048,6 @@ impl Notebook {
                     })
                     .on_click(cx.listener(open.clone())),
             )
-            .when(note.hidden, |head| {
-                head.child(icon(I::LockOpen).size(px(14.)).text_color(c.dim))
-            })
             .when_some(
                 if self.selected.is_some() {
                     self.note_stamp(note.modified)
@@ -1073,8 +1101,8 @@ impl Notebook {
                         .h(px(56.))
                         .bg(linear_gradient(
                             180.,
-                            linear_color_stop(c.paper.opacity(0.), 0.),
-                            linear_color_stop(c.paper, 1.),
+                            linear_color_stop(surface.opacity(0.), 0.),
+                            linear_color_stop(surface, 1.),
                         )),
                 )
             });
@@ -1085,7 +1113,21 @@ impl Notebook {
             .max_w(px(690.))
             .pt(px(if index == 0 { 25. } else { 32. }))
             .pb(px(32.))
-            .when(index > 0, |card| card.border_t_1().border_color(c.line))
+            .when(index > 0 && !note.hidden, |card| card.border_t_1().border_color(c.line))
+            .when(note.hidden, |card| {
+                card.mt_3()
+                    .mb_3()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_l(px(3.))
+                    .border_color(privacy.line)
+                    .bg(surface)
+                    .pt_4()
+                    .pb_5()
+                    .pl(px(37.))
+                    .pr_4()
+                    .child(self.privacy_badge().self_start().mb_2())
+            })
             .when(can_reorder, |card| {
                 let target = id.clone();
                 let highlight = id.clone();
@@ -1735,9 +1777,7 @@ impl Notebook {
                 .text_color(c.dim)
                 .hover(|b| b.text_color(c.ink)),
             )
-            .when(note.hidden, |r| {
-                r.child(icon(I::Lock).size(px(14.)).text_color(c.dim))
-            })
+            .when(note.hidden, |r| r.child(self.privacy_badge()))
             .child(space())
             .when_some(status_label, |r, text| {
                 r.child(
@@ -1764,16 +1804,30 @@ impl Notebook {
                 .hover(|b| b.bg(c.wash).text_color(c.ink)),
             );
         }
-        head = head.child(
-            btn_plain(cx, "finish", self.t("Gotowe", "Done"), |s, w, cx| {
-                s.finish(w, cx)
-            })
-            .px(px(8.))
-            .text_size(px(15.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(c.red)
-            .hover(|b| b.opacity(0.75)),
-        );
+        head = head
+            .child(
+                tip_btn_plain(
+                    cx,
+                    "present-note",
+                    icon(I::MonitorPlay).size(px(17.)),
+                    self.t("Uruchom prezentację", "Start presentation"),
+                    |s, w, cx| s.open_presentation(w, cx),
+                )
+                .size(px(32.))
+                .px_0()
+                .text_color(c.dim)
+                .hover(|b| b.bg(c.wash).text_color(c.ink)),
+            )
+            .child(
+                btn_plain(cx, "finish", self.t("Gotowe", "Done"), |s, w, cx| {
+                    s.finish(w, cx)
+                })
+                .px(px(8.))
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.red)
+                .hover(|b| b.opacity(0.75)),
+            );
 
         let mut content = col()
             .flex_1()
@@ -2078,6 +2132,7 @@ impl Notebook {
             match block {
                 Block::Media { id, .. } => {
                     if let Some(&media) = media_by_id.get(id.as_str()) {
+                        let inline_image = crate::media::is_inline_image(media);
                         let selected = selection.head.block == idx;
                         let media_id = id.clone();
                         let swap_id = media_id.clone();
@@ -2108,6 +2163,16 @@ impl Notebook {
                                     },
                                 )
                                 .id(("editor-media", idx))
+                                .when(!frozen && inline_image, |item| {
+                                    item.on_drag(
+                                        DraggedWidget {
+                                            id: id.clone(),
+                                            title: drag_title.clone(),
+                                            colors: c,
+                                        },
+                                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                    )
+                                })
                                 .when(!frozen, |item| {
                                     item.drag_over::<DraggedWidget>(move |style, drag, _, _| {
                                         if drag.id == swap_id {
@@ -2131,13 +2196,15 @@ impl Notebook {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
-                                .when(selected, |d| d.border_2().border_color(c.red))
+                                .when(selected && !inline_image, |d| {
+                                    d.border_2().border_color(c.red)
+                                })
                                 .child(
                                     row()
                                         .w_full()
                                         .items_start()
                                         .gap_1()
-                                        .when(!frozen, |row| {
+                                        .when(!frozen && !inline_image, |row| {
                                             let dragged = DraggedWidget {
                                                 id: id.clone(),
                                                 title: drag_title.clone(),
@@ -2498,6 +2565,43 @@ impl Notebook {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .when(!frozen && self.panel == Panel::None, |page| {
+                page.on_drag_move(|drag: &DragMoveEvent<ExternalPaths>, w, cx| {
+                    if w.last_input_was_keyboard() {
+                        // GPUI leaves keyboard modality active for native FileDrop events.
+                        // Drop hit testing needs pointer modality, even before a real mouse move.
+                        let movement = drag.event.clone();
+                        w.defer(cx, move |w, cx| {
+                            if w.last_input_was_keyboard() && cx.has_active_drag() {
+                                w.dispatch_event(PlatformInput::MouseMove(movement), cx);
+                            }
+                        });
+                    }
+                })
+                .on_drop(cx.listener(|s, paths: &ExternalPaths, w, cx| {
+                    if s.input_blocked() || s.panel != Panel::None {
+                        return;
+                    }
+                    let Some(draft) = s.draft.as_ref().filter(|draft| !draft.read_only) else {
+                        return;
+                    };
+                    if paths.paths().is_empty() {
+                        return;
+                    }
+                    s.last_input = Instant::now();
+                    draft.body.update(cx, |editor, _| {
+                        editor.attachment_drop_position(w.mouse_position())
+                    });
+                    cx.stop_propagation();
+                    s.send(
+                        Effect::AttachToNote,
+                        Job::AttachToNote(crate::attachment_clipboard::Files::Paths(
+                            paths.paths().to_vec(),
+                        )),
+                        cx,
+                    );
+                }))
+            })
             .on_scroll({
                 let body = body_entity.clone();
                 move |_, _, cx| {

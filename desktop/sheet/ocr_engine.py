@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -15,7 +16,9 @@ import urllib.request
 
 from latex_to_math import classify_and_parse, is_unit_conversion_suffix, looks_like_math_candidate
 from ocr_runtime import (
+    MLX_OCR_DEFAULT_REPO,
     MLX_OCR_DOWNLOAD_MB,
+    MLX_OCR_FILES,
     MMPROJ_FILENAME,
     MMPROJ_MB,
     MMPROJ_URL,
@@ -31,6 +34,7 @@ from ocr_runtime import (
     find_mlx_omarchy,
     gguf_lora_path,
     friendly_server_error,
+    matches_mlx_download,
     mlx_log_path,
     mlx_ocr_cache_dir,
     mlx_ocr_download_url,
@@ -40,6 +44,7 @@ from ocr_runtime import (
     parse_safetensors_index_files,
     read_log_tail,
     runtime_log_path,
+    safetensors_complete,
     spawn_supervised,
     valid_mlx_ocr_dir,
     weights_status,
@@ -157,7 +162,8 @@ class OcrManager:
         self._shutting_down = False
         self._load_gen = 0
         pref = (os.environ.get("NOTATNIK_OCR_BACKEND") or "").strip().lower()
-        self._mlx_disabled = pref == "llama"
+        self._prefer_llama = pref == "llama"
+        self._mlx_disabled = self._prefer_llama
         self._force_mlx = pref == "mlx"
 
         self._idle_stop = threading.Event()
@@ -212,6 +218,7 @@ class OcrManager:
             if self._status == "ready" and (self._mock or (self._proc and self._proc.poll() is None)):
                 self._publish()
                 return
+            self._mlx_disabled = self._prefer_llama
             self._status = "loading"
             self._detail = "Uruchamianie modelu…"
             self._publish()
@@ -295,31 +302,45 @@ class OcrManager:
                     self._detail = "Uśpiony (0 MB RAM) · wybudzi się przy pisaniu"
                     self._publish()
 
-    def _download_file(self, url, dest, label, gen, base_pct, span_pct):
+    def _download_file(self, url, dest, label, gen, base_pct, span_pct, expected_size=None):
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_suffix(dest.suffix + ".part")
         existing = part.stat().st_size if part.is_file() else 0
-        headers = {"User-Agent": "Sputnik-GLM-OCR/1.0"}
+        headers = {"User-Agent": "Sputnik-GLM-OCR/1.0", "Accept-Encoding": "identity"}
         if existing > 0:
             headers["Range"] = f"bytes={existing}-"
         req = urllib.request.Request(url, headers=headers)
         try:
             resp = urllib.request.urlopen(req, timeout=30)
         except urllib.error.HTTPError as err:
-            if err.code == 416 and part.is_file():
-                os.replace(part, dest)
-                return True
+            if err.code == 416 and existing:
+                size = expected_size
+                match = re.fullmatch(r"bytes \*/(\d+)", err.headers.get("Content-Range", ""))
+                if size is None and match:
+                    size = int(match[1])
+                if size == existing:
+                    os.replace(part, dest)
+                    return True
+                part.unlink(missing_ok=True)
             raise
 
         status = getattr(resp, "status", 200)
         if status == 206:
-            total = existing + int(resp.headers.get("Content-Length") or 0)
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", resp.headers.get("Content-Range", ""))
+            if not match or int(match[1]) != existing:
+                resp.close()
+                raise RuntimeError("Serwer zwrócił nieprawidłowy zakres pobierania.")
+            total = int(match[3])
             mode = "ab"
             done = existing
         else:
             total = int(resp.headers.get("Content-Length") or 0)
             mode = "wb"
             done = 0
+
+        if expected_size is not None and total not in (0, expected_size):
+            resp.close()
+            raise RuntimeError("Rozmiar pliku na serwerze nie zgadza się z manifestem GLM-OCR.")
 
         last_emit = 0.0
         with resp, open(part, mode) as out:
@@ -349,6 +370,8 @@ class OcrManager:
                             else f"Pobieranie {label}: {mb_done:.0f} MB"
                         )
                     self._publish()
+        if (expected_size or total) and done != (expected_size or total):
+            raise IOError("Pobieranie pliku zostało przerwane.")
         os.replace(part, dest)
         return True
 
@@ -371,15 +394,47 @@ class OcrManager:
     def _ensure_mlx_model(self, gen):
         repo = mlx_ocr_repo()
         existing = find_existing_mlx_ocr_model(repo)
-        if existing is not None:
-            return existing
         dest_dir = mlx_ocr_cache_dir(repo)
+        if existing is not None and (repo != MLX_OCR_DEFAULT_REPO or existing != dest_dir):
+            return existing
         dest_dir.mkdir(parents=True, exist_ok=True)
-        free = shutil.disk_usage(dest_dir).free
-        if free < int(MLX_OCR_DOWNLOAD_MB * 1024 * 1024 * 1.08):
-            raise RuntimeError(f"Za mało miejsca na dysku (wolne {free // (1024 * 1024)} MB).")
-
         base_url = mlx_ocr_download_url(repo)
+        if repo == MLX_OCR_DEFAULT_REPO:
+            files = list(MLX_OCR_FILES.items())
+            needed = 0
+            for name, (size, digest) in files:
+                target = dest_dir / name
+                if matches_mlx_download(target, size, digest):
+                    continue
+                target.unlink(missing_ok=True)
+                part = target.with_suffix(target.suffix + ".part")
+                partial = part.stat().st_size if part.is_file() else 0
+                needed += size - min(partial, size)
+            free = shutil.disk_usage(dest_dir).free
+            if needed and free < needed + 32 * 1024 * 1024:
+                raise RuntimeError(f"Za mało miejsca na dysku (wolne {free // (1024 * 1024)} MB).")
+            for name, (size, digest) in files:
+                target = dest_dir / name
+                if target.is_file():
+                    continue
+                for attempt in range(3):
+                    if self._stop_if_cancelled(gen):
+                        return None
+                    try:
+                        if not self._download_file(f"{base_url}/{name}", target, "GLM-OCR MLX", gen, 1, 98, size):
+                            return None
+                        if matches_mlx_download(target, size, digest):
+                            break
+                        target.unlink(missing_ok=True)
+                        raise RuntimeError(f"Błędna suma kontrolna GLM-OCR: {name}")
+                    except (OSError, RuntimeError, http.client.HTTPException):
+                        if attempt == 2:
+                            raise
+                        self._download_cancel.wait(attempt + 1)
+            if not valid_mlx_ocr_dir(dest_dir):
+                raise RuntimeError("Pobrany model GLM-OCR MLX jest niekompletny.")
+            return dest_dir
+
         self._note_progress(gen, "downloading", "Pobieranie konfiguracji GLM-OCR MLX…", 1)
         if self._stop_if_cancelled(gen):
             return None
@@ -420,7 +475,7 @@ class OcrManager:
         span = max(1, 95 // len(shards))
         for idx, shard in enumerate(shards):
             target = dest_dir / shard
-            if target.is_file() and target.stat().st_size > 1_000_000:
+            if safetensors_complete(target):
                 continue
             ok = self._download_file(
                 f"{base_url}/{shard}",

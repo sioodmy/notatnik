@@ -188,6 +188,42 @@ fn swap_notes_persists_without_moving_intervening_notes() -> Result<()> {
 }
 
 #[test]
+fn pin_keypad_hint_is_learned_locally_after_a_successful_unlock() -> Result<()> {
+    let dir = tempdir()?;
+    let mut engine = Engine::open(dir.path())?;
+    let book = first(&mut engine);
+    let pin = "0392617";
+    let unlock =
+        |book: &Value, password: &str| json!({"op":"unlock","bookId":book,"password":password});
+    let created = run(&mut engine, unlock(&book, pin));
+    assert_eq!(created["books"][0]["pinLength"], 7);
+    let backup = run(&mut engine, json!({"op":"export"}))["json"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!backup.contains("pin_length"));
+
+    let imported_dir = tempdir()?;
+    let mut imported = Engine::open(imported_dir.path())?;
+    let state = run(&mut imported, json!({"op":"import","json":backup}));
+    let book = state["books"][1]["id"].clone();
+    assert!(state["books"][1]["pinLength"].is_null());
+    assert!(imported.execute(unlock(&book, "111111")).is_err());
+    assert!(snapshot(&mut imported)["books"][1]["pinLength"].is_null());
+    assert_eq!(
+        run(&mut imported, unlock(&book, pin))["books"][1]["pinLength"],
+        7
+    );
+
+    drop(imported);
+    let mut imported = Engine::open(imported_dir.path())?;
+    let state = snapshot(&mut imported);
+    assert_eq!(state["books"][1]["pinLength"], 7);
+    assert_eq!(state["books"][1]["unlocked"], false);
+    Ok(())
+}
+
+#[test]
 fn vault_never_exports_plaintext_and_locks_index() -> Result<()> {
     let dir = tempdir()?;
     let mut e = Engine::open(dir.path())?;

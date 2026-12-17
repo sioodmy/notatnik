@@ -3,8 +3,9 @@ import { AppState, Keyboard, Pressable, ScrollView, StyleSheet, useWindowDimensi
 import { useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
 import Animated, { useAnimatedStyle } from 'react-native-reanimated';
 import { advance, formatDate, today } from './dates';
-import { mediaBytes, maxBytes, type Book, type Media, type Mutate, type Note, type Occurrence, type Routine, type Snapshot } from './model';
+import { mediaBytes, maxBytes, type Book, type Mutate, type Note, type Occurrence, type Routine, type Snapshot } from './model';
 import { execute } from './native';
+import { QuickCaptureClip, QuickCaptureFeedback, useQuickCapture } from './QuickCapture';
 import { RoutineCard, RoutineForm } from './RoutineWidget';
 import { placedRoutines } from './routineData';
 import { snippet } from './text';
@@ -42,10 +43,11 @@ export function Today({ data, notes, mutate, library, libraryLabel, search, inbo
   const searchFrame = useRef<View>(null);
   const writable = data.books.filter(book => !book.readOnly);
   const target = writable.find(book => book.id === (bookId ?? data.quickBook)) ?? writable[0];
-  const inboxCount = data.notes.filter(note => note.inbox && note.bookId === target?.id).length;
+  const inboxCount = useMemo(() => data.notes.filter(note => note.inbox && note.bookId === target?.id).length,
+    [data.notes, target?.id]);
   const legacyRoutines = data.routines ?? [];
   const routines = useMemo(() => placedRoutines(notes), [notes]);
-  const stamp = notes.map(note => note.revision).join(',');
+  const stamp = useMemo(() => notes.map(note => note.revision).join(','), [notes]);
   const keyboard = useReanimatedKeyboardAnimation();
   const keyboardSpace = useAnimatedStyle(() => ({ height: Math.max(0, -keyboard.height.value) }));
 
@@ -65,41 +67,25 @@ export function Today({ data, notes, mutate, library, libraryLabel, search, inbo
     return () => { current = false; };
   }, [day, stamp, retry]);
 
-  const [text, setText] = useState('');
-  const [clip, setClip] = useState<Media>();
-  const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState<string>();
-  const busy = useRef(false);
+  const quick = useQuickCapture();
+  const { text, setText, clip, canSend, hasContent, capture } = quick;
+  const usedBytes = useMemo(() => data.notes.reduce(
+    (sum, n) => n.bookId === target?.id ? sum + mediaBytes(n.media) : sum, 0,
+  ), [data.notes, target?.id]);
   const voice = useVoiceCapture({
-    disabled: !target || saving || !!clip,
-    limit: Math.max(0, maxBytes - data.notes.reduce((sum, n) => n.bookId === target?.id ? sum + mediaBytes(n.media) : sum, 0)),
+    disabled: !target || !canSend || !!clip,
+    limit: Math.max(0, maxBytes - usedBytes),
     onVoiceReady: media => {
-      setClip(media);
-      void capture(media);
+      quick.setClip(media);
+      if (target) capture(target, media);
     },
   });
-  const navigationBlocked = choosing || !!routine || voice.active || saving;
+  const navigationBlocked = choosing || !!routine || voice.active;
   useEffect(() => {
     if (!navigationBlocked) return;
     onNavigationBlocked(true);
     return () => onNavigationBlocked(false);
   }, [navigationBlocked, onNavigationBlocked]);
-  async function capture(audio = clip) {
-    if (busy.current || !target || (!text.trim() && !audio)) return;
-    busy.current = true;
-    setSaving(true);
-    try {
-      if (await mutate({ op: 'captureQuickNote', bookId: target.id, text, audio })) {
-        setText('');
-        setClip(undefined);
-        setSaved(target.name);
-      }
-    } finally {
-      busy.current = false;
-      setSaving(false);
-    }
-  }
-
   const card = [dashboardStyles.card, { borderColor: c.line, backgroundColor: c.sheet }];
   const eventRows = events?.flatMap(hit => {
     const note = notes.find(n => n.id === hit.id);
@@ -112,27 +98,23 @@ export function Today({ data, notes, mutate, library, libraryLabel, search, inbo
       <Txt accessibilityRole="header" style={[dashboardStyles.heading, styles.grow]}>{title}</Txt>
       {target && <Pressable accessibilityRole="button"
         accessibilityLabel={inboxCount > 0 ? t(`Skrzynka, ${inboxCount}`, `Inbox, ${inboxCount}`) : t('Skrzynka', 'Inbox')}
-        onPress={() => inbox(target)} disabled={voice.active || saving}
-        style={({ pressed }) => [styles.row, dashboardStyles.secondaryAction, { opacity: pressed || voice.active || saving ? 0.55 : 1 }]}>
+        onPress={() => inbox(target)} disabled={voice.active}
+        style={({ pressed }) => [styles.row, dashboardStyles.secondaryAction, { opacity: pressed || voice.active ? 0.55 : 1 }]}>
         <Icon name="file-tray-outline" color={c.dim} size={17} />
         <Txt muted style={dashboardStyles.actionLabel}>{t('Skrzynka', 'Inbox')}</Txt>
         {inboxCount > 0 && <Txt style={[dashboardStyles.count, { backgroundColor: c.wash }]}>{inboxCount}</Txt>}
       </Pressable>}
     </View>
-    <Field multiline accessibilityLabel={title} maxLength={32768} editable={!!target && !saving} value={text}
-      onChangeText={value => { setText(value); setSaved(undefined); }}
+    <Field multiline accessibilityLabel={title} maxLength={32768} editable={!!target} value={text}
+      onChangeText={setText}
       placeholder={t('Co chcesz zapamiętać?', 'What do you want to remember?')}
       style={[dashboardStyles.field, { borderColor: c.line }]} />
-    {clip && <View style={styles.row}>
-      <Icon name="mic-outline" color={c.accent} size={16} />
-      <Txt muted style={styles.grow} numberOfLines={1}>{clip.title}</Txt>
-      <Action icon="close" label={t('Usuń nagranie', 'Remove recording')} disabled={saving} onPress={() => setClip(undefined)} />
-    </View>}
+    <QuickCaptureClip quick={quick} />
     <View style={[styles.row, dashboardStyles.composerFooter]}>
-      {writable.length > 1 && target ? <Pressable accessibilityRole="button" disabled={voice.active || saving}
+      {writable.length > 1 && target ? <Pressable accessibilityRole="button" disabled={voice.active}
         accessibilityLabel={t(`Wybierz notatnik. Wybrany: ${target.name}`, `Choose notebook. Selected: ${target.name}`)}
         onPress={() => { Keyboard.dismiss(); choose(true); }}
-        style={({ pressed }) => [styles.row, dashboardStyles.destination, { opacity: pressed || voice.active || saving ? 0.65 : 1 }]}>
+        style={({ pressed }) => [styles.row, dashboardStyles.destination, { opacity: pressed || voice.active ? 0.65 : 1 }]}>
         <Icon name="book" color={target.color} size={16} />
         <Txt muted numberOfLines={1} style={dashboardStyles.destinationName}>{target.name}</Txt>
         <Icon name="chevron-down" size={12} color={c.dim} />
@@ -140,15 +122,13 @@ export function Today({ data, notes, mutate, library, libraryLabel, search, inbo
         {target && <Icon name="book" color={target.color} size={16} />}
         <Txt muted numberOfLines={2} style={dashboardStyles.destinationName}>{target?.name ?? t('Brak notatnika z edycją', 'No writable notebook')}</Txt>
       </View>}
-      {!clip && <Action icon="mic-outline" label={t('Nagraj głosówkę', 'Record voice note')} disabled={!target || voice.active || saving}
+      {!clip && <Action icon="mic-outline" label={t('Nagraj głosówkę', 'Record voice note')} disabled={!target || voice.active || !canSend}
         color={c.dim} style={{ borderWidth: 1, borderColor: c.line, borderRadius: 10 }}
-        onPress={() => { Keyboard.dismiss(); setSaved(undefined); voice.startVoice(); }} />}
-      <Button solid style={{ borderRadius: 10 }} label={saving ? t('Zapisuję…', 'Saving…') : t('Zapisz', 'Save')}
-        disabled={!target || saving || voice.active || (!text.trim() && !clip)} onPress={() => void capture()} />
+        onPress={() => { Keyboard.dismiss(); voice.startVoice(); }} />}
+      <Button solid style={{ borderRadius: 10 }} label={t('Zapisz', 'Save')}
+        disabled={!target || !canSend || voice.active || !hasContent} onPress={() => { if (target) capture(target); }} />
     </View>
-    {saved && <Txt muted accessibilityLiveRegion="polite" style={{ fontSize: 13, color: c.accent }}>
-      {t('Zapisano w skrzynce', 'Saved to inbox')} · {saved}
-    </Txt>}
+    <QuickCaptureFeedback quick={quick} books={data.books} />
   </View>;
   const upcoming = <View style={card}>
     <Txt accessibilityRole="header" style={dashboardStyles.heading}>{t('Najbliższe terminy', 'Upcoming events')}</Txt>

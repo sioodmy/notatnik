@@ -436,6 +436,10 @@ impl RichEditor {
         }
     }
 
+    pub(super) fn query_result(&self, block: usize, run: usize) -> Option<&str> {
+        self.query_results.get(&(block, run)).map(String::as_str)
+    }
+
     pub fn set_query_results(
         &mut self,
         next: HashMap<(usize, usize), String>,
@@ -621,6 +625,24 @@ impl RichEditor {
         }
         self.doc.insert_media(id);
         self.invalidate(window, cx, true);
+    }
+
+    pub fn insert_attachments(
+        &mut self,
+        ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        self.doc.insert_attachments(ids, &self.lang);
+        self.focus_handle.focus(window, cx);
+        self.invalidate(window, cx, true);
+    }
+
+    pub fn attachment_drop_position(&mut self, position: Point<Pixels>) {
+        self.doc.selection = DocSelection::collapsed(self.hit_test_point(position).0);
     }
 
     pub fn move_media_before(
@@ -2162,10 +2184,9 @@ impl RichTextBlockElement {
             let (text, size, padding, color, weight) = match &span.kind {
                 DisplaySpanKind::Query(q) => (
                     editor
-                        .query_results
-                        .get(&(block_index, span.run_index))
-                        .cloned()
-                        .unwrap_or_else(|| "—".into()),
+                        .query_result(block_index, span.run_index)
+                        .unwrap_or("—")
+                        .to_owned(),
                     px(q.size.pixels()),
                     if q.highlight { px(12.) } else { px(2.) },
                     if q.highlight { colors.red } else { colors.ink },

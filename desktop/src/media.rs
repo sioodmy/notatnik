@@ -206,6 +206,10 @@ fn photo(file: &Attachment, fit: ObjectFit) -> AnyElement {
     photo_preview(file, fit, PhotoSize::Full, Corners::default())
 }
 
+pub fn is_inline_image(block: &Media) -> bool {
+    block.kind == "image" || (block.kind == "album" && block.files.len() == 1)
+}
+
 fn photo_key(file: &Attachment, size: PhotoSize) -> Option<PhotoKey> {
     let full = file.image.as_ref()?;
     let source = match size {
@@ -263,6 +267,36 @@ fn photo_preview(
             .child(file.mime.clone())
             .into_any_element()
     }
+}
+
+pub(super) fn presentation_photo(file: &Attachment) -> AnyElement {
+    let placeholder = row().size_full().justify_center().child(icon(I::Image));
+    let Some(key) = photo_key(file, PhotoSize::Full) else {
+        return placeholder.into_any_element();
+    };
+    placeholder
+        .relative()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), w, cx| {
+                    if !w.content_mask().bounds.intersects(&bounds) {
+                        return;
+                    }
+                    retain_photo(&key, cx);
+                    if let Some(Ok(image)) = w.use_asset::<AlbumImage>(&key, cx)
+                        && image.frame_count() > 0
+                    {
+                        let fitted = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+                        let _ =
+                            w.paint_image(bounds, fitted, Corners::all(px(14.)), image, 0, false);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .into_any_element()
 }
 
 pub fn search_photo_preview(file: &Attachment, fit: ObjectFit) -> AnyElement {
@@ -343,7 +377,7 @@ impl Notebook {
                         pdf_annotations: Vec::new(),
                         files: vec![file],
                     });
-                    self.capture_quick(cx);
+                    self.capture_quick(w, cx);
                     return;
                 }
                 if self.panel == Panel::Voice
@@ -422,7 +456,9 @@ impl Notebook {
             return;
         }
         block.title = self.form.read(cx).value().trim().to_owned();
-        if block.title.is_empty() {
+        if album && !remove && block.files.len() == 1 {
+            block.kind = "image".into();
+        } else if block.title.is_empty() {
             block.title = if album {
                 "Album"
             } else {
@@ -471,8 +507,8 @@ impl Notebook {
         let count = block.files.len();
         let neighbors = [(self.photo + 1) % count, (self.photo + count - 1) % count]
             .map(|index| block.files[index].image.clone());
-        let height = w.viewport_size().height - px(165.);
-        let width = w.viewport_size().width - px(140.);
+        let height = w.viewport_size().height - px(if count > 1 { 165. } else { 86. });
+        let width = w.viewport_size().width - px(if count > 1 { 140. } else { 40. });
         let scale = if self.zoom { 2. } else { 1. };
         let frame = div()
             .id("zoom-area")
@@ -539,7 +575,9 @@ impl Notebook {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(block.title.clone()),
                     )
-                    .child(format!("{} / {}", self.photo + 1, block.files.len()))
+                    .when(count > 1, |row| {
+                        row.child(format!("{} / {count}", self.photo + 1))
+                    })
                     .child(btn(
                         cx,
                         "zoom",
@@ -551,15 +589,19 @@ impl Notebook {
             .child(
                 row()
                     .gap_2()
-                    .child(btn(cx, "prev", icon(I::ChevronLeft), |s, _, _| {
-                        s.step_photo(false)
-                    }))
+                    .when(count > 1, |row| {
+                        row.child(btn(cx, "prev", icon(I::ChevronLeft), |s, _, _| {
+                            s.step_photo(false)
+                        }))
+                    })
                     .child(frame)
-                    .child(btn(cx, "next", icon(I::ChevronRight), |s, _, _| {
-                        s.step_photo(true)
-                    })),
+                    .when(count > 1, |row| {
+                        row.child(btn(cx, "next", icon(I::ChevronRight), |s, _, _| {
+                            s.step_photo(true)
+                        }))
+                    }),
             )
-            .child(thumbs)
+            .when(count > 1, |gallery| gallery.child(thumbs))
     }
 
     fn ensure_transcript_search(
@@ -1608,6 +1650,51 @@ impl Notebook {
         }
         if block.kind == "table" {
             return self.table_preview(block, note, cx);
+        }
+        if is_inline_image(block) {
+            let asleep = self.media_asleep(note);
+            let photo = block.clone();
+            let note_id = note.id.clone();
+            let source = block.files.first().and_then(|file| {
+                photo_key(
+                    file,
+                    if asleep {
+                        PhotoSize::Sleeping
+                    } else {
+                        PhotoSize::Full
+                    },
+                )
+            });
+            let max_height = px(if full { 480. } else { 200. });
+            return col()
+                .id(format!("media-{}", block.id))
+                .max_w_full()
+                .items_start()
+                .child(
+                    btn_plain(
+                        cx,
+                        "open-image",
+                        img(ImageSource::from(
+                            move |window: &mut Window, cx: &mut App| {
+                                let key = source.as_ref()?;
+                                retain_photo(key, cx);
+                                window.use_asset::<AlbumImage>(key, cx)
+                            },
+                        ))
+                        .id("inline-image")
+                        .max_w_full()
+                        .max_h(max_height)
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(|| icon(I::ImageOff).into_any_element()),
+                        move |s, w, cx| {
+                            s.open_album_photo(photo.clone(), &note_id, 0, asleep, w, cx)
+                        },
+                    )
+                    .max_w_full()
+                    .h_auto()
+                    .px_0()
+                    .rounded_none(),
+                );
         }
         if block.kind == "album" {
             return self.album_card(block, note, full, cx);

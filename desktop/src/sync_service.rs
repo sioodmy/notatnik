@@ -24,9 +24,8 @@ use zeroize::Zeroizing;
 
 const PROTOCOL: &[u8] = b"sputnik/desktop-ipc/v1";
 const ENDPOINT: &str = "sync-endpoint.v1";
-/// Bump when command or media schema changes so an older running service is
-/// replaced instead of rejecting new data.
-const IPC_VERSION: u32 = 2;
+/// Bump when the desktop relies on a new command, media or snapshot schema.
+const IPC_VERSION: u32 = 3;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_TIMEOUT: Duration = Duration::from_secs(90);

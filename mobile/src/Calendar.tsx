@@ -6,6 +6,7 @@ import type { Note, Occurrence } from './model';
 import { polishCountForm, snippet } from './text';
 import { extractTimesSkipping, splitTextByTimeMatches } from './timeNlp';
 import { Action, Button, Field, Icon, Segments, Sheet, Txt, dockClearance, pageInset, styles, useUI } from './ui';
+import { PrivacyBadge } from './Privacy';
 
 export function Grid({ selected, visibleDay = selected, choose, browse = choose, marks }: {
   selected: string; visibleDay?: string; choose: (date: string) => void; browse?: (date: string) => void; marks?: Set<string>;
@@ -207,6 +208,7 @@ export function Calendar({ notes, open, expanded, split }: {
             <View style={[styles.row, { gap: 7 }]}>
               {!!note.emoji && <Txt style={{ fontSize: 18 }}>{note.emoji}</Txt>}
               <Txt numberOfLines={1} style={[styles.grow, { fontWeight: '600' }]}>{note.title || t('Bez tytułu', 'Untitled')}</Txt>
+              {note.hidden && <PrivacyBadge />}
               {!!e.timeLabel && <View style={[styles.row, { gap: 4, paddingHorizontal: 8, height: 22, borderRadius: 7, backgroundColor: c.tint }]}>
                 <Icon name="time-outline" size={12} color={c.accent} />
                 <Txt style={{ fontSize: 12.5, fontWeight: '700', color: c.accent, fontVariant: ['tabular-nums'] }}>{e.timeLabel}</Txt>

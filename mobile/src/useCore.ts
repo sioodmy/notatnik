@@ -38,7 +38,7 @@ export function useCore(onLock: () => void, editing?: string) {
   isEditing.current = editing;
   const touch = useCallback(() => { lastTouch.current = Date.now(); }, []);
 
-  const mutate = useCallback(async (command: Command, quiet = false) => {
+  const mutate = useCallback(async (command: Command, quiet = false, onCreated?: (id: string) => void) => {
     const epoch = generation.current;
     if (locking.current && command.op !== 'lock') return;
     const savingSettings = command.op === 'settings';
@@ -58,6 +58,8 @@ export function useCore(onLock: () => void, editing?: string) {
       } else {
         update = await execute({...command, snapshotBase});
       }
+      // Capture can acknowledge the public inbox entry even if a lock invalidated the snapshot.
+      if (onCreated && update?.createdId) onCreated(update.createdId);
       // Results queued before a lock may still contain plaintext private notes.
       if (generation.current !== epoch) return;
       if (command.op === 'lock') locking.current = false;
@@ -87,6 +89,11 @@ export function useCore(onLock: () => void, editing?: string) {
       }
     }
   }, []);
+
+  const captureQuickNote = useCallback((
+    command: Extract<Command, { op: 'captureQuickNote' }>,
+    onCreated: (id: string) => void,
+  ) => mutate(command, true, onCreated), [mutate]);
 
   const lock = useCallback(() => {
     generation.current++;
@@ -151,5 +158,5 @@ export function useCore(onLock: () => void, editing?: string) {
       generation.current++;
     };
   }, [lock, mutate]);
-  return { data, previewTheme, failed, covered, syncErrors, mutate, lock, touch };
+  return { data, previewTheme, failed, covered, syncErrors, mutate, captureQuickNote, lock, touch };
 }

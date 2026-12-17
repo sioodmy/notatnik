@@ -135,6 +135,23 @@ class RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertFalse(rt.valid_mlx_ocr_dir(tmp))
 
+    def test_mlx_cache_rejects_truncated_weight_and_missing_shard(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "MLX_OCR_MIN_BYTES", 1):
+            root = Path(tmp)
+            (root / "config.json").write_text('{"model_type":"glm_ocr"}', encoding="utf-8")
+            (root / "tokenizer.json").write_text("{}", encoding="utf-8")
+            header = b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+            weight = root / "model.safetensors"
+            weight.write_bytes(len(header).to_bytes(8, "little") + header + bytes(3))
+            self.assertFalse(rt.valid_mlx_ocr_dir(root))
+            with weight.open("ab") as file:
+                file.write(bytes(1))
+            self.assertTrue(rt.valid_mlx_ocr_dir(root))
+            (root / "model.safetensors.index.json").write_text(
+                '{"weight_map":{"a":"model.safetensors","b":"missing.safetensors"}}', encoding="utf-8"
+            )
+            self.assertFalse(rt.valid_mlx_ocr_dir(root))
+
     def test_local_cache_is_used_when_present(self):
         root = Path.home() / ".cache/notatnik/models/glm-ocr"
         model_file = root / "GLM-OCR.Q5_K_M.gguf"

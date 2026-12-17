@@ -69,35 +69,53 @@ pub fn render(source: &str, rgb: u32) -> Option<FormulaSvg> {
     with_formula_stack(source, || render_formula(source, rgb))
 }
 
-fn render_formula(source: &str, rgb: u32) -> Option<FormulaSvg> {
-    let tex = mathtosvg::parse_and_convert(source).ok()?;
+pub fn render_latex(source: &str, rgb: u32) -> Option<FormulaSvg> {
+    if source.is_empty() || source.len() > 4096 {
+        return None;
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(12 * 1024 * 1024)
+            .spawn_scoped(scope, || render_latex_inner(source, rgb))
+            .ok()?
+            .join()
+            .ok()?
+    })
+}
+
+fn render_latex_inner(tex: &str, rgb: u32) -> Option<FormulaSvg> {
     let color = Color::new(
         ((rgb >> 16) & 255) as f32 / 255.,
         ((rgb >> 8) & 255) as f32 / 255.,
         (rgb & 255) as f32 / 255.,
         1.,
     );
-    // RaTeX embeds glyph outlines so the formula looks the same on every device.
-    if let Ok(ast) = ratex_parser::parse(&tex) {
-        let options = LayoutOptions::default()
-            .with_style(MathStyle::Text)
-            .with_color(color);
-        let list = to_display_list(&layout(&ast, &options));
-        let options = SvgOptions {
-            font_size: 17.,
-            padding: 2.,
-            stroke_width: 0.9,
-            embed_glyphs: true,
-            ..Default::default()
-        };
-        let em = options.font_size;
-        let padding = 2. * options.padding;
-        return Some(FormulaSvg {
-            svg: render_to_svg_with_color_syntax(&list, &options, SvgColorSyntax::Rgb),
-            width: (list.width * em + padding) as f32,
-            height: ((list.height + list.depth) * em + padding) as f32,
-            baseline: Some((list.height * em + options.padding) as f32),
-        });
+    let ast = ratex_parser::parse(tex).ok()?;
+    let options = LayoutOptions::default()
+        .with_style(MathStyle::Text)
+        .with_color(color);
+    let list = to_display_list(&layout(&ast, &options));
+    let options = SvgOptions {
+        font_size: 17.,
+        padding: 2.,
+        stroke_width: 0.9,
+        embed_glyphs: true,
+        ..Default::default()
+    };
+    let em = options.font_size;
+    let padding = 2. * options.padding;
+    Some(FormulaSvg {
+        svg: render_to_svg_with_color_syntax(&list, &options, SvgColorSyntax::Rgb),
+        width: (list.width * em + padding) as f32,
+        height: ((list.height + list.depth) * em + padding) as f32,
+        baseline: Some((list.height * em + options.padding) as f32),
+    })
+}
+
+fn render_formula(source: &str, rgb: u32) -> Option<FormulaSvg> {
+    let tex = mathtosvg::parse_and_convert(source).ok()?;
+    if let Some(svg) = render_latex_inner(&tex, rgb) {
+        return Some(svg);
     }
 
     // Some Wolfram forms have a layout in mathtosvg with no RaTeX equivalent.

@@ -420,6 +420,14 @@ impl Notebook {
         } else {
             (hit.line > 0).then(|| line(hit.line))
         };
+        let label = if note.hidden {
+            Some(label.map_or_else(
+                || self.t("Prywatna", "Private").into(),
+                |label| format!("{} · {label}", self.t("Prywatna", "Private")),
+            ))
+        } else {
+            label
+        };
         let lead = if hit.marker_id.is_some() {
             lead(I::Bookmark)
         } else if note.emoji.is_empty() {
@@ -433,13 +441,18 @@ impl Notebook {
                 .flatten();
             note_search::excerpt(&plain, range, 26, 80, c)
         });
-        Some(search_result_row(
-            lead,
-            note_search::excerpt(title, title_range, 20, 72, c),
-            snippet,
-            label,
-            c,
-        ))
+        Some(
+            search_result_row(
+                lead,
+                note_search::excerpt(title, title_range, 20, 72, c),
+                snippet,
+                label,
+                c,
+            )
+            .when(note.hidden, |row| {
+                row.bg(vault::colors(c).surface).rounded(px(9.))
+            }),
+        )
     }
 
     fn photo_result(&self, index: usize) -> Option<Div> {
@@ -516,6 +529,7 @@ impl Notebook {
                     .text_color(c.ink)
                     .child(title),
             )
+            .when(note.hidden, |row| row.child(self.privacy_badge()))
     }
 
     fn text_search_preview(

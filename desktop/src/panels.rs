@@ -74,6 +74,7 @@ impl Notebook {
         self.variable_picker = None;
         self.delete_target = None;
         self.secret = input("", "", true, w, cx);
+        self.vault_entry = vault::Entry::default();
         self.form = input("", "", false, w, cx);
         self.media = None;
         self.invite = None;
@@ -121,24 +122,17 @@ impl Notebook {
                 );
                 self.form.update(cx, |s, cx| s.focus(w, cx));
             }
-            Panel::Unlock | Panel::Join => {
-                let hint = if panel == Panel::Unlock {
-                    self.t("Hasło lub PIN", "Password or PIN")
-                } else {
-                    self.t("Wklej kod zaproszenia", "Paste invitation code")
-                };
+            Panel::Unlock => self.open_vault_entry(w, cx),
+            Panel::Join => {
+                let hint = self.t("Wklej kod zaproszenia", "Paste invitation code");
                 self.secret = input("", hint, true, w, cx);
-                if panel == Panel::Join {
-                    self.form = input(
-                        "",
-                        self.t("Nazwa urządzenia (opcjonalnie)", "Device name (optional)"),
-                        false,
-                        w,
-                        cx,
-                    );
-                } else {
-                    self.secret.update(cx, |s, cx| s.focus(w, cx));
-                }
+                self.form = input(
+                    "",
+                    self.t("Nazwa urządzenia (opcjonalnie)", "Device name (optional)"),
+                    false,
+                    w,
+                    cx,
+                );
             }
             Panel::Search => {
                 self.scope = self.selected.is_some();
@@ -195,35 +189,30 @@ impl Notebook {
                 }
                 self.command(Effect::Finish, cmd, cx);
             }
-            Panel::Join | Panel::Unlock => {
+            Panel::Unlock => self.submit_vault(w, cx),
+            Panel::Join => {
                 let value = self.secret.read(cx).value();
-                let cmd = if self.panel == Panel::Join {
-                    if value.trim().is_empty() {
-                        self.message = Some(
-                            self.t(
-                                "Wczytaj QR lub wklej kod zaproszenia.",
-                                "Load a QR image or paste the invitation code.",
-                            )
-                            .into(),
-                        );
-                        return;
-                    }
-                    let name = self.form.read(cx).value();
-                    let name = if name.trim().is_empty() {
-                        self.t("Komputer", "Computer")
-                    } else {
-                        name.trim()
-                    };
-                    json!({"op":"join","invite":value.trim(),"name":name})
+                if value.trim().is_empty() {
+                    self.message = Some(
+                        self.t(
+                            "Wczytaj QR lub wklej kod zaproszenia.",
+                            "Load a QR image or paste the invitation code.",
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+                let name = self.form.read(cx).value();
+                let name = if name.trim().is_empty() {
+                    self.t("Komputer", "Computer")
                 } else {
-                    json!({"op":"unlock","password":value.as_str(),"bookId":self.selected})
+                    name.trim()
                 };
-                let effect = if self.panel == Panel::Join {
-                    Effect::Finish
-                } else {
-                    Effect::Unlock
-                };
-                self.command(effect, cmd, cx);
+                self.command(
+                    Effect::Finish,
+                    json!({"op":"join","invite":value.trim(),"name":name}),
+                    cx,
+                );
             }
             Panel::Share => {
                 let Some(book) = self.active() else { return };
@@ -1416,7 +1405,6 @@ impl Notebook {
             Panel::Create => self.t("Nowy notatnik", "New notebook"),
             Panel::Rename => self.t("Edytuj notatnik", "Edit notebook"),
             Panel::Settings => self.t("Ustawienia", "Settings"),
-            Panel::Unlock => self.t("Prywatne notatki", "Private notes"),
             Panel::Share => self.t("Synchronizacja", "Sync"),
             Panel::Join => self.t("Dołącz do notatnika", "Join notebook"),
             Panel::Date if !self.picker.show_repeat => self.t("Data w tekście", "Inline date"),
@@ -1428,23 +1416,29 @@ impl Notebook {
         };
         let width = match self.panel {
             Panel::Date => 362.,
+            Panel::Unlock => 384.,
             _ => 520.,
         };
-        let mut content = col().gap_4().when(!title.is_empty(), |content| {
-            content.child(
-                row()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(title),
-                    )
-                    .child(
-                        btn(cx, "close", icon(I::X), |s, w, cx| s.dismiss(w, cx)).text_color(c.dim),
-                    ),
-            )
-        });
+        let mut content = col().gap_4().when(
+            !title.is_empty() || self.panel == Panel::Unlock,
+            |content| {
+                content.child(
+                    row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(title),
+                        )
+                        .child(
+                            btn(cx, "close", icon(I::X), |s, w, cx| s.dismiss(w, cx))
+                                .text_color(c.dim),
+                        ),
+                )
+            },
+        );
         let pane = match self.panel {
             Panel::Share => self.share_panel(cx),
             Panel::Join => self.join_panel(cx),
@@ -1469,20 +1463,7 @@ impl Notebook {
                     .child(swatches)
                     .child(self.done(cx))
             }
-            Panel::Unlock => {
-                let hint = if self.active().is_some_and(|b| b.protected) {
-                    self.t("Po odblokowaniu zmienisz widoczność kłódką przy tytule. Sejf zamyka się po utracie fokusu lub 5 minutach bezczynności.",
-                        "Use the lock beside each title to change visibility. The vault locks on focus loss or after 5 idle minutes.")
-                } else {
-                    self.t("Ustaw osobne hasło (min. 8 znaków) lub 6-cyfrowy PIN. Potem użyj kłódki obok notatki, aby ją ukryć. Nie można wycofać wcześniejszych kopii.",
-                        "Set a separate password (8+ characters) or 6-digit PIN. Use the lock beside a note to hide it. Earlier copies cannot be recalled.")
-                };
-                col()
-                    .gap_3()
-                    .child(self.caption(hint))
-                    .child(Input::new(&self.secret).mask_toggle())
-                    .child(self.done(cx))
-            }
+            Panel::Unlock => self.vault_dialog(w, cx),
             Panel::Delete | Panel::Discard => row()
                 .gap_2()
                 .justify_end()

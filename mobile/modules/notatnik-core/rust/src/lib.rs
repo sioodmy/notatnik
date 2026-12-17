@@ -74,6 +74,53 @@ mod apple {
         pub success: bool,
     }
 
+    #[cfg(any(target_os = "ios", test))]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn notatnik_canvas_svg(svg: *const c_char) -> NotatnikResult {
+        let png = catch_unwind(|| -> Result<String, String> {
+            use resvg::{tiny_skia, usvg};
+            use std::sync::{Arc, OnceLock};
+
+            let svg = string_arg(svg)?;
+            if svg.len() > 2 * 1024 * 1024 {
+                return Err("Canvas SVG is too large.".into());
+            }
+            static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+            let fonts = FONTS.get_or_init(|| {
+                let mut db = usvg::fontdb::Database::new();
+                db.load_font_data(
+                    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf").to_vec(),
+                );
+                db.load_font_data(
+                    include_bytes!("../../../../assets/fonts/Inter-Bold.ttf").to_vec(),
+                );
+                db.set_sans_serif_family("Inter");
+                Arc::new(db)
+            });
+            let options = usvg::Options {
+                fontdb: fonts.clone(),
+                ..Default::default()
+            };
+            let tree = usvg::Tree::from_str(svg, &options).map_err(|error| error.to_string())?;
+            let size = tree.size();
+            let scale = (1600.0 / size.width().max(size.height())).min(2.0);
+            let mut pixmap = tiny_skia::Pixmap::new(
+                (size.width() * scale).ceil() as u32,
+                (size.height() * scale).ceil() as u32,
+            )
+            .ok_or("Could not allocate canvas image.")?;
+            resvg::render(
+                &tree,
+                tiny_skia::Transform::from_scale(scale, scale),
+                &mut pixmap.as_mut(),
+            );
+            let png = pixmap.encode_png().map_err(|error| error.to_string())?;
+            Ok(STANDARD.encode(png))
+        })
+        .unwrap_or_else(|_| Err("Invalid canvas SVG.".into()));
+        into_result(png)
+    }
+
     /// # Safety
     /// Both arguments must be valid NUL-terminated UTF-8 strings for the call.
     #[unsafe(no_mangle)]
@@ -342,6 +389,23 @@ mod tests {
     fn malformed_json_rejects_without_echoing_input() {
         let message = call(c"", c"{\"password\":\"private\"").unwrap_err();
         assert!(!message.contains("private"));
+    }
+
+    #[test]
+    fn sheet_formula_svg_rasterizes_to_png() {
+        let svg = std::ffi::CString::new(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><path d=\"M1 1H39V19H1Z\"/></svg>",
+        ).unwrap();
+        let result = unsafe { super::apple::notatnik_canvas_svg(svg.as_ptr()) };
+        let response = unsafe { std::ffi::CStr::from_ptr(result.value) }
+            .to_str()
+            .unwrap();
+        let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, response);
+        unsafe { super::apple::notatnik_free(result.value) };
+        assert!(result.success);
+        let png = png.unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[16..24], &[0, 0, 0, 80, 0, 0, 0, 40]);
     }
 
     #[test]

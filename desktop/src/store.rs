@@ -57,6 +57,7 @@ pub struct Book {
     pub name: String,
     pub color: String,
     pub protected: bool,
+    pub pin_length: Option<usize>,
     pub unlocked: bool,
     pub connected: bool,
     pub address: Option<String>,
@@ -344,6 +345,7 @@ pub enum Effect {
     RoutineCheck((Option<uuid::Uuid>, uuid::Uuid)),
     Attach,
     AttachPdf,
+    AttachToNote,
     Import,
     Export,
 }
@@ -355,6 +357,7 @@ impl Effect {
             Self::Search(_)
                 | Self::Calendar(_)
                 | Self::Upcoming(_)
+                | Self::CaptureQuick
                 | Self::RoutineCheck(_)
                 | Self::Poll
                 | Self::TouchMedia
@@ -375,12 +378,18 @@ pub enum AttachKind {
 
 pub enum Job {
     Command(Value),
+    CaptureQuick {
+        book_id: String,
+        text: String,
+        audio: Option<Media>,
+    },
     Save(Note),
     SaveDraft(Note, Box<Note>),
     Lock { draft: Option<Note>, saving: bool },
     Import(PathBuf),
     Export(PathBuf),
     Attach(Vec<PathBuf>, AttachKind),
+    AttachToNote(crate::attachment_clipboard::Files),
     ReadQr(PathBuf),
     DecodeQr(Vec<u8>),
 }
@@ -398,6 +407,7 @@ pub enum Reply {
         title: String,
     },
     Pdf(Media),
+    NoteAttachments(Vec<Media>),
     Exported,
     Touched,
 }
@@ -570,6 +580,115 @@ fn prepare_audio_file(path: PathBuf) -> Result<(Attachment, Vec<u8>, Option<u32>
     ))
 }
 
+fn imported_media(kind: &str, title: String, file: Attachment) -> Media {
+    Media {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        kind: kind.into(),
+        title,
+        files: vec![file],
+        peaks: vec![],
+        pages: None,
+        text: None,
+        transcript: None,
+        duration_secs: None,
+        recorded_at: None,
+        audio_policy: None,
+        pdf_annotations: vec![],
+    }
+}
+
+fn import_note_attachments(input: crate::attachment_clipboard::Files) -> Result<Vec<Media>> {
+    use crate::attachment_clipboard::Files;
+    let mut remaining = 24 * 1024 * 1024_usize;
+    let mut blocks = Vec::new();
+    let mut add = |block: Media| -> Result<()> {
+        let bytes = block.files.iter().map(Attachment::byte_size).sum::<usize>();
+        remaining = remaining
+            .checked_sub(bytes)
+            .context("Limit plików: 24 MiB na notatnik.")?;
+        blocks.push(block);
+        Ok(())
+    };
+    match input {
+        Files::Image(image) => {
+            let file = prepare_standalone_image(image.bytes)?;
+            add(imported_media("image", String::new(), file))?;
+        }
+        Files::Paths(paths) => {
+            for path in paths {
+                let extension = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let block = match extension.to_ascii_lowercase().as_str() {
+                    "pdf" => prepare_pdf(path)?,
+                    "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" => {
+                        let meta = path.metadata()?;
+                        ensure!(
+                            meta.is_file() && meta.len() <= 64 * 1024 * 1024,
+                            "Nie można wczytać obrazu."
+                        );
+                        let file = prepare_standalone_image(std::fs::read(&path)?)?;
+                        let title = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .chars()
+                            .take(120)
+                            .collect();
+                        imported_media("image", title, file)
+                    }
+                    _ => {
+                        let (file, peaks, duration_secs, title) = prepare_audio_file(path)?;
+                        let mut block = imported_media("audio", title, file);
+                        block.peaks = peaks;
+                        block.duration_secs = duration_secs;
+                        block.recorded_at =
+                            Some(chrono::Local::now().timestamp_millis().max(0) as u64);
+                        block
+                    }
+                };
+                add(block)?;
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+fn prepare_standalone_image(bytes: Vec<u8>) -> Result<Attachment> {
+    use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+    ensure!(bytes.len() <= 64 * 1024 * 1024, "Plik obrazu jest za duży.");
+    let format = image::guess_format(&bytes)?;
+    if matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
+        return prepare_photo(format.to_mime_type(), bytes, false);
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    ensure!(
+        u64::from(width) * u64::from(height) <= 40_000_000,
+        "Zdjęcie przekracza 40 megapikseli."
+    );
+    if matches!(format, ImageFormat::Gif | ImageFormat::WebP) {
+        drop(decoder);
+        return Ok(Attachment::from_bytes(format.to_mime_type(), bytes));
+    }
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let mut encoded = Cursor::new(Vec::new());
+    if width.max(height) > 2048 {
+        image = image.thumbnail(2048, 2048);
+    }
+    image.write_to(&mut encoded, ImageFormat::Png)?;
+    Ok(Attachment::from_bytes("image/png", encoded.into_inner()))
+}
+
 fn attachments(paths: Vec<PathBuf>, album: bool) -> Result<Vec<Attachment>> {
     let mut remaining = 24 * 1024 * 1024;
     let mut files = Vec::new();
@@ -690,6 +809,13 @@ impl Store {
         let mut fallback = None;
         let command = match job {
             Job::Command(value) => value,
+            Job::CaptureQuick {
+                book_id,
+                text,
+                audio,
+            } => {
+                json!({"op":"captureQuickNote", "bookId":book_id, "text":text, "audio":audio})
+            }
             Job::Save(note) => note.save(),
             Job::ReadQr(path) => {
                 let mut bytes = Vec::new();
@@ -761,6 +887,9 @@ impl Store {
             }
             Job::Attach(paths, AttachKind::Album) => {
                 return Ok(Reply::Files(attachments(paths, true)?));
+            }
+            Job::AttachToNote(files) => {
+                return Ok(Reply::NoteAttachments(import_note_attachments(files)?));
             }
         };
         let mut result = self.execute_with_snapshot_base(command)?;
@@ -881,7 +1010,7 @@ impl Store {
                 .get(block.id.as_str())
                 .filter(|old| old.kind == block.kind);
             let files = match block.kind.as_str() {
-                "album" => 0..block.files.len(),
+                "album" | "image" => 0..block.files.len(),
                 "sheet" => 1..2.min(block.files.len()),
                 "pdf" => 0..1.min(block.files.len()),
                 _ => continue,
@@ -937,6 +1066,35 @@ mod tests {
             panic!("expected snapshot");
         };
         db
+    }
+
+    #[test]
+    fn quick_capture_job_returns_the_saved_inbox_note_without_blocking_input() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store {
+            engine: Backend::Local(notatnik_core::Engine::open(dir.path())?),
+            snapshot_rows: SnapshotRows::default(),
+            recovery: vec![],
+            editor_saved: false,
+        };
+        let initial = snapshot(store.run(Effect::Refresh, Job::Command(json!({"op":"snapshot"})))?);
+        assert!(!Effect::CaptureQuick.blocking());
+        let saved = snapshot(store.run(
+            Effect::CaptureQuick,
+            Job::CaptureQuick {
+                book_id: initial.books[0].id.clone(),
+                text: "  Zapamiętaj  ".into(),
+                audio: None,
+            },
+        )?);
+        assert!(saved.notes.is_empty());
+        let [note] = saved.inbox.as_slice() else {
+            panic!("expected one inbox entry");
+        };
+        assert_eq!(saved.created_id.as_ref(), Some(&note.id));
+        assert_eq!(note.body.as_ref(), "Zapamiętaj");
+        assert_eq!(note.book_id, initial.books[0].id);
+        Ok(())
     }
 
     #[test]

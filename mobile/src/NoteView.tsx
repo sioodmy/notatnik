@@ -14,6 +14,7 @@ import { extractTimesForDateRanges, splitTextByTimeMatches } from './timeNlp';
 import { InlineVariable, variableChipArrow, variableChipContent, variableChipExtraWidth, variableChipHeight, variableChipOperation, variableChipText, variableChipValue } from './VariableView';
 import { projectVariables, type VariableChip } from './variables';
 import { Action, Icon, Txt, styles, noteTypeface, useUI } from './ui';
+import { PrivacyBadge, usePrivacyColors } from './Privacy';
 
 const webChipText = { fontSize: 13, letterSpacing: -0.15, includeFontPadding: false, ...noteTypeface('600') };
 const webChipIconSize = 13;
@@ -290,6 +291,7 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
 }) {
   const { c, t } = useUI();
   const [bodyHeight, setBodyHeight] = useState(0);
+  const privacy = usePrivacyColors();
   const querySources = useMemo(() => note.body.includes('@?{') ? tableSources(note, Array.from(linkedNotes.values()), note.hidden) : undefined, [note, linkedNotes]);
   const cap = 230;
   const preview = note.body.slice(0, 3000);
@@ -297,7 +299,12 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
   const end = lastQuery > preview.lastIndexOf('}') ? lastQuery : preview.length;
   const lines = preview.slice(0, end).split('\n', 13);
   const overflow = bodyHeight > cap || lines.length > 12 || note.body.length > 3000;
-  return <View style={{ paddingTop: first ? 17 : 25, paddingBottom: 18, borderBottomColor: c.line, borderBottomWidth: StyleSheet.hairlineWidth }}>
+  const surface = note.hidden ? privacy.surface : c.paper;
+  return <View style={note.hidden ? {
+    marginVertical: 10, paddingHorizontal: 15, paddingVertical: 14, borderRadius: 16,
+    backgroundColor: surface, borderColor: privacy.line, borderWidth: StyleSheet.hairlineWidth, borderLeftWidth: 3,
+  } : { paddingTop: first ? 17 : 25, paddingBottom: 18, borderBottomColor: c.line, borderBottomWidth: StyleSheet.hairlineWidth }}>
+    {note.hidden && <View style={{ marginBottom: 9 }}><PrivacyBadge full /></View>}
     {showBook && <View style={[styles.row, { gap: 6, marginBottom: 5 }]}>
       <Icon name="book" size={15} color={book.color} />
       <Txt muted style={styles.small}>{book.name}</Txt>
@@ -306,7 +313,6 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
       <Pressable accessibilityRole="button" onPress={open} style={[styles.row, styles.grow, { gap: 8 }]}>
         {!!note.emoji && <Txt style={{ fontSize: 27, minWidth: 31, includeFontPadding: false }}>{note.emoji}</Txt>}
         <Txt accessibilityRole="header" style={[styles.grow, { fontSize: 25, lineHeight: 32, fontWeight: '700', letterSpacing: -1.12, includeFontPadding: false }]}>{note.title || t('Bez tytułu', 'Untitled')}</Txt>
-        {note.hidden && <Icon name="lock-closed" size={16} color={c.dim} />}
       </Pressable>
       <Action icon="ellipsis-horizontal" label={t('Opcje notatki', 'Note options')} onPress={menu} color={c.dim} size={20}
         style={{ width: 36, height: 36, marginRight: -7 }} />
@@ -345,7 +351,7 @@ export const Preview = memo(function Preview({ note, book, first, showBook, open
               </View>;
         })}
       </View>
-      {overflow && <LinearGradient pointerEvents="none" colors={[`${c.paper}00`, c.paper]}
+      {overflow && <LinearGradient pointerEvents="none" colors={[`${surface}00`, surface]}
         style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 48 }} />}
     </View>}
     <Pressable accessibilityRole="button" style={[styles.row, { minHeight: 32, marginTop: 6, gap: 5, alignSelf: 'flex-start' }]} hitSlop={6} onPress={open}>

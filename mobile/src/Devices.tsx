@@ -1,96 +1,10 @@
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import * as SecureStore from 'expo-secure-store';
 import { useEffect, useRef, useState } from 'react';
-import { Alert, AppState, Image, Keyboard, Linking, Share, Switch, View } from 'react-native';
+import { Alert, AppState, Image, Keyboard, Linking, Share, View } from 'react-native';
 import { shareInvitationImage } from './files';
 import { execute } from './native';
-import { isLocalAddress, type Book, type Invitation, type Mutate, type Note } from './model';
+import { isLocalAddress, type Book, type Invitation, type Mutate } from './model';
 import { Action, Button, Field, Group, Icon, Row, Segments, Sheet, Txt, styles, useUI } from './ui';
-
-const deviceAuth: SecureStore.SecureStoreOptions = {
-  requireAuthentication: true,
-  keychainService: 'pl.notatnik.app.private',
-  keychainAccessible: SecureStore.WHEN_PASSCODE_SET_THIS_DEVICE_ONLY,
-};
-
-export function UnlockSheet({ book, protect, mutate, close }: {
-  book: Book; protect?: Note; mutate: Mutate; close: () => void;
-}) {
-  const { c, t } = useUI();
-  const [password, setPassword] = useState('');
-  const [confirm, setConfirm] = useState('');
-  const [remember, setRemember] = useState(false);
-  const [enabled, setEnabled] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [available] = useState(() => SecureStore.canUseBiometricAuthentication());
-  const [error, setError] = useState('');
-  const live = useRef(true);
-  const key = `book.${book.id}`;
-  const flag = `enabled.${key}`;
-  const first = !book.protected;
-  const invalid = !password || (first && (password !== confirm || (password.length < 8 && !/^\d{6}$/.test(password))));
-  useEffect(() => {
-    live.current = true;
-    if (!first) SecureStore.getItemAsync(flag).then(v => setEnabled(v === '1')).catch(() => {});
-    return () => { live.current = false; };
-  }, [flag, first]);
-  async function forget() {
-    try {
-      await SecureStore.deleteItemAsync(key, deviceAuth);
-      await SecureStore.deleteItemAsync(flag);
-      setEnabled(false);
-    } catch {
-      setError(t('Nie usunięto hasła z urządzenia. Spróbuj ponownie.', 'Could not remove the saved password. Try again.'));
-    }
-  }
-  async function unlock(biometric = false) {
-    if (busy) return;
-    setBusy(true);
-    setError('');
-    try {
-      const secret = biometric ? await SecureStore.getItemAsync(key, {
-        ...deviceAuth, authenticationPrompt: t('Otwórz prywatne notatki', 'Open private notes'),
-      }) : password;
-      if (!secret) throw new Error('biometric');
-      if (!live.current || AppState.currentState === 'background') return;
-      const result = await mutate({ op: 'unlock', bookId: book.id, password: secret });
-      if (!result || !live.current) return;
-      if (!biometric && remember) {
-        try {
-          await SecureStore.setItemAsync(key, secret, deviceAuth);
-          await SecureStore.setItemAsync(flag, '1');
-        } catch {
-          Alert.alert(t('Odblokowano bez biometrii', 'Unlocked without biometrics'), t('Nie udało się zapisać hasła na urządzeniu.', 'The password could not be saved on this device.'));
-        }
-      }
-      if (!live.current || AppState.currentState !== 'active') return;
-      if (protect) await mutate({ op: 'protect', id: protect.id, revision: protect.revision, hidden: true });
-      close();
-    } catch {
-      setError(t('Biometria niedostępna lub anulowana. Wpisz hasło.', 'Biometrics unavailable or canceled. Enter your password.'));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return <Sheet title={first ? t('Chroń notatki', 'Protect notes') : t('Odblokuj', 'Unlock')} close={() => { if (!busy) close(); }}>
-    <Txt style={{ fontWeight: '600' }}>{book.name}</Txt>
-    <Txt muted style={styles.small}>{first
-      ? t('Ustaw osobne hasło (min. 8 znaków) lub 6-cyfrowy PIN. Silne hasło jest bezpieczniejsze. Nie można go odzyskać.', 'Set a separate password (8+ characters) or a 6-digit PIN. A strong password is safer. There is no recovery.')
-      : t('Prywatne notatki zablokują się w tle lub po 5 minutach bezczynności.', 'Private notes lock in the background or after 5 idle minutes.')}</Txt>
-    {enabled && available && <Button active icon="finger-print" disabled={busy} label={t('Użyj biometrii', 'Use biometrics')} onPress={() => unlock(true)} />}
-    <Field secureTextEntry autoCapitalize="none" autoCorrect={false} autoComplete="off" editable={!busy} value={password}
-      placeholder={t('Hasło lub PIN', 'Password or PIN')} onChangeText={setPassword} />
-    {first && <Field secureTextEntry autoCapitalize="none" autoCorrect={false} autoComplete="off" editable={!busy} value={confirm}
-      placeholder={t('Powtórz hasło lub PIN', 'Repeat password or PIN')} onChangeText={setConfirm} />}
-    {enabled ? <Button quiet icon="trash-outline" label={t('Usuń zapisane hasło', 'Forget saved password')} disabled={busy} onPress={forget} />
-      : available && <View style={styles.row}>
-        <Txt style={[styles.grow, styles.small]}>{t('Zapisz na tym urządzeniu i wymagaj biometrii', 'Save on this device with biometric protection')}</Txt>
-        <Switch disabled={busy} value={remember} onValueChange={setRemember} trackColor={{ true: c.accent }} />
-      </View>}
-    {!!error && <Txt style={{ color: c.accent }}>{error}</Txt>}
-    <Button solid icon="lock-open-outline" label={first ? t('Ustaw i otwórz', 'Set and open') : t('Odblokuj', 'Unlock')} disabled={busy || invalid} onPress={() => unlock()} />
-  </Sheet>;
-}
 
 function isInvitation(code: string) {
   return code.length < 2048 && /^notatnik[12]\.\S+$/.test(code);

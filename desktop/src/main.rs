@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod attachment_clipboard;
 mod audio;
 mod dates;
 mod editor;
@@ -19,6 +20,7 @@ mod note_search;
 mod note_table;
 mod panels;
 mod pdf_viewer;
+mod presentation;
 mod proofreading;
 mod rich_doc;
 mod rich_editor;
@@ -37,6 +39,7 @@ mod transcript;
 mod ui;
 mod variable_picker;
 mod variable_ui;
+mod vault;
 mod whisper;
 
 use chrono::{Datelike, Local, NaiveDate};
@@ -183,6 +186,7 @@ struct Draft {
     emoji: String,
     body: Entity<rich_editor::RichEditor>,
     media: Vec<Media>,
+    imported_attachments: HashSet<String>,
     media_changed: bool,
     read_only: bool,
     conflict_since: Option<Instant>,
@@ -210,10 +214,13 @@ struct Notebook {
     picker: dates::Picker,
     emoji_picker: emoji::EmojiPicker,
     draft: Option<Draft>,
+    presentation: Option<presentation::Presentation>,
     panel: Panel,
     delete_target: Option<(String, String)>,
     form: Field,
     secret: Field,
+    vault_entry: vault::Entry,
+    vault_motion: vault::LockMotion,
     color: String,
     invite: Option<PairingCode>,
     share_read_only: bool,
@@ -297,6 +304,7 @@ struct Notebook {
 
 impl Notebook {
     fn new(w: &mut Window, cx: &mut Cx) -> Self {
+        attachment_clipboard::install(w, cx);
         #[cfg(target_os = "linux")]
         sheet::tablet::wayland::install(w, cx);
 
@@ -381,7 +389,7 @@ impl Notebook {
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |w, cx| {
             weak.update(cx, |s, cx| {
-                if s.busy.is_some() || !s.home.checks_pending.is_empty() {
+                if s.busy.is_some() || !s.home.checks_pending.is_empty() || s.home.quick_pending() {
                     return false;
                 }
                 if s.sheet.is_some() {
@@ -457,6 +465,8 @@ impl Notebook {
             query,
             form: input("", "", false, w, cx),
             secret: input("", "", true, w, cx),
+            vault_entry: vault::Entry::default(),
+            vault_motion: vault::LockMotion::default(),
             db: Snapshot::default(),
             note_indices: HashMap::new(),
             preview_theme: None,
@@ -470,6 +480,7 @@ impl Notebook {
             picker: dates::Picker::default(),
             emoji_picker,
             draft: None,
+            presentation: None,
             panel: Panel::None,
             delete_target: None,
             color: String::new(),
@@ -571,7 +582,12 @@ impl Notebook {
             if effect == Effect::SubmitForm {
                 self.form_pending = None;
             }
-            self.busy = None;
+            if effect == Effect::CaptureQuick {
+                self.home.finish_quick(false, None);
+            }
+            if effect.blocking() {
+                self.busy = None;
+            }
             self.message = Some(
                 self.t(
                     "Błąd procesu danych. Uruchom ponownie.",
@@ -584,6 +600,17 @@ impl Notebook {
     }
 
     fn receive(&mut self, (epoch, effect, result): store::Response, w: &mut Window, cx: &mut Cx) {
+        if effect == Effect::CaptureQuick {
+            let id = match &result {
+                Ok(Reply::Snapshot(db, _, _)) => db.created_id.clone(),
+                _ => None,
+            };
+            self.home.finish_quick(result.is_ok(), id);
+            cx.notify();
+            if result.is_err() {
+                return;
+            }
+        }
         // A reply from before a lock, or from an obsolete query, must never re-open private data.
         if epoch != self.epoch {
             if effect == Effect::Save
@@ -653,6 +680,21 @@ impl Notebook {
         }
         match result {
             Err(error) => {
+                if effect == Effect::Unlock && self.panel == Panel::Unlock {
+                    self.vault_error(if self.vault_entry.pin_mode {
+                        self.t(
+                            "Nie udało się odblokować. Sprawdź PIN.",
+                            "Could not unlock. Check your PIN.",
+                        )
+                    } else {
+                        self.t(
+                            "Nie udało się odblokować. Sprawdź hasło.",
+                            "Could not unlock. Check your password.",
+                        )
+                    });
+                    cx.notify();
+                    return;
+                }
                 if matches!(effect, Effect::Save | Effect::LiveSave)
                     && let Some(draft) = self.returning_draft.take()
                 {
@@ -777,6 +819,7 @@ impl Notebook {
                     body.update(cx, |ed, cx| ed.insert_media(id, w, cx));
                 }
             }
+            Ok(Reply::NoteAttachments(blocks)) => self.insert_note_attachments(blocks, w, cx),
             Ok(Reply::Snapshot(mut db, recovered, pending)) => {
                 if let Some(invite) = db.invitation.take()
                     && self.panel == Panel::Share
@@ -813,9 +856,6 @@ impl Notebook {
                 self.index_note_ids();
                 if first || effect == Effect::Settings {
                     self.update_quick_placeholder(w, cx);
-                }
-                if effect == Effect::CaptureQuick {
-                    self.quick_saved(w, cx);
                 }
                 if matches!(effect, Effect::HomeEdit | Effect::FileQuick) {
                     self.dismiss(w, cx);
@@ -1030,8 +1070,15 @@ impl Notebook {
         if d.body.read(cx).value_ref() != remote.body.as_ref() {
             d.body
                 .update(cx, |ed, cx| ed.set_from_markdown(&remote.body, cx));
+            d.imported_attachments.clear();
         }
-        d.media = remote.media.clone();
+        let mut media = remote.media.clone();
+        // The text history can still restore an attachment removed by an autosaved undo.
+        media.extend(d.media.drain(..).filter(|block| {
+            d.imported_attachments.contains(&block.id)
+                && !remote.media.iter().any(|current| current.id == block.id)
+        }));
+        d.media = media;
         d.media_changed = false;
         d.original = remote;
         self.refresh_note_search(cx);
@@ -1136,6 +1183,7 @@ impl Notebook {
         }
         let private = self.draft.as_ref().is_some_and(|d| d.original.hidden);
         let draft = if private {
+            self.close_presentation(w, cx);
             self.board = None;
             self.table_edit = None;
             self.full_table = None;
@@ -1265,6 +1313,12 @@ impl Notebook {
         self.last_input = Instant::now();
         let key = e.keystroke.key.as_str();
         let ctrl = e.keystroke.modifiers.control && !e.keystroke.modifiers.alt;
+        if self.presentation.is_some() {
+            self.presentation_key(&e.keystroke, w, cx);
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         if self.input_blocked() {
             cx.stop_propagation();
             w.prevent_default();
@@ -1518,6 +1572,24 @@ impl Notebook {
             }
             (Panel::PdfViewer, "enter" | "up" | "down") if self.pdf_search_focused(w, cx) => {
                 self.step_pdf_search(key != "up" && !e.keystroke.modifiers.shift);
+            }
+            (Panel::Unlock, "backspace") if self.vault_entry.pin_mode => {
+                self.vault_digit(None, w, cx);
+            }
+            (Panel::Unlock, _)
+                if self.vault_entry.pin_mode
+                    && !ctrl
+                    && !e.keystroke.modifiers.platform
+                    && e.keystroke.key_char.as_deref().is_some_and(|text| {
+                        text.len() == 1 && text.as_bytes()[0].is_ascii_digit()
+                    }) =>
+            {
+                let digit = e
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .and_then(|text| text.chars().next());
+                self.vault_digit(digit, w, cx);
             }
             (
                 Panel::Search

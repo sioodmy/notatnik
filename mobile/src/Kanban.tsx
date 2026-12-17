@@ -2,6 +2,7 @@ import { randomUUID } from 'expo-crypto';
 import { useMemo, useRef, useState } from 'react';
 import { Alert, FlatList, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { DateSheet } from './Calendar';
+import { canEditCanvas } from './canvasPlatform';
 import { parseTag, tagText } from './dates';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { HeadingChoice } from './headingChoices';
@@ -69,6 +70,7 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
   const addedCard = useRef<{ column: string; id: string } | undefined>(undefined);
   const [active, setActive] = useState(0);
   const [boardOptions, setBoardOptions] = useState(false);
+  const canRemoveBoard = canEditCanvas || !board.columns.some(column => column.cards.some(card => card.canvasId));
   const [edit, setEdit] = useState<Edit>();
   const [value, setValue] = useState('');
   const [preview, setPreview] = useState<HeadingChoice>();
@@ -168,8 +170,8 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
       </Txt>
       {!readOnly && <>
         <Action icon="add" color={c.accent} label={t('Dodaj kolumnę', 'Add column')} onPress={() => begin({ type: 'column' })} />
-        <Action icon="ellipsis-horizontal" size={19} color={c.dim} label={t('Opcje tablicy', 'Board options')}
-          onPress={() => { closeEdit(); setBoardOptions(true); }} />
+        {canRemoveBoard && <Action icon="ellipsis-horizontal" size={19} color={c.dim} label={t('Opcje tablicy', 'Board options')}
+          onPress={() => { closeEdit(); setBoardOptions(true); }} />}
       </>}
     </View>
     {board.columns.length > 1 && <View style={{ flexShrink: 0 }}>
@@ -247,8 +249,9 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
       </View>)}
     </ScrollView>
     {boardOptions && <Sheet title={t('Tablica', 'Board')} close={() => setBoardOptions(false)}>
-      <Row icon="trash-outline" color={c.accent} label={t('Usuń tablicę', 'Delete board')}
-        onPress={() => confirmRemove(t('Usunąć tablicę?', 'Delete board?'), remove)} />
+      {canRemoveBoard &&
+        <Row icon="trash-outline" color={c.accent} label={t('Usuń tablicę', 'Delete board')}
+          onPress={() => confirmRemove(t('Usunąć tablicę?', 'Delete board?'), remove)} />}
     </Sheet>}
     {!readOnly && edit?.type === 'date' && editingCard && <DateSheet
       value={editingCard.dateTag ? parseTag(editingCard.dateTag) : undefined} close={closeEdit}
@@ -270,15 +273,16 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
           <Action icon="arrow-back" label={t('Przesuń w lewo', 'Move left')} disabled={editIndex <= 0} onPress={() => moveColumn(-1)} />
           <Action icon="arrow-forward" label={t('Przesuń w prawo', 'Move right')} disabled={editIndex >= board.columns.length - 1} onPress={() => moveColumn(1)} />
           <View style={styles.grow} />
-          <Action icon="trash-outline" color={c.accent} label={t('Usuń kolumnę', 'Delete column')} onPress={() =>
+          {(canEditCanvas || !editingColumn.cards.some(card => card.canvasId)) &&
+            <Action icon="trash-outline" color={c.accent} label={t('Usuń kolumnę', 'Delete column')} onPress={() =>
             confirmRemove(t('Usunąć kolumnę i jej karty?', 'Delete column and its cards?'), () => {
               update(current => ({ columns: current.columns.filter(column => column.id !== editingColumn.id) }));
               closeEdit();
               seek(Math.max(0, editIndex - 1));
-            })} />
+            })} />}
         </View>
       </>}
-      {edit.type === 'link' && editingCard && <>
+      {edit.type === 'link' && editingCard && (canEditCanvas || !editingCard.canvasId) && <>
         {editingCard.links.map(link => <Row key={JSON.stringify(link)} icon="close-circle-outline" label={link.heading}
           onPress={() => updateCard(editingCard.id, card => ({ ...card, links: card.links.filter(item => !sameLink(item, link)) }))} />)}
         {searchResults.length ? <HeadingPicker choices={searchResults} withContext preview={searchResults.find(item => sameLink(item.link, preview?.link)) ?? searchResults[0]}
@@ -289,11 +293,11 @@ export function Kanban({ board, title, media, readOnly, close, update, choices, 
           onPress={() => begin({ type: 'date', column: editingColumn.id, card: editingCard.id })} />
         <Row icon="link-outline" label={t('Link do nagłówka', 'Heading link')}
           onPress={() => begin({ type: 'link', column: editingColumn.id, card: editingCard.id })} />
-        {!editingCard.canvasId ? <Row icon="pencil-outline" label="Canvas" onPress={() => { closeEdit(); openCanvas(editingCard.id); }} />
+        {canEditCanvas && (!editingCard.canvasId ? <Row icon="pencil-outline" label="Canvas" onPress={() => { closeEdit(); openCanvas(editingCard.id); }} />
           : <Row icon="close-circle-outline" label={t('Usuń canvas', 'Remove canvas')}
             onPress={() => confirmRemove(t('Usunąć canvas z karty?', 'Remove canvas from card?'), () => {
               updateCard(editingCard.id, card => ({ ...card, canvasId: undefined })); closeEdit();
-            })} />}
+            })} />)}
         <View style={[styles.row, { gap: 8 }]}>
           <Button quiet icon="arrow-up-outline" label={t('W górę', 'Move up')} disabled={cardIndex <= 0} onPress={() => move(editingColumn.id, cardIndex - 1)} />
           <Button quiet icon="arrow-down-outline" label={t('W dół', 'Move down')} disabled={cardIndex >= editingColumn.cards.length - 1}

@@ -24,13 +24,13 @@ const previewSource = (file: Attachment) => file.preview ? {uri: `data:image/jpe
 const source = (file: Attachment) => ({ uri: `data:${file.mime};base64,${file.data}` });
 export type ShowStory = (album: Media, index: number) => void;
 
-const AlbumThumbnail = memo(function AlbumThumbnail({ file, sleeping, usePreview = true, style }: {
-  file: Attachment; sleeping?: boolean; usePreview?: boolean; style: ImageProps['style'];
+const AlbumThumbnail = memo(function AlbumThumbnail({ file, sleeping, usePreview = true, style, fit }: {
+  file: Attachment; sleeping?: boolean; usePreview?: boolean; style: ImageProps['style']; fit?: ImageProps['resizeMode'];
 }) {
   const [failedPreview, setFailedPreview] = useState<string>();
   const hasPreview = usePreview && !!file.preview && failedPreview !== file.preview;
   const image = useMemo(() => hasPreview ? previewSource(file) : source(file), [file, hasPreview]);
-  return <Image resizeMethod="resize" fadeDuration={0} source={image} blurRadius={sleeping ? 3 : 0}
+  return <Image resizeMode={fit} resizeMethod="resize" fadeDuration={0} source={image} blurRadius={sleeping ? 3 : 0}
     onError={hasPreview ? () => setFailedPreview(file.preview) : undefined} style={style} />;
 });
 
@@ -118,6 +118,13 @@ export function MediaBlock({ block, compact, showStory, note, writable, onConver
     />
   </View>;
   const open = (index: number) => { wake(); showStory(block, index); };
+  if (block.kind === 'image' || (block.kind === 'album' && photos === 1)) {
+    return <Pressable onPress={() => open(0)} accessibilityRole="button"
+      accessibilityLabel={block.title || t('Otwórz obraz', 'Open image')}>
+      <AlbumThumbnail file={cover} sleeping={sleeping} usePreview={sleeping}
+        style={{ width: '100%', height: compact ? 100 : 240 }} fit="contain" />
+    </Pressable>;
+  }
   const photoCount = t(`${photos} ${polishCountForm(photos, 'zdjęcie', 'zdjęcia', 'zdjęć')}`,
     `${photos} ${photos === 1 ? 'photo' : 'photos'}`);
   const caption = <View style={{ paddingHorizontal: 15, paddingVertical: 10, gap: 4, flexShrink: 1 }}>

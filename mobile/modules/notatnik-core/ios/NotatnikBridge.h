@@ -10,6 +10,7 @@ typedef struct {
   bool success;
 } NotatnikResult;
 
+NotatnikResult notatnik_canvas_svg(const char * _Nonnull svg);
 NotatnikResult notatnik_execute(const char * _Nonnull directory, const char * _Nonnull command);
 NotatnikResult notatnik_parse_feed(const char * _Nonnull base64, const char * _Nonnull url, const char * _Nullable contentType);
 NotatnikResult notatnik_extract_article(const char * _Nonnull base64, const char * _Nonnull url, const char * _Nullable contentType);

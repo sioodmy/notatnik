@@ -647,6 +647,9 @@ fn serve(mut stream: TcpStream, address: SocketAddr, repo: Weak<Mutex<Repository
                     );
                     reject_reused_revisions(prior, &document)?;
                     let mut next = (*db.library).clone();
+                    if next.books[i].data.vault != document.vault {
+                        next.books[i].pin_length = None;
+                    }
                     next.books[i].data = document;
                     let new_version = Id::new_v4();
                     if let Some(Connection::Listen { version, .. }) = &mut next.books[i].connection

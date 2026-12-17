@@ -129,6 +129,9 @@ pub struct Book {
     pub id: Id,
     pub data: Document,
     pub connection: Option<Connection>,
+    // Local keypad preference, learned only after authenticating the vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_length: Option<usize>,
 }
 
 impl Book {
@@ -137,6 +140,7 @@ impl Book {
             id: Id::new_v4(),
             data,
             connection: None,
+            pin_length: None,
         }
     }
     pub fn read_only(&self) -> bool {
@@ -418,6 +422,7 @@ impl Content {
                         && m.transcript
                             .as_deref()
                             .is_some_and(|t| !t.trim().is_empty()))
+                    || (m.kind == "image" && m.files.len() == 1)
                     || (m.kind == "album" && (1..=100).contains(&m.files.len()))
                     || (sheet && m.files.len() >= 2)
                     || (pdf && m.files.len() == 1)

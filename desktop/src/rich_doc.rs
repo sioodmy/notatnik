@@ -2552,6 +2552,60 @@ impl RichDoc {
         self.pending_marks = None;
     }
 
+    pub fn insert_attachments(&mut self, ids: Vec<String>, lang: &str) {
+        if ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let pos = self.selection.head;
+        let parent = &mut self.blocks[pos.block];
+        let depth =
+            parent.depth() + usize::from(matches!(parent.kind(), Some(BlockKind::Toggle { .. })));
+        let mut insert_at = pos.block + 1;
+        if let Block::Text {
+            kind: BlockKind::Paragraph,
+            runs,
+            ..
+        } = parent
+        {
+            if pos.offset == 0 {
+                insert_at = pos.block;
+                if runs.is_empty() {
+                    self.blocks.remove(pos.block);
+                }
+            } else {
+                let (left, right) = split_runs_at(runs, pos.offset, lang);
+                if !right.is_empty() {
+                    *runs = left;
+                    self.blocks.insert(
+                        insert_at,
+                        Block::Text {
+                            kind: BlockKind::Paragraph,
+                            runs: right,
+                            depth,
+                        },
+                    );
+                }
+            }
+        }
+        let next = insert_at + ids.len();
+        self.blocks.splice(
+            insert_at..insert_at,
+            ids.into_iter().map(|id| Block::Media { id, depth }),
+        );
+        if !matches!(self.blocks.get(next), Some(Block::Text { depth: next_depth, .. }) if *next_depth == depth)
+        {
+            let mut paragraph = Block::empty_paragraph();
+            paragraph.set_depth(depth);
+            self.blocks.insert(next, paragraph);
+        }
+        self.selection = DocSelection::collapsed(DocPos {
+            block: next,
+            offset: 0,
+        });
+        self.pending_marks = None;
+    }
+
     pub fn move_media_before(&mut self, id: &str, index: usize) -> bool {
         let Some(from) = self
             .blocks
@@ -2889,6 +2943,29 @@ fn next_word_boundary(text: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachments_keep_order_and_undo_as_one_edit() {
+        let mut doc = RichDoc::from_markdown("Przed i po");
+        doc.selection = DocSelection::collapsed(DocPos {
+            block: 0,
+            offset: 5,
+        });
+        doc.insert_attachments(vec!["image".into(), "pdf".into(), "audio".into()], "pl");
+        let expected = "Przed\n!{image}\n!{pdf}\n!{audio}\n i po";
+        assert_eq!(doc.to_markdown(), expected);
+        assert_eq!(
+            doc.selection.head,
+            DocPos {
+                block: 4,
+                offset: 0
+            }
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.to_markdown(), "Przed i po");
+        assert!(doc.redo());
+        assert_eq!(doc.to_markdown(), expected);
+    }
 
     #[test]
     fn toggle_sections_preserve_levels_children_and_attachments() {

@@ -4,6 +4,8 @@ The sheet window downloads weights on first use and starts the inference
 process itself. Nothing has to be installed or pointed at with an env var.
 """
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -38,6 +40,12 @@ MLX_OCR_DEFAULT_REPO = "mlx-community/GLM-OCR-4bit"
 MLX_OCR_DEFAULT_REVISION = "97f587506984cc92fa69b2694b4128e53db6b081"
 MLX_OCR_DOWNLOAD_MB = 1196
 MLX_OCR_MIN_BYTES = 500 * 1024 * 1024
+MLX_OCR_FILES = {
+    "config.json": (2080, "c5c23ce928b8ccd72468c36de821a4132091e7bfc8dc3011e4349acafa63b72a"),
+    "tokenizer.json": (6838609, "aa0fd058c73a5718bb191f6672dc16d122ee0147b20c123d1726514298f9968a"),
+    "model.safetensors.index.json": (55990, "191dea2bf69e8d0ec156ce87be21044ae28a1dd6a3418a35b2df4b36478daa39"),
+    "model.safetensors": (1247191941, "089e0339fcbc0fbf2225c3bd1cd94c6b4d49fdb3b1adfbb35ea22eb60b2afc95"),
+}
 
 # Prefer a quant that is already on disk. Small laptops keep the lighter file.
 LOW_RAM_NAMES = (
@@ -122,18 +130,50 @@ def find_mlx_omarchy():
     return None
 
 
-def valid_mlx_ocr_dir(directory):
-    d = Path(directory)
-    if not (d / "config.json").is_file() or not (d / "tokenizer.json").is_file():
-        return False
-    total = 0
+def matches_mlx_download(path, size, sha256):
     try:
-        for p in d.glob("*.safetensors"):
-            if p.is_file():
-                total += p.stat().st_size
+        if path.stat().st_size != size:
+            return False
+        with path.open("rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest() == sha256
     except OSError:
         return False
-    return total >= MLX_OCR_MIN_BYTES
+
+
+def safetensors_complete(path):
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as file:
+            length = int.from_bytes(file.read(8), "little")
+            if not 2 <= length <= min(size - 8, 16 * 1024 * 1024):
+                return False
+            header = json.loads(file.read(length))
+        offsets = [tensor["data_offsets"][1] for key, tensor in header.items() if key != "__metadata__"]
+        return bool(offsets) and max(offsets) == size - length - 8
+    except (OSError, ValueError, AttributeError, IndexError, KeyError, TypeError):
+        return False
+
+
+def valid_mlx_ocr_dir(directory):
+    d = Path(directory)
+    try:
+        if json.loads((d / "config.json").read_text(encoding="utf-8")).get("model_type") != "glm_ocr":
+            return False
+        if not (d / "tokenizer.json").is_file() or (d / "tokenizer.json").stat().st_size == 0:
+            return False
+        index = d / "model.safetensors.index.json"
+        if index.is_file():
+            names = parse_safetensors_index_files(index.read_text(encoding="utf-8"))
+            if not names:
+                return False
+        else:
+            names = [path.name for path in d.glob("*.safetensors")]
+        shards = [d / name for name in names]
+        return sum(path.stat().st_size for path in shards) >= MLX_OCR_MIN_BYTES and all(
+            safetensors_complete(path) for path in shards
+        )
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def find_existing_mlx_ocr_model(repo=None):
@@ -146,6 +186,9 @@ def find_existing_mlx_ocr_model(repo=None):
         return local
     slug = repo.replace("/", "--")
     snapshots = Path.home() / ".cache" / "huggingface" / "hub" / f"models--{slug}" / "snapshots"
+    if repo == MLX_OCR_DEFAULT_REPO:
+        pinned = snapshots / MLX_OCR_DEFAULT_REVISION
+        return pinned if valid_mlx_ocr_dir(pinned) else None
     if snapshots.is_dir():
         try:
             for p in snapshots.iterdir():
@@ -157,20 +200,18 @@ def find_existing_mlx_ocr_model(repo=None):
 
 
 def parse_safetensors_index_files(index_text):
-    import json
-
     try:
         data = json.loads(index_text)
     except Exception:
         return []
-    weight_map = data.get("weight_map")
+    weight_map = data.get("weight_map") if isinstance(data, dict) else None
     if not isinstance(weight_map, dict):
         return []
     files = sorted(
         {
             v
             for v in weight_map.values()
-            if isinstance(v, str) and v.endswith(".safetensors") and "/" not in v and ".." not in v
+            if isinstance(v, str) and v.endswith(".safetensors") and "/" not in v and "\\" not in v and ".." not in v
         }
     )
     return files

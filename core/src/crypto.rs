@@ -55,6 +55,11 @@ pub struct Vault {
 const CHECK: &[u8] = b"notatnik/v1/vault";
 
 impl Vault {
+    pub(crate) fn pin_length(password: &str) -> Option<usize> {
+        (password.len() >= 6 && password.bytes().all(|b| b.is_ascii_digit()))
+            .then_some(password.len())
+    }
+
     fn derive(salt: &[u8; 16], password: &str) -> Result<Secret> {
         ensure!(password.len() <= 1024, "Password too long");
         let mut key = Secret::new([0; 32]);
@@ -67,9 +72,8 @@ impl Vault {
     }
 
     pub fn create(password: &str) -> Result<(Self, Secret)> {
-        let is_pin = password.len() >= 6 && password.bytes().all(|b| b.is_ascii_digit());
         ensure!(
-            is_pin || password.trim().chars().count() >= 8,
+            Self::pin_length(password).is_some() || password.trim().chars().count() >= 8,
             "Use at least 8 characters or 6 PIN digits"
         );
         let salt = random()?;

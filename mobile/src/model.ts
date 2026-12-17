@@ -25,13 +25,14 @@ export type Book = {
   devices?: PairedDevice[];
   unlocked: boolean;
   protected: boolean;
+  pinLength?: number | null;
   readOnly: boolean;
 };
 
 export type Attachment = { mime: string; data: string; preview?: string; page?: number };
 export type Media = {
   id: string;
-  kind: 'album' | 'audio' | 'sheet' | 'pdf' | 'transcript' | 'kanban' | 'table' | 'flashcards' | 'routine' | 'form' | 'stash';
+  kind: 'image' | 'album' | 'audio' | 'sheet' | 'pdf' | 'transcript' | 'kanban' | 'table' | 'flashcards' | 'routine' | 'form' | 'stash';
   title: string;
   files: Attachment[];
   peaks?: number[];

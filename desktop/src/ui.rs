@@ -654,12 +654,22 @@ impl Notebook {
                 )
                 .text_color(c.dim),
             );
+            let privacy = vault::colors(c);
             head = head
                 .child(
-                    btn(
+                    tip_btn(
                         cx,
                         "vault",
-                        icon(if book.unlocked { I::LockOpen } else { I::Lock }),
+                        vault::lock_mark(
+                            21.,
+                            if book.unlocked { privacy.ink } else { c.ink },
+                            self.vault_motion.progress(),
+                        ),
+                        if book.unlocked {
+                            self.t("Zablokuj prywatne", "Lock private notes")
+                        } else {
+                            self.t("Odblokuj prywatne", "Unlock private notes")
+                        },
                         |s, w, cx| {
                             if s.active().is_some_and(|b| b.unlocked) {
                                 s.lock(w, cx);
@@ -668,7 +678,8 @@ impl Notebook {
                             }
                         },
                     )
-                    .when(book.unlocked, |b| b.text_color(c.red)),
+                    .rounded_full()
+                    .when(book.unlocked, |b| b.bg(privacy.badge)),
                 )
                 .child(
                     tip_btn_plain(
@@ -782,6 +793,12 @@ impl Notebook {
 impl Render for Notebook {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let c = self.colors();
+        if self.presentation.is_some() {
+            if self.presentation_matches_draft() {
+                return self.presentation_view(w, cx);
+            }
+            self.close_presentation(w, cx);
+        }
         if self.feed.reader.is_some() {
             return div()
                 .relative()
@@ -790,6 +807,11 @@ impl Render for Notebook {
                 .child(self.feed_reader_view(w, cx));
         }
         let reduce_motion = cx.reduce_motion();
+        let book = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.db.books.iter().find(|book| book.id == id));
+        self.vault_motion.update(book, reduce_motion, w);
         if reduce_motion
             || self
                 .note_move

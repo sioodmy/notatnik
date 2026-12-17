@@ -1,24 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, FlatList, StyleSheet, View } from 'react-native';
+import Animated from 'react-native-reanimated';
 import { Voice } from './Audio';
 import type { Book, Mutate, Note } from './model';
 import { matchRank } from './headingLinks';
+import { QuickCaptureClip, QuickCaptureFeedback, quickNoteEntrance, useQuickCapture } from './QuickCapture';
 import { noteStashes } from './stashData';
 import { Action, Button, Field, Icon, Row, Sheet, Txt, pageInset, styles, useUI } from './ui';
 
-export function Inbox({ book, entries, notes, mutate, onNavigationBlocked }: {
-  book: Book; entries: Note[]; notes: Note[]; mutate: Mutate; onNavigationBlocked: (blocked: boolean) => void;
+export function Inbox({ book, books, entries, notes, mutate, onNavigationBlocked }: {
+  book: Book; books: Book[]; entries: Note[]; notes: Note[]; mutate: Mutate; onNavigationBlocked: (blocked: boolean) => void;
 }) {
-  const { c, t, language } = useUI();
+  const { c, t, language, reduced } = useUI();
+  const quick = useQuickCapture();
   const [filing, file] = useState<string>();
   const [targetId, selectTarget] = useState<string>();
   const [query, search] = useState('');
   const [saving, setSaving] = useState(false);
-  const [quickText, setQuickText] = useState('');
-  const [capturing, setCapturing] = useState(false);
   const [feedback, setFeedback] = useState('');
   const busy = useRef(false);
-  const captureBusy = useRef(false);
   const shown = useMemo(() => entries.filter(note => note.bookId === book.id).sort((a, b) => b.modified - a.modified), [entries, book.id]);
   const source = shown.find(note => note.id === filing);
   const filingOpen = !!source;
@@ -38,22 +38,6 @@ export function Inbox({ book, entries, notes, mutate, onNavigationBlocked }: {
   }, [notes, book.id, query, t]);
 
   const destination = destinations.find(({ note }) => note.id === targetId);
-
-  async function capture() {
-    const text = quickText.trim();
-    if (!text || captureBusy.current) return;
-    captureBusy.current = true;
-    setCapturing(true);
-    try {
-      if (await mutate({ op: 'captureQuickNote', bookId: book.id, text })) {
-        setQuickText('');
-        setFeedback('');
-      }
-    } finally {
-      captureBusy.current = false;
-      setCapturing(false);
-    }
-  }
 
   async function move(target?: Note, stashId?: string) {
     if (!source || busy.current) return;
@@ -77,12 +61,15 @@ export function Inbox({ book, entries, notes, mutate, onNavigationBlocked }: {
       keyboardDismissMode="interactive" contentContainerStyle={{ paddingHorizontal: pageInset, paddingTop: 8, paddingBottom: 32, gap: 12 }}
       ListHeaderComponent={<View style={{ gap: 12 }}>
         {!book.readOnly && <View style={{ gap: 6, padding: 12, borderRadius: 16, backgroundColor: c.sheet, borderWidth: StyleSheet.hairlineWidth, borderColor: c.line }}>
-          <Field multiline value={quickText} onChangeText={setQuickText} editable={!capturing}
+          <Field multiline value={quick.text} onChangeText={quick.setText}
             accessibilityLabel={t('Nowa szybka notatka', 'New quick note')}
             placeholder={t('Nowa szybka notatka…', 'New quick note…')} />
+          <QuickCaptureClip quick={quick} />
           <Button icon="add-outline" label={t('Dodaj do skrzynki', 'Add to inbox')}
-            onPress={capture} disabled={capturing || !quickText.trim()} style={{ alignSelf: 'flex-end' }} />
+            onPress={() => { setFeedback(''); quick.capture(book); }}
+            disabled={!quick.canSend || !quick.hasContent} style={{ alignSelf: 'flex-end' }} />
         </View>}
+        <QuickCaptureFeedback quick={quick} books={books} />
         {!!feedback && <Txt muted accessibilityLiveRegion="polite" style={styles.small}>{feedback}</Txt>}
       </View>}
       ListEmptyComponent={<View style={[styles.center, { paddingVertical: 35, gap: 10 }]}>
@@ -91,7 +78,9 @@ export function Inbox({ book, entries, notes, mutate, onNavigationBlocked }: {
       </View>}
       renderItem={({ item }) => {
         const text = item.body.split('\n').filter(line => !item.media.some(clip => line.trim() === `!{${clip.id}}`)).join('\n').trim();
-        return <View style={{ gap: 9, borderRadius: 18, padding: 14, borderColor: c.line, borderWidth: StyleSheet.hairlineWidth, backgroundColor: c.sheet }}>
+        const fresh = quick.status?.kind === 'saved' && quick.status.id === item.id && Date.now() - quick.status.at < 450;
+        return <Animated.View entering={!reduced && fresh ? quickNoteEntrance : undefined}
+          style={{ gap: 9, borderRadius: 18, padding: 14, borderColor: c.line, borderWidth: StyleSheet.hairlineWidth, backgroundColor: c.sheet }}>
           <Txt muted style={{ fontSize: 12 }}>{new Date(item.modified).toLocaleString(language === 'pl' ? 'pl-PL' : 'en-GB',
             { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</Txt>
           {!!text && <Txt selectable style={{ lineHeight: 23 }}>{text}</Txt>}
@@ -106,7 +95,7 @@ export function Inbox({ book, entries, notes, mutate, onNavigationBlocked }: {
             <Button icon="arrow-forward-outline" label={t('Przenieś do…', 'Move to…')} active
               onPress={() => { search(''); selectTarget(undefined); file(item.id); }} />
           </View>}
-        </View>;
+        </Animated.View>;
       }} />
     {source && <Sheet title={destination ? destination.note.title || t('Bez tytułu', 'Untitled') : t('Przenieś szybką notatkę', 'Move quick note')}
       back={destination ? () => { if (!saving) selectTarget(undefined); } : undefined}

@@ -33,6 +33,23 @@ fn read_routine(media: &Media) -> Option<Routine> {
     Routine::parse(media.text.as_deref()?)
 }
 
+struct QuickCapture {
+    book_id: String,
+    book_name: String,
+    text: String,
+    audio: Option<Media>,
+}
+
+enum QuickStatus {
+    Saving(QuickCapture),
+    Failed(QuickCapture),
+    Saved {
+        book_name: String,
+        id: Option<String>,
+        at: Instant,
+    },
+}
+
 pub struct Home {
     pub active: bool,
     pub inbox: bool,
@@ -48,6 +65,8 @@ pub struct Home {
     pub search_return: Option<Bounds<Pixels>>,
     quick: Entity<TextareaState>,
     quick_book: Option<String>,
+    quick_status: Option<QuickStatus>,
+    quick_attempt: u64,
     pub recording: bool,
     pub finishing: bool,
     pub clip: Option<Media>,
@@ -75,6 +94,8 @@ impl Home {
             search_return: None,
             quick: cx.new(|cx| TextareaState::new(w, cx).placeholder("…").auto_grow(3, 5)),
             quick_book: None,
+            quick_status: None,
+            quick_attempt: 0,
             recording: false,
             finishing: false,
             clip: None,
@@ -94,6 +115,43 @@ impl Home {
         self.file_target = None;
         self.search_origin = None;
         self.search_return = None;
+    }
+
+    pub fn quick_pending(&self) -> bool {
+        matches!(self.quick_status, Some(QuickStatus::Saving(_)))
+    }
+
+    fn quick_ready(&self) -> bool {
+        matches!(self.quick_status, None | Some(QuickStatus::Saved { .. }))
+    }
+
+    fn quick_has_content(&self, cx: &Cx) -> bool {
+        !self.quick.read(cx).value().trim().is_empty() || self.clip.is_some()
+    }
+
+    fn take_failed_quick(&mut self) -> Option<QuickCapture> {
+        if matches!(self.quick_status, Some(QuickStatus::Failed(_)))
+            && let Some(QuickStatus::Failed(capture)) = self.quick_status.take()
+        {
+            return Some(capture);
+        }
+        None
+    }
+
+    pub fn finish_quick(&mut self, saved: bool, id: Option<String>) {
+        if self.quick_pending()
+            && let Some(QuickStatus::Saving(capture)) = self.quick_status.take()
+        {
+            self.quick_status = Some(if saved {
+                QuickStatus::Saved {
+                    book_name: capture.book_name,
+                    id,
+                    at: Instant::now(),
+                }
+            } else {
+                QuickStatus::Failed(capture)
+            });
+        }
     }
 }
 
@@ -138,9 +196,19 @@ impl Notebook {
     }
 
     pub fn observe_quick_field(&self, w: &mut Window, cx: &mut Cx) {
-        cx.subscribe_in(&self.home.quick, w, |_, _, _: &InputEvent, _, cx| {
-            cx.notify()
-        })
+        let has_text = Cell::new(false);
+        cx.subscribe_in(
+            &self.home.quick,
+            w,
+            move |_, field, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let ready = !field.read(cx).value().trim().is_empty();
+                    if has_text.replace(ready) != ready {
+                        cx.notify();
+                    }
+                }
+            },
+        )
         .detach();
     }
 
@@ -162,7 +230,7 @@ impl Notebook {
             self.launch_home_search(w, cx);
         } else if ctrl && key == "enter" && self.home.quick.read(cx).focus_handle(cx).is_focused(w)
         {
-            self.capture_quick(cx);
+            self.capture_quick(w, cx);
         } else {
             return false;
         }
@@ -175,31 +243,34 @@ impl Notebook {
         self.show(Panel::Search, w, cx);
     }
 
-    pub fn capture_quick(&mut self, cx: &mut Cx) {
+    pub fn capture_quick(&mut self, w: &mut Window, cx: &mut Cx) {
         let Some(book) = self.capture_book() else {
             return;
         };
-        let text = self.home.quick.read(cx).value();
-        if self.home.recording || (text.trim().is_empty() && self.home.clip.is_none()) {
+        if self.home.recording || !self.home.quick_ready() || !self.home.quick_has_content(cx) {
             return;
         }
-        self.command(Effect::CaptureQuick, json!({
-            "op": "captureQuickNote", "bookId": book.id, "text": text.as_str(), "audio": self.home.clip,
-        }), cx);
-    }
-
-    pub fn quick_saved(&mut self, w: &mut Window, cx: &mut Cx) {
+        let capture = QuickCapture {
+            book_id: book.id.clone(),
+            book_name: book.name.clone(),
+            text: self.home.quick.read(cx).value().to_string(),
+            audio: self.home.clip.take(),
+        };
         self.home
             .quick
             .update(cx, |field, cx| field.set_value("", w, cx));
-        self.home.clip = None;
-        self.message = self.capture_book().map(|book| {
-            format!(
-                "{} · {}",
-                self.t("Zapisano w skrzynce", "Saved to inbox"),
-                book.name,
-            )
-        });
+        self.send_quick(capture, cx);
+    }
+
+    fn send_quick(&mut self, capture: QuickCapture, cx: &mut Cx) {
+        let job = Job::CaptureQuick {
+            book_id: capture.book_id.clone(),
+            text: capture.text.clone(),
+            audio: capture.audio.clone(),
+        };
+        self.home.quick_attempt += 1;
+        self.home.quick_status = Some(QuickStatus::Saving(capture));
+        self.send(Effect::CaptureQuick, job, cx);
     }
 
     fn toggle_quick_recording(&mut self) {
@@ -208,7 +279,7 @@ impl Notebook {
                 self.home.finishing = true;
                 self.sound(audio::Action::Finish);
             }
-        } else if self.home.clip.is_none() {
+        } else if self.home.clip.is_none() && self.home.quick_ready() {
             self.home.recording = true;
             self.sound(audio::Action::Record);
         }
@@ -520,9 +591,9 @@ impl Notebook {
     fn quick_composer(&self, cx: &Cx) -> Div {
         let c = self.colors();
         let target = self.capture_book();
-        let available = target.is_some() && !self.home.recording;
-        let has_content =
-            !self.home.quick.read(cx).value().trim().is_empty() || self.home.clip.is_some();
+        let ready = self.home.quick_ready();
+        let available = target.is_some() && !self.home.recording && ready;
+        let has_content = self.home.quick_has_content(cx);
         let destination = target.map_or_else(
             || {
                 self.t("Brak notatnika z edycją", "No writable notebook")
@@ -641,7 +712,7 @@ impl Notebook {
                     .gap_2()
                     .child(destination)
                     .child(space())
-                    .when(self.home.clip.is_none() && target.is_some(), |r| {
+                    .when(self.home.clip.is_none() && target.is_some() && ready, |r| {
                         r.child(
                             tip_btn(
                                 cx,
@@ -674,7 +745,7 @@ impl Notebook {
                             "save-quick",
                             self.t("Zapisz", "Save"),
                             "Ctrl+Enter",
-                            |s, _, cx| s.capture_quick(cx),
+                            |s, w, cx| s.capture_quick(w, cx),
                         ))
                         .h(px(36.))
                         .tab_index(0)
@@ -700,6 +771,82 @@ impl Notebook {
                     self.t("Nagrywanie…", "Recording…")
                 }))
             })
+            .when_some(self.quick_feedback(has_content, cx), |card, feedback| {
+                card.child(feedback)
+            })
+    }
+
+    fn quick_feedback(&self, has_content: bool, cx: &Cx) -> Option<AnyElement> {
+        let c = self.colors();
+        let feedback = row().gap_2().rounded(px(9.)).px_2().min_h(px(30.));
+        let attempt = self.home.quick_attempt;
+        let (stage, feedback) = match self.home.quick_status.as_ref()? {
+            QuickStatus::Saving(_) => (
+                "saving",
+                feedback
+                    .bg(c.wash)
+                    .child(icon(I::ArrowUp).size(px(15.)).text_color(c.dim))
+                    .child(self.caption(self.t("Zapisywanie w tle…", "Saving in the background…"))),
+            ),
+            QuickStatus::Saved { book_name, .. } => (
+                "saved",
+                feedback
+                    .bg(c.peach)
+                    .text_color(c.red)
+                    .child(icon(I::Check).size(px(15.)))
+                    .child(div().text_size(px(13.)).child(format!(
+                        "{} · {book_name}",
+                        self.t("Zapisano w skrzynce", "Saved to inbox"),
+                    ))),
+            ),
+            QuickStatus::Failed(capture) => (
+                "failed",
+                feedback
+                    .bg(c.peach)
+                    .flex_wrap()
+                    .child(self.caption(self.t(
+                        "Nie zapisano szybkiej notatki.",
+                        "Quick note couldn’t be saved.",
+                    )))
+                    .when(self.writable(&capture.book_id), |bar| {
+                        bar.child(
+                            btn_plain(cx, "retry-quick", self.t("Ponów", "Retry"), |s, _, cx| {
+                                if let Some(capture) = s.home.take_failed_quick() {
+                                    s.send_quick(capture, cx);
+                                }
+                            })
+                            .text_color(c.red)
+                            .tab_index(0),
+                        )
+                    })
+                    .when(!has_content, |bar| {
+                        bar.child(
+                            btn_plain(
+                                cx,
+                                "recover-quick",
+                                self.t("Przywróć do pola", "Restore to editor"),
+                                |s, w, cx| {
+                                    if !s.home.quick_has_content(cx)
+                                        && let Some(capture) = s.home.take_failed_quick()
+                                    {
+                                        s.home.quick.update(cx, |field, cx| {
+                                            field.set_value(capture.text, w, cx)
+                                        });
+                                        s.home.clip = capture.audio;
+                                    }
+                                },
+                            )
+                            .text_color(c.red)
+                            .tab_index(0),
+                        )
+                    }),
+            ),
+        };
+        Some(if cx.reduce_motion() {
+            feedback.into_any_element()
+        } else {
+            motion::appear(feedback, format!("quick-{stage}-{attempt}"), 7.).into_any_element()
+        })
     }
 
     fn routine_checked(
@@ -1502,7 +1649,19 @@ impl Notebook {
                         ),
                 );
             }
-            content = content.child(entry);
+            content = if !cx.reduce_motion()
+                && matches!(&self.home.quick_status,
+                    Some(QuickStatus::Saved { id: Some(saved), at, .. })
+                    if saved == &note.id && at.elapsed() < Duration::from_millis(450))
+            {
+                content.child(motion::appear(
+                    entry,
+                    format!("quick-entry-{}", note.id),
+                    13.,
+                ))
+            } else {
+                content.child(entry)
+            };
         }
         div()
             .id("inbox-scroll")

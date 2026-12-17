@@ -103,7 +103,7 @@ JNI export, and verifies the standalone bundle.
 
 ### iOS
 
-Use macOS with Xcode 26, a simulator runtime and CocoaPods. Build the archive
+Use macOS with Xcode 26.4 or newer, a simulator runtime and CocoaPods. The app requires iOS or iPadOS 17 or newer. Build the archive
 **before** installing pods so CocoaPods can discover the vendored library.
 
 ```sh
@@ -122,6 +122,15 @@ The archive contains one platform/architecture at a time. For a physical
 device, rebuild with `bash scripts/build-rust.sh ios-device`, reinstall pods
 and use Xcode with your own team/signing configuration. Rebuild for the
 simulator when switching back.
+
+### Canvas on iPad
+
+The canvas editor uses native Apple Pencil input on iPad. iPhone and Android
+show synced page previews. A physical iPad runs GLM-OCR through Metal and
+MLX Swift. Using OCR for the first time downloads approximately 1.25 GB of
+verified model files into the app's local model directory. Subsequent
+recognition and SymPy calculations work offline. The iOS simulator can edit
+a canvas with finger or pointer input and run the math engine.
 
 ## Bridge and storage
 

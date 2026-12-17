@@ -6,7 +6,9 @@ import { KeyboardProvider } from 'react-native-keyboard-controller';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Playback } from './src/Audio';
 import { Calendar } from './src/Calendar';
-import { DevicesSheet, JoinSheet, UnlockSheet } from './src/Devices';
+import { DevicesSheet, JoinSheet } from './src/Devices';
+import { UnlockSheet } from './src/Unlock';
+import { VaultAction } from './src/Privacy';
 import { Editor, type Session } from './src/Editor';
 import { clearFeedMemory } from './src/feeds';
 import { BookSheet, Library, LibrarySidebar, NoteMenu, SettingsSheet, type LibraryMode, type Panel } from './src/Library';
@@ -18,6 +20,7 @@ import { PdfViewer } from './src/PdfViewer';
 import { Search, type SearchAnchor } from './src/Search';
 import { Today } from './src/Today';
 import { Inbox } from './src/Inbox';
+import { QuickCaptureProvider } from './src/QuickCapture';
 import { toggleTask } from './src/text';
 import { appearance } from './src/themes';
 import {
@@ -80,18 +83,20 @@ export default function App() {
                 <Txt muted style={[styles.pad, { textAlign: 'center' }]}>{en ? 'Use a native app build and check free storage.' : 'Użyj natywnej wersji aplikacji i sprawdź wolne miejsce.'}</Txt>
                 <Button label={en ? 'Try again' : 'Spróbuj ponownie'} onPress={lock} solid />
               </SafeAreaView> : !data || !fontsReady ? <ActivityIndicator style={styles.grow} /> : <>
-                <Workspace data={data} core={core} panel={panel} close={close} navigate={next => {
-                  select(undefined);
-                  navigate(next);
-                }} searching={searching} search={value => { select(undefined); search(value); }}
-                  session={session} acknowledge={acknowledge} change={updated => { touch(); setSession(updated); }} edit={open} resume={note => {
-                    const pending = privateDraft.current;
-                    if (note.hidden && pending?.draft.id === note.id && pending.draft.bookId === note.bookId) {
-                      privateDraft.current = undefined;
-                      return pending;
-                    }
-                  }}
-                  showStory={(album, start) => { select(undefined); setStory({ album, start }); }} />
+                <QuickCaptureProvider persist={core.captureQuickNote}>
+                  <Workspace data={data} core={core} panel={panel} close={close} navigate={next => {
+                    select(undefined);
+                    navigate(next);
+                  }} searching={searching} search={value => { select(undefined); search(value); }}
+                    session={session} acknowledge={acknowledge} change={updated => { touch(); setSession(updated); }} edit={open} resume={note => {
+                      const pending = privateDraft.current;
+                      if (note.hidden && pending?.draft.id === note.id && pending.draft.bookId === note.bookId) {
+                        privateDraft.current = undefined;
+                        return pending;
+                      }
+                    }}
+                    showStory={(album, start) => { select(undefined); setStory({ album, start }); }} />
+                </QuickCaptureProvider>
                 {story?.album.kind === 'sheet'
                   ? <SheetPreview sheet={story.album} close={() => setStory(undefined)} />
                   : story?.album.kind === 'pdf'
@@ -261,9 +266,8 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
               {book && !calendar && !inbox && <Action icon="file-tray-outline" color={entries.some(n => n.bookId === book.id) ? c.accent : c.dim}
                 label={t('Skrzynka', 'Inbox')} onPress={() => openInbox(book.id)} />}
               {inbox && <Action icon="albums-outline" label={t('Pokaż notatki', 'Show notes')} onPress={() => setMode('notes')} />}
-              {!inbox && (!locked || (book && !calendar && (!book.readOnly || book.protected))) && <Action
-                icon={locked ? 'lock-closed-outline' : 'lock-open-outline'} color={locked ? c.ink : c.accent}
-                label={locked ? t('Odblokuj prywatne', 'Unlock private notes') : t('Zablokuj prywatne', 'Lock private notes')}
+              {!inbox && (!locked || (book && !calendar && (!book.readOnly || book.protected))) && <VaultAction
+                open={!locked}
                 onPress={() => { if (!locked) lock(); else if (book) navigate({ kind: 'unlock', bookId: book.id }); }} />}
               {book && !calendar && !inbox && <Action icon="people-outline"
                 color={book.connected ? c.accent : c.ink} label={t('Synchronizacja', 'Sync')} onPress={() => navigate({ kind: 'sync', bookId: book.id })} />}
@@ -277,7 +281,7 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
             {book?.readOnly && !calendar && <Txt muted style={[styles.small, { paddingHorizontal: pageInset }]}>{t('Tylko odczyt', 'Read only')}</Txt>}
             {book && syncErrors.includes(book.id) && !calendar && !inbox && <Button icon="sync-outline" active
               label={t('Brak połączenia · ponów', 'Offline · retry')} onPress={refresh} disabled={refreshing} style={{ marginHorizontal: 20 }} />}
-            {inbox && book ? <Inbox key={book.id} book={book} entries={entries} notes={notes} mutate={mutate} onNavigationBlocked={setContentBlocked} />
+            {inbox && book ? <Inbox key={book.id} book={book} books={books} entries={entries} notes={notes} mutate={mutate} onNavigationBlocked={setContentBlocked} />
               : calendar ? <Reveal style={styles.grow}><Calendar notes={notes} open={open} expanded={expanded} split={splitPane} /></Reveal>
               : <Reveal key={book?.id ?? 'all'} style={expanded ? workspaceStyles.noteFeed : styles.grow}>
                 <FlatList ref={list} data={shown} keyExtractor={note => note.id} contentContainerStyle={{ paddingHorizontal: pageInset, flexGrow: 1, paddingBottom: expanded ? 28 : dockClearance }}
@@ -333,7 +337,7 @@ function Workspace({ data, core, panel, close, navigate, searching, search, sess
     {panel?.kind === 'settings' && <SettingsSheet mutate={mutate} close={close} />}
     {panel?.kind === 'join' && <JoinSheet mutate={mutate} close={close} select={select} />}
     {panel?.kind === 'sync' && panelBook && <DevicesSheet key={panelBook.id} book={panelBook} mutate={mutate} close={close} />}
-    {panel?.kind === 'unlock' && panelBook && <UnlockSheet book={panelBook} protect={panel.protect} mutate={mutate} close={close} />}
+    {panel?.kind === 'unlock' && panelBook && <UnlockSheet key={panelBook.id} book={panelBook} protect={panel.protect} mutate={mutate} close={close} />}
     {(panel?.kind === 'create' || panel?.kind === 'rename') && <BookSheet book={panelBook} mutate={mutate} close={close} select={select} />}
     {panel?.kind === 'destination' && <Sheet title={t('Wybierz notatnik', 'Choose notebook')} close={close}>
       {writable.map(b => <Row key={b.id} icon="book" color={b.color} label={b.name} onPress={() => create(b.id)} />)}

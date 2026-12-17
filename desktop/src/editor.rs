@@ -97,12 +97,17 @@ fn rich_text_from_runs_with_highlights(
             Run::Query(q) => plain.push_str(&q.label("…", lang)),
             Run::Formula(source) => plain.push_str(source),
             Run::Link(link) => {
-                plain.push_str(&link.pill());
+                let web = matches!(link, NoteLink::Web { .. } | NoteLink::Feed { .. });
+                if web {
+                    plain.push_str(&format!("\u{a0}{}\u{a0}↗\u{a0}", link.label()));
+                } else {
+                    plain.push_str(&link.pill());
+                }
                 highlights.push((
                     start..plain.len(),
                     HighlightStyle {
-                        color: Some(c.red.into()),
-                        background_color: Some(c.peach.into()),
+                        color: Some(if web { c.ink } else { c.red }.into()),
+                        background_color: Some(if web { c.wash } else { c.peach }.into()),
                         font_weight: Some(FontWeight::SEMIBOLD),
                         ..Default::default()
                     },

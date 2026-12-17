@@ -15,6 +15,13 @@ import { InlineVariable, variableChipArrow, variableChipContent, variableChipExt
 import { projectVariables, type VariableChip } from './variables';
 import { Action, Icon, Txt, styles, noteTypeface, useUI } from './ui';
 
+const webChipText = { fontSize: 13, letterSpacing: -0.15, includeFontPadding: false, ...noteTypeface('600') };
+const webChipIconSize = 13;
+const webChipActionSize = 11;
+const webChipFrame = { gap: 5, paddingHorizontal: 7, borderWidth: StyleSheet.hairlineWidth };
+const webChipExtraWidth = Math.ceil(webChipIconSize + webChipActionSize
+  + 2 * (webChipFrame.gap + webChipFrame.paddingHorizontal + webChipFrame.borderWidth));
+
 export function Paragraph({ line, querySources, onQuery, onFormula, press, toggle, onDate, compact, selectedTag, variables, variableRawLine, selectedVariable, onVariable, onLink, onExpandLink, onResizeNoteLink, isLinkCompact }: {
   querySources?: TableSource[]; onQuery?: (query: TableQuery, range: Range) => void;
   onFormula?: (source: string, range: Range) => void;
@@ -84,9 +91,11 @@ export function Paragraph({ line, querySources, onQuery, onFormula, press, toggl
       {Array.from(webSamples, ([key, link]) => dateWidths[key] !== undefined ? null :
         <View key={key} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
           style={{ ...StyleSheet.absoluteFillObject, opacity: 0, alignItems: 'flex-start' }}>
-          <Text style={dateText} onTextLayout={event => {
+          <Text style={webChipText} onTextLayout={event => {
             const lines = event.nativeEvent.lines;
-            const measured = lines.length === 1 ? Math.ceil(lines[0].width) + 32 : 0;
+            const measured = lines.length === 1
+              ? Math.min(Math.floor(width), Math.ceil(lines[0].width) + webChipExtraWidth)
+              : Math.floor(width);
             setDateWidths(previous => previous[key] === measured ? previous : { ...previous, [key]: measured });
           }}>{linkLabel(link)}</Text>
         </View>)}
@@ -136,9 +145,10 @@ export function Paragraph({ line, querySources, onQuery, onFormula, press, toggl
               ? () => onExpandLink(span.runIndex, link as WebLink | FeedLink) : undefined;
             const resize = 'kind' in link && link.kind === 'position' && onResizeNoteLink
               ? () => onResizeNoteLink(span.runIndex, link) : undefined;
-            if ((linkKind === 'web' || linkKind === 'feed') && pillWidth && pillWidth <= width) {
-              return <WebChip key={key} link={link as WebLink | FeedLink} width={pillWidth} height={Math.ceil(21 * fontScale)}
-                labelStyle={dateText} open={onLink} expand={expand} />;
+            const web = linkKind === 'web' || linkKind === 'feed';
+            if (web && pillWidth > webChipExtraWidth + 12 && pillWidth <= width) {
+              return <WebChip key={key} link={link as WebLink | FeedLink} width={pillWidth} height={Math.ceil(22 * fontScale)}
+                open={onLink} expand={expand} />;
             }
             return <Text key={key} accessibilityRole={expand ? 'button' : onLink ? 'link' : undefined}
               accessibilityHint={expand ? t('Rozwiń podgląd', 'Expand preview')
@@ -151,7 +161,8 @@ export function Paragraph({ line, querySources, onQuery, onFormula, press, toggl
                 if (resize) resize();
                 else onLink?.(link);
               } : undefined}
-              style={[dateText, { backgroundColor: c.tint, color: c.accent }]}>{span.text}</Text>;
+              style={web ? [webChipText, { backgroundColor: c.wash, color: c.ink }]
+                : [dateText, { backgroundColor: c.tint, color: c.accent }]}>{span.text}</Text>;
           }
           const label = dates.get(span.start);
           if (label && span.tag) {
@@ -234,13 +245,13 @@ export function NotePreviewCard({ link, target, open, collapse }: {
   </View>;
 }
 
-function WebChip({ link, width, height, labelStyle, open, expand }: {
-  link: WebLink | FeedLink; width: number; height: number; labelStyle: React.ComponentProps<typeof Text>['style'];
+function WebChip({ link, width, height, open, expand }: {
+  link: WebLink | FeedLink; width: number; height: number;
   open?: (link: NoteLink) => void;
   expand?: () => void;
 }) {
   const { c, t } = useUI();
-  const url = faviconUrl(link);
+  const url = expand ? undefined : faviconUrl(link);
   const [failed, setFailed] = useState<string>();
   const label = linkLabel(link);
   return <Pressable accessibilityRole={expand ? 'button' : open ? 'link' : undefined} accessibilityLabel={label}
@@ -249,11 +260,15 @@ function WebChip({ link, width, height, labelStyle, open, expand }: {
     onAccessibilityAction={expand && open ? event => { if (event.nativeEvent.actionName === 'openLink') open(link); } : undefined}
     onPress={expand || open ? event => { event.stopPropagation(); if (expand) expand(); else open?.(link); } : undefined}
     onLongPress={expand && open ? event => { event.stopPropagation(); open(link); } : undefined}
-    style={[styles.row, styles.center, { width, height, gap: 5, paddingHorizontal: 6, borderRadius: 7, backgroundColor: c.tint }]}>
-    {expand ? <Icon name="expand-outline" size={13} color={c.accent} /> : url && failed !== url
-      ? <Image source={{ uri: url }} style={{ width: 14, height: 14, borderRadius: 2 }} onError={() => setFailed(url)} />
-      : <Icon name="open-outline" size={13} color={c.accent} />}
-    <Text numberOfLines={1} style={[labelStyle, { flexShrink: 1, color: c.accent }]}>{label}</Text>
+    style={({ pressed }) => [styles.row, styles.center, webChipFrame, {
+      width, height, borderRadius: height / 2, borderColor: pressed ? c.accent : c.line,
+      backgroundColor: pressed ? c.tint : c.wash,
+    }]}>
+    {url && failed !== url
+      ? <Image source={{ uri: url }} style={{ width: webChipIconSize, height: webChipIconSize, borderRadius: 3 }} onError={() => setFailed(url)} />
+      : <Icon name={link.kind === 'feed' ? 'logo-rss' : 'globe-outline'} size={webChipIconSize} color={c.accent} />}
+    <Text numberOfLines={1} style={[webChipText, { flexShrink: 1, color: c.ink }]}>{label}</Text>
+    <Icon name={expand ? 'expand-outline' : 'open-outline'} size={webChipActionSize} color={c.dim} />
   </Pressable>;
 }
 

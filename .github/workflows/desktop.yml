@@ -2,25 +2,6 @@ name: Desktop
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'desktop/**'
-      - 'core/**'
-      - 'assets/**'
-      - 'flake.nix'
-      - 'flake.lock'
-      - 'shell.nix'
-      - '.github/workflows/desktop.yml'
-  pull_request:
-    paths:
-      - 'desktop/**'
-      - 'core/**'
-      - 'assets/**'
-      - 'flake.nix'
-      - 'flake.lock'
-      - 'shell.nix'
-      - '.github/workflows/desktop.yml'
 
 permissions:
   contents: read

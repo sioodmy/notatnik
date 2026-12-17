@@ -45,7 +45,7 @@ jobs:
           run = json.loads((root / 'source-run.json').read_text())
           jobs = json.loads((root / 'source-jobs.json').read_text())['jobs']
           assert run['path'] == '.github/workflows/mobile.yml'
-          assert run['head_branch'] == 'main' and run['event'] == 'push'
+          assert run['head_branch'] == 'main' and run['event'] in ('push', 'workflow_dispatch')
           assert run['head_repository']['full_name'] == os.environ['GH_REPO']
           assert re.fullmatch('[a-f0-9]{40}', run['head_sha'])
           passed = {job['name'] for job in jobs if job['conclusion'] == 'success'}

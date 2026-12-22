@@ -2044,7 +2044,10 @@ impl Notebook {
                 self.busy != Some(Effect::Save),
                 cx,
             ) {
-                preview_cards.entry(position.0).or_default().push(card.into_any_element());
+                preview_cards
+                    .entry(position.0)
+                    .or_default()
+                    .push(card.into_any_element());
             }
         }
         for (position, link, url) in feed_previews {

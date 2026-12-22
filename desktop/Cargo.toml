@@ -12,6 +12,7 @@ anyhow = "1"
 async-channel = "2"
 base64 = "0.22"
 blake2 = "0.10.6"
+bzip2 = "0.6"
 chrono = "0.4"
 directories = "6"
 flate2 = "1"
@@ -43,7 +44,6 @@ tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
 zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]

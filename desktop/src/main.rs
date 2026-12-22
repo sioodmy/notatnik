@@ -28,6 +28,7 @@ mod scroll;
 mod search_list;
 mod sheet;
 mod social_preview;
+mod speech;
 #[path = "../../assets/sputnik/sputnik.rs"]
 #[allow(dead_code)]
 mod sputnik_asset;
@@ -40,7 +41,6 @@ mod ui;
 mod variable_picker;
 mod variable_ui;
 mod vault;
-mod whisper;
 
 use chrono::{Datelike, Local, NaiveDate};
 use gpui::{prelude::*, *};
@@ -265,8 +265,8 @@ struct Notebook {
     pdf_viewer: Option<pdf_viewer::PdfViewer>,
     pdf_seq: u64,
     feed: feed::FeedStore,
-    whisper: whisper::WhisperHandle,
-    whisper_state: whisper::WhisperState,
+    speech: speech::SpeechHandle,
+    speech_state: speech::SpeechState,
     mic_mode: MicUiMode,
     variable_history: Option<variable_ui::History>,
     table_query: Option<table_query::Setup>,
@@ -312,7 +312,7 @@ impl Notebook {
         let (worker, results) = store::start();
         let (audio, sound) = audio::start();
         let (pdf_render, pdf_pages) = pdf_viewer::start_renderer();
-        let (whisper, whisper_events) = whisper::start();
+        let (speech, speech_events) = speech::start();
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(response) = results.recv().await {
                 if this
@@ -352,9 +352,9 @@ impl Notebook {
         })
         .detach();
         cx.spawn_in(w, async move |this, cx| {
-            while let Ok(ev) = whisper_events.recv().await {
+            while let Ok(ev) = speech_events.recv().await {
                 if this
-                    .update_in(cx, |s, _, cx| s.receive_whisper_event(ev, cx))
+                    .update_in(cx, |s, _, cx| s.receive_speech_event(ev, cx))
                     .is_err()
                 {
                     break;
@@ -437,8 +437,8 @@ impl Notebook {
             pdf_viewer: None,
             pdf_seq: 0,
             feed: feed::FeedStore::new(),
-            whisper,
-            whisper_state: whisper::WhisperState::Idle,
+            speech,
+            speech_state: speech::SpeechState::Idle,
             mic_mode: MicUiMode::Idle,
             variable_history: None,
             table_query: None,

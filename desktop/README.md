@@ -93,12 +93,18 @@ cargo run --locked --release -j 2
 - Albumy przyjmują JPEG, PNG, GIF i WebP. Kliknij zdjęcie, aby otworzyć
   galerię z miniaturami, strzałkami i powiększaniem. Głosówkę można nagrać
   z mikrofonu, zatrzymać, odsłuchać i wstawić lub wybrać plik audio. Ikona
-  transkrypcji na karcie głosówki pokazuje tekst rozpoznany lokalnie przez
-  Whisper Small — na systemach z `mlx-omarchy` działa bezpośrednio na MLX GPU
-  (`mlx-community/whisper-small-mlx-8bit`, ~282 MB) z automatycznym fallbackiem
-  na `whisper-cli` (`ggml-small-q5_1.bin`, ~181 MB; opcjonalnie
-  `NOTATNIK_WHISPER_BACKEND=mlx|whisper-cpp`). Gotowe transkrypcje są
-  zapisywane przy nagraniu i przeszukiwane z `Ctrl+K`.
+  transkrypcji na karcie głosówki uruchamia lokalny model
+  [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
+  (CC BY 4.0), który automatycznie rozpoznaje język, w tym polski.
+  Na Linuxie ARM64 aplikacja najpierw próbuje Apple Neural Engine, jeśli działa
+  [omarchy-ane](https://github.com/mattmireles/omarchy-ane) i jest dostępne
+  [`mlx-omarchy-parakeet`](https://github.com/joshuaswarren/omarchy-mlx/blob/main/docs/parakeet.md#installed-product-wheel).
+  Pierwsze użycie pobiera model Core ML (~480 MB). Instalacja ANE wymaga także
+  `glslc` lub `glslangValidator` oraz `soundfile` lub `ffmpeg` i `ffprobe`.
+  W razie braku ANE lub błędu aplikacja używa sherpa-onnx na CPU i przy
+  pierwszym ręcznym uruchomieniu pobiera model INT8 (~670 MB).
+  `NOTATNIK_PARAKEET_BACKEND=cpu` pomija próbę użycia ANE.
+  Gotowe transkrypcje są zapisywane przy nagraniu i przeszukiwane z `Ctrl+K`.
 - Przycisk **PDF** w edytorze dołącza dokumenty PDF (do limitu 24 MiB na
   notatnik) z automatyczną ekstrakcją tekstu ze stron i wbudowaną przeglądarką
   PDF z kolorami motywu i przełącznikiem oryginalnych kolorów. `Ctrl+F` pokazuje

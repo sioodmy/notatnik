@@ -17,6 +17,9 @@
   libGL,
   python3,
   llama-cpp,
+  sherpa-onnx,
+  ffmpeg-headless,
+  glslang,
   src,
 }:
 let
@@ -84,10 +87,17 @@ rustPlatform.buildRustPackage {
     makeWrapper "$out/libexec/sputnik/sputnik-desktop" "$out/bin/sputnik-desktop" \
       --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibraries}" \
       --prefix PATH : "${
-        lib.makeBinPath [
-          python
-          llama-cpp
-        ]
+        lib.makeBinPath (
+          [
+            python
+            llama-cpp
+            sherpa-onnx
+          ]
+          ++ lib.optionals stdenv.hostPlatform.isAarch64 [
+            ffmpeg-headless
+            glslang
+          ]
+        )
       }"
     ln -s "$out/libexec/sputnik/sputnik-sync" "$out/bin/sputnik-sync"
 

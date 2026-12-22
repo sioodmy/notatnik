@@ -601,7 +601,9 @@ impl Notebook {
             },
             |book| book.name.clone(),
         );
-        let inbox = target.filter(|_| !self.home.inbox).map(|book| book.id.clone());
+        let inbox = target
+            .filter(|_| !self.home.inbox)
+            .map(|book| book.id.clone());
         let count = inbox.as_ref().map_or(0, |id| {
             self.db.inbox.iter().filter(|n| &n.book_id == id).count()
         });
@@ -610,13 +612,14 @@ impl Notebook {
             .gap_2()
             .when_some(target, |r, book| r.child(book_icon(&book.color)))
             .child(self.caption(destination).truncate());
-        let destination = if !self.home.inbox && self
-            .db
-            .books
-            .iter()
-            .filter(|book| !book.read_only)
-            .nth(1)
-            .is_some()
+        let destination = if !self.home.inbox
+            && self
+                .db
+                .books
+                .iter()
+                .filter(|book| !book.read_only)
+                .nth(1)
+                .is_some()
         {
             btn_plain(
                 cx,

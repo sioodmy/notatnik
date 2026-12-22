@@ -437,7 +437,7 @@ pub fn compress_imported_audio(
     bytes: Vec<u8>,
 ) -> Result<(String, Vec<u8>, Vec<u8>, Option<u32>)> {
     let should_compress = bytes.len() > 2_500_000 || mime.contains("wav");
-    let Ok(pcm16) = crate::whisper::decode_audio_to_16k_mono(bytes.clone()) else {
+    let Ok(pcm16) = crate::speech::decode_audio_to_16k_mono(bytes.clone()) else {
         return Ok((mime.to_owned(), bytes, Vec::new(), None));
     };
     let duration_secs = ((pcm16.len() as f64 / RECORD_SAMPLE_RATE as f64).round() as u32).max(1);

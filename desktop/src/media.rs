@@ -2155,13 +2155,13 @@ impl Notebook {
                         Some((p, part)) => (Some(*p), part.as_str()),
                         None => (None, ""),
                     };
-                    let detail = match &self.whisper_state {
-                        crate::whisper::WhisperState::Downloading { detail, .. } => detail.clone(),
-                        crate::whisper::WhisperState::Transcribing { label, .. } => label.clone(),
+                    let detail = match &self.speech_state {
+                        crate::speech::SpeechState::Downloading { detail, .. } => detail.clone(),
+                        crate::speech::SpeechState::Transcribing { label, .. } => label.clone(),
                         _ => self
                             .t(
-                                "Transkrybowanie głosówki (Whisper)…",
-                                "Transcribing voice note (Whisper)…",
+                                "Transkrybowanie głosówki (Parakeet)…",
+                                "Transcribing voice note (Parakeet)…",
                             )
                             .into(),
                     };
@@ -2467,12 +2467,12 @@ impl Notebook {
         pane
     }
 
-    pub fn receive_whisper_event(&mut self, event: whisper::WhisperEvent, cx: &mut Cx) {
+    pub fn receive_speech_event(&mut self, event: speech::SpeechEvent, cx: &mut Cx) {
         match event {
-            whisper::WhisperEvent::State(st) => {
-                self.whisper_state = st;
+            speech::SpeechEvent::State(st) => {
+                self.speech_state = st;
             }
-            whisper::WhisperEvent::NoteProgress {
+            speech::SpeechEvent::NoteProgress {
                 note_id,
                 media_id,
                 progress,
@@ -2482,7 +2482,7 @@ impl Notebook {
                     .insert((note_id.clone(), media_id), (progress, partial_transcript));
                 self.invalidate_note(&note_id);
             }
-            whisper::WhisperEvent::NoteTranscript {
+            speech::SpeechEvent::NoteTranscript {
                 note_id,
                 media_id,
                 transcript,
@@ -2549,7 +2549,7 @@ impl Notebook {
                     cx,
                 );
             }
-            whisper::WhisperEvent::NoteError {
+            speech::SpeechEvent::NoteError {
                 note_id,
                 media_id,
                 error,
@@ -2567,8 +2567,9 @@ impl Notebook {
 
     pub fn enqueue_lazy_transcriptions(&mut self) {
         // Respect privacy & read-only notebooks; only queue writable unlocked notes without transcript.
-        let lang = self.db.settings.language.clone();
-        let mut jobs = Vec::new();
+        if !speech::model_installed() {
+            return;
+        }
         for note in &self.db.notes {
             if !self.writable(&note.book_id) {
                 continue;
@@ -2595,24 +2596,13 @@ impl Notebook {
                     )
                 {
                     self.lazy_queued_media.insert(key);
-                    jobs.push((note.id.clone(), block.id.clone(), bytes));
+                    self.speech.enqueue(speech::SpeechRequest {
+                        note_id: note.id.clone(),
+                        media_id: block.id.clone(),
+                        audio_bytes: bytes,
+                        urgent: false,
+                    });
                 }
-            }
-        }
-        // Only run automatic lazy background transcription once Whisper model is already cached
-        // (or in mock mode), so opening the app never unexpectedly downloads 181 MB without user action.
-        if !jobs.is_empty()
-            && (crate::whisper::model_installed()
-                || std::env::var("NOTATNIK_WHISPER_MOCK").as_deref() == Ok("1"))
-        {
-            for (note_id, media_id, audio_bytes) in jobs {
-                self.whisper.enqueue(whisper::WhisperRequest::Note {
-                    note_id,
-                    media_id,
-                    audio_bytes,
-                    language: lang.clone(),
-                    urgent: false,
-                });
             }
         }
     }
@@ -2632,11 +2622,10 @@ impl Notebook {
             return;
         };
         self.transcribing_media.insert(key);
-        self.whisper.enqueue(whisper::WhisperRequest::Note {
+        self.speech.enqueue(speech::SpeechRequest {
             note_id: note_id.to_owned(),
             media_id: block.id.clone(),
             audio_bytes,
-            language: self.db.settings.language.clone(),
             urgent: true,
         });
         cx.notify();

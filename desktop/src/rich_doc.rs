@@ -1,6 +1,6 @@
 use chrono::NaiveDate;
-use notatnik_core::note_links::NoteLink;
 use notatnik_core::feed::validate_public_url;
+use notatnik_core::note_links::NoteLink;
 use notatnik_core::table_query::Query;
 use std::{collections::HashMap, ops::Range};
 

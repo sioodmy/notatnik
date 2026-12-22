@@ -385,7 +385,10 @@ pub enum Job {
     },
     Save(Note),
     SaveDraft(Note, Box<Note>),
-    Lock { draft: Option<Note>, saving: bool },
+    Lock {
+        draft: Option<Note>,
+        saving: bool,
+    },
     Import(PathBuf),
     Export(PathBuf),
     Attach(Vec<PathBuf>, AttachKind),

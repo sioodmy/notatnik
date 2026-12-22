@@ -12,6 +12,14 @@ def useMavenCentralMirror = { repositories ->
 gradle.beforeSettings { settings ->
   useMavenCentralMirror(settings.pluginManagement.repositories)
   useMavenCentralMirror(settings.dependencyResolutionManagement.repositories)
+  // React Native pins Foojay 0.5, which references a JVM vendor removed in Gradle 9.
+  if (gradle.gradleVersion.tokenize('.')[0].toInteger() >= 9) {
+    settings.pluginManagement.resolutionStrategy.eachPlugin {
+      if (requested.id.id == 'org.gradle.toolchains.foojay-resolver-convention' && requested.version == '0.5.0') {
+        useVersion('1.0.0')
+      }
+    }
+  }
 }
 
 gradle.beforeProject { project ->

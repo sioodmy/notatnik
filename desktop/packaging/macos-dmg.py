@@ -74,7 +74,6 @@ def build(app, output, artwork):
         "format": "UDZO",
         "files": [str(app)],
         "symlinks": {"Applications": "/Applications"},
-        "hide_extensions": [app.name],
         "background": str(artwork),
         "window_rect": ((120, 120), (WIDTH, HEIGHT)),
         "icon_size": 96,

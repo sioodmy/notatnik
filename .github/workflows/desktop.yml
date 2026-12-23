@@ -16,6 +16,11 @@ on:
         description: Build only the macOS installers as workflow artifacts
         type: boolean
         default: false
+      macos_architecture:
+        description: Architecture for a macOS-only build
+        type: choice
+        default: both
+        options: [both, arm64, x86_64]
       publish_release:
         description: Publish a desktop release after building all platforms
         type: boolean
@@ -25,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  group: desktop-${{ github.event_name }}-${{ github.ref }}${{ inputs.macos_only && inputs.macos_architecture != 'both' && format('-{0}', inputs.macos_architecture) || '' }}
   cancel-in-progress: true
 
 defaults:
@@ -135,19 +140,16 @@ jobs:
 
   macos:
     name: Native · macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: 3
       MACOSX_DEPLOYMENT_TARGET: '15.0'
+      MACOS_RUNNER: ${{ matrix.arch == 'arm64' && 'macos-26' || 'macos-26-intel' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-26
-            arch: arm64
-          - os: macos-26-intel
-            arch: x86_64
+        arch: ${{ fromJSON(inputs.macos_only && inputs.macos_architecture != 'both' && format('["{0}"]', inputs.macos_architecture) || '["arm64","x86_64"]') }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v5
@@ -170,8 +172,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             desktop/target/release
-          key: desktop-${{ matrix.os }}-${{ hashFiles('desktop/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: desktop-${{ matrix.os }}-${{ hashFiles('desktop/Cargo.lock') }}-
+          key: desktop-${{ env.MACOS_RUNNER }}-${{ hashFiles('desktop/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: desktop-${{ env.MACOS_RUNNER }}-${{ hashFiles('desktop/Cargo.lock') }}-
       - run: cargo +stable build --release --locked
       - run: cargo +stable test --release --locked --bin sputnik-desktop proofreading::context_gru::tests
       - uses: actions/cache/save@v6

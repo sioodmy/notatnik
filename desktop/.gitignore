@@ -1,4 +1,5 @@
 /target
+/Sputnik-macos-*.dmg
 
 /sheet/__pycache__/
 /sheet/.ruff_cache/

@@ -138,6 +138,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
+      CARGO_BUILD_JOBS: 3
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     strategy:
       fail-fast: false
@@ -162,7 +163,25 @@ jobs:
           fi
           xcrun --sdk macosx metal --version
       - run: rustup toolchain install stable --profile minimal
+      - uses: actions/cache/restore@v6
+        id: macos-cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/target/release
+          key: desktop-${{ matrix.os }}-${{ hashFiles('desktop/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: desktop-${{ matrix.os }}-${{ hashFiles('desktop/Cargo.lock') }}-
       - run: cargo +stable build --release --locked
+      - run: cargo +stable test --release --locked --bin sputnik-desktop proofreading::context_gru::tests
+      - uses: actions/cache/save@v6
+        if: steps.macos-cargo-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/target/release
+          key: ${{ steps.macos-cargo-cache.outputs.cache-primary-key }}
       - run: packaging/macos-dmg.sh
       - uses: actions/upload-artifact@v6
         with:
@@ -212,7 +231,7 @@ jobs:
 
           Windows: run sputnik-desktop-setup.exe. It installs Sputnik and starts per-user background sync at sign-in.
           Linux: download sputnik-desktop.tar.gz, extract it and run sputnik-desktop.
-          macOS 15+: open Sputnik-macos-arm64.dmg (Apple Silicon) or Sputnik-macos-x86_64.dmg (Intel), then drag Sputnik into Applications. These builds are signed ad hoc and have no Apple notarization.
+          On macOS 15 or later, open Sputnik-macos-arm64.dmg (Apple Silicon) or Sputnik-macos-x86_64.dmg (Intel), then drag Sputnik into Applications. These builds are signed ad hoc and have no Apple notarization.
           EOF
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" release/*.tar.gz release/*.exe release/*.dmg release/SHA256SUMS.txt --clobber

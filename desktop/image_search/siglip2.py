@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
@@ -67,11 +68,22 @@ def serve(cache):
     options.enable_cpu_mem_arena = False
     options.log_severity_level = 3
 
+    providers = ["CPUExecutionProvider"]
+    if (sys.platform == "darwin" and platform.machine() == "arm64"
+            and "CoreMLExecutionProvider" in ort.get_available_providers()):
+        model_cache = cache / "coreml"
+        model_cache.mkdir(exist_ok=True)
+        providers.insert(0, ("CoreMLExecutionProvider", {
+            "ModelFormat": "MLProgram",
+            "MLComputeUnits": "ALL",
+            "ModelCacheDirectory": str(model_cache),
+        }))
+
     def session(name):
         return ort.InferenceSession(
             str(cache / f"{name}_model_quantized.onnx"),
             sess_options=options,
-            providers=["CPUExecutionProvider"],
+            providers=providers,
         )
 
     text = session("text")

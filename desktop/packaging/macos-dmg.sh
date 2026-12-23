@@ -38,12 +38,23 @@ resources="$contents/Resources"
 mkdir -p "$macos" "$resources/sheet" "$resources/licenses/proofreading"
 for executable in sputnik-desktop sputnik-sync; do
     install -m755 "$build_dir/$executable" "$macos/$executable"
-    lipo -verify_arch "$arch" "$macos/$executable"
+    lipo "$macos/$executable" -verify_arch "$arch"
 done
 install -m644 sheet/math_engine.py "$resources/sheet/"
 install -m644 assets/fonts/*-LICENSE.txt "$resources/licenses/"
 install -m644 assets/proofreading/*-LICENSE.txt assets/proofreading/README.md \
     "$resources/licenses/proofreading/"
+
+if [[ $arch == arm64 ]]; then
+    ditto packaging/parakeet "$stage/parakeet"
+    swift_package=(--package-path "$stage/parakeet" --configuration release)
+    swift build "${swift_package[@]}" --product sputnik-parakeet --jobs 2
+    swift_bin=$(swift build "${swift_package[@]}" --show-bin-path)
+    install -m755 "$swift_bin/sputnik-parakeet" "$macos/"
+    install -m644 packaging/parakeet/FluidAudio-LICENSE.txt "$resources/licenses/"
+    lipo "$macos/sputnik-parakeet" -verify_arch "$arch"
+    codesign --force --sign - "$macos/sputnik-parakeet"
+fi
 
 python_version=3.12.16
 python_release=20261215
@@ -110,6 +121,12 @@ ditto "$stage/mount/Sputnik.app" "$installed"
 hdiutil detach "$stage/mount"
 mounted=false
 codesign --verify --deep --strict "$installed"
+if [[ $arch == arm64 ]]; then
+    case "$("$installed/Contents/MacOS/sputnik-parakeet" --probe)" in
+        ane|gpu|unavailable) ;;
+        *) echo "Could not probe Core ML from the installed bundle." >&2; exit 1 ;;
+    esac
+fi
 installed_resources="$installed/Contents/Resources"
 printf '%s' '{"scopes":[["2 + 3"]]}' | "$installed_resources/python/bin/python3" -B \
     "$installed_resources/sheet/math_engine.py" | python3 -c \

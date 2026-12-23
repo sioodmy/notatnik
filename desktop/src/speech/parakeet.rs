@@ -9,6 +9,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod macos;
+
 const MODEL_REVISION: &str = "47ae16ffe8296c615b38407145d645adf5f9e8c0";
 const MODEL_REPO: &str = "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
 const SHERPA_VERSION: &str = "v1.13.8";
@@ -64,6 +67,10 @@ fn cpu_model_installed() -> bool {
 }
 
 pub fn model_installed() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if macos::installed() {
+        return true;
+    }
     env::var(MOCK).as_deref() == Ok("1")
         || (cpu_model_installed() && cached_sherpa().is_some())
         || (ane_launcher().is_some() && cache_root().join("ane-ready").is_file())
@@ -366,6 +373,8 @@ fn transcribe_ane(
 }
 
 pub(super) struct Parakeet {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    macos: Option<macos::Backend>,
     ane: Option<PathBuf>,
     cpu: Option<PathBuf>,
     urgent: bool,
@@ -374,6 +383,8 @@ pub(super) struct Parakeet {
 impl Parakeet {
     pub(super) fn new(urgent: bool) -> Self {
         Self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            macos: macos::Backend::new(urgent),
             ane: ane_launcher().filter(|_| urgent || cache_root().join("ane-ready").is_file()),
             cpu: None,
             urgent,
@@ -407,6 +418,18 @@ impl Parakeet {
         let wav = temp.path().join("audio.wav");
         write_wav_16k_mono(&wav, pcm)?;
         let mut ane_error = None;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(backend) = &mut self.macos {
+            report_progress("Core ML");
+            match backend.transcribe(&wav, self.urgent, emit, &report_progress) {
+                Ok(text) => return Ok(text),
+                Err(err) => {
+                    eprintln!("Parakeet Core ML: {err:#}");
+                    self.macos = None;
+                    ane_error = Some(err);
+                }
+            }
+        }
         if let Some(exe) = &self.ane {
             report_progress("Apple Neural Engine");
             match transcribe_ane(

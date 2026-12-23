@@ -56,6 +56,59 @@ fn dot(x: &[f32], y: &[f32]) -> f32 {
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn cblas_sgemv(
+        layout: i32,
+        transpose: i32,
+        rows: i32,
+        columns: i32,
+        alpha: f32,
+        matrix: *const f32,
+        stride: i32,
+        input: *const f32,
+        input_stride: i32,
+        beta: f32,
+        output: *mut f32,
+        output_stride: i32,
+    );
+}
+
+fn project<const N: usize, const M: usize>(
+    matrix: &[f32],
+    input: &[f32; N],
+    bias: &[f32],
+) -> [f32; M] {
+    #[cfg(target_os = "macos")]
+    {
+        const ROW_MAJOR: i32 = 101;
+        const NO_TRANSPOSE: i32 = 111;
+        assert_eq!(matrix.len(), M * N);
+        let mut output: [f32; M] = bias.try_into().expect("Invalid bias shape");
+        // The row-major matrix and both vectors occupy their full, disjoint slices.
+        unsafe {
+            cblas_sgemv(
+                ROW_MAJOR,
+                NO_TRANSPOSE,
+                M as i32,
+                N as i32,
+                1.0,
+                matrix.as_ptr(),
+                N as i32,
+                input.as_ptr(),
+                1,
+                1.0,
+                output.as_mut_ptr(),
+                1,
+            );
+        }
+        output
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::array::from_fn(|i| dot(&matrix[i * N..][..N], input) + bias[i])
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -63,10 +116,7 @@ fn sigmoid(x: f32) -> f32 {
 impl Gru {
     fn step(&self, token: usize, state: &mut [f32; HIDDEN]) {
         let input = &self.input[token * GATES..][..GATES];
-        let mut recurrent = [0.0; GATES];
-        for (i, weights) in self.recurrent.chunks_exact(HIDDEN).enumerate() {
-            recurrent[i] = dot(weights, state) + self.bias[i];
-        }
+        let recurrent: [f32; GATES] = project(&self.recurrent, state, &self.bias);
         // PyTorch GRU gate order: reset, update, candidate.
         for (i, old) in state.iter_mut().enumerate() {
             let reset = sigmoid(input[i] + recurrent[i]);
@@ -285,10 +335,7 @@ impl Model {
         let mut count = 0;
         for target in word.chars().map(letter).chain(std::iter::once(END)) {
             self.decoder.step(input, &mut state);
-            let mut logits = [0.0_f32; VOCAB];
-            for (i, weights) in self.output.chunks_exact(HIDDEN).enumerate() {
-                logits[i] = dot(weights, &state) + self.output_bias[i];
-            }
+            let logits: [f32; VOCAB] = project(&self.output, &state, &self.output_bias);
             let max = logits.into_iter().fold(f32::NEG_INFINITY, f32::max);
             let normalizer = logits
                 .into_iter()

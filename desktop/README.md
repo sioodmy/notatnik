@@ -102,6 +102,8 @@ cargo run --locked --release -j 2
   Silnik wymaga Pythona.
   Możesz wskazać interpreter przez `NOTATNIK_IMAGE_SEARCH_PYTHON`.
   Aplikacja przetwarza zdjęcia i opisy lokalnie.
+  Na Apple Silicon silnik SigLIP2 przekazuje obsługiwane operacje do Core ML.
+  System może wykonać je na GPU lub Neural Engine, a pozostałe obsługuje ONNX Runtime na CPU.
 - W edytorze używaj paska formatowania lub składni tekstowej, np. `- [ ] Plan`.
   `Ctrl+B` i `Ctrl+I` obejmują zaznaczenie znacznikami. „Podgląd” pokazuje
   sformatowaną treść. Pole obok tytułu służy do wklejania emoji.
@@ -118,6 +120,9 @@ cargo run --locked --release -j 2
   transkrypcji na karcie głosówki uruchamia lokalny model
   [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
   (CC BY 4.0), który automatycznie rozpoznaje język, w tym polski.
+  Na macOS z Apple Silicon aplikacja używa Parakeeta przez FluidAudio i Core ML.
+  Preferuje Neural Engine i może użyć GPU, gdy Neural Engine jest niedostępny.
+  Pierwsza ręczna transkrypcja pobiera wariant modelu dla Core ML.
   Na Linuxie ARM64 aplikacja najpierw próbuje Apple Neural Engine, jeśli działa
   [omarchy-ane](https://github.com/mattmireles/omarchy-ane) i jest dostępne
   [`mlx-omarchy-parakeet`](https://github.com/joshuaswarren/omarchy-mlx/blob/main/docs/parakeet.md#installed-product-wheel).
@@ -177,7 +182,8 @@ W polskim edytorze ContextGRU-LM podkreśla literówki na podstawie
 sąsiednich słów. Kliknięcie podkreślenia pokazuje propozycję poprawki.
 Jednoznaczne literówki poprawia już po wpisaniu spacji lub znaku
 interpunkcyjnego. Naciśnięcie Backspace zaraz po zmianie ją cofa.
-Model jest dołączony do aplikacji i działa lokalnie.
+Model jest dołączony do aplikacji i działa lokalnie. Na macOS obliczenia GRU
+korzystają z biblioteki Accelerate.
 
 **Gotowe** przenosi kartkę do szkicu notatki. Podczas pracy edytor przekazuje
 zmienioną scenę i jej podgląd do otwartego szkicu co pięć sekund. Zamknięcie

@@ -1,4 +1,4 @@
-# Sputnik — Linux i Windows
+# Sputnik na Linux, Windows i macOS
 
 Natywna aplikacja Rust/GPUI. Nie wymaga przeglądarki, konta ani połączenia
 sieciowego do pracy lokalnej. `desktop/` jest samodzielnym pakietem; potrzebuje
@@ -8,7 +8,7 @@ sąsiedniego katalogu `core/`.
 
 Na Linuksie z Nix uruchom `nix run .` z katalogu repozytorium lub zainstaluj
 paczkę przez `nix profile install .`. Paczka zawiera aplikację, demona
-`sputnik-sync`, interpreter Pythona i skrypty Kartki oraz OCR. Flake obsługuje
+`sputnik-sync`, interpreter Pythona i skrypty obliczeń Kartki. Flake obsługuje
 Linux x86_64 i aarch64.
 
 Na NixOS zaimportuj `notatnik.nixosModules.default` z tego flake'a
@@ -27,6 +27,13 @@ odinstalowaniem. Odinstalowanie pozostawia bibliotekę użytkownika. Do
 opcjonalnych funkcji Kartki na Windows zainstaluj Pythona i pakiety z
 `sheet/requirements.txt`. Interpreter można wskazać przez
 `NOTATNIK_SHEET_PYTHON`.
+
+macOS 15 i nowszy obsługuje instalację z obrazu DMG. Otwórz
+`Sputnik-macos-arm64.dmg` (Apple Silicon) albo `Sputnik-macos-x86_64.dmg`
+(Intel) i przeciągnij aplikację do folderu Aplikacje. Pakiet zawiera demona
+synchronizacji i interpreter Pythona z SymPy, więc obliczenia na Kartce
+działają od razu. Obrazy z CI mają podpis ad hoc i mogą wymagać potwierdzenia
+w ustawieniach Prywatność i ochrona przy pierwszym uruchomieniu.
 
 Dostępne jest też archiwum linuksowe z CI. Rozpakuj je w całości i uruchom
 `sputnik-desktop`. Aplikacja uruchamia demona przy pierwszym otwarciu także
@@ -48,6 +55,21 @@ ALSA oraz portalu plików XDG. Listę pakietów dla Ubuntu zawiera
 [workflow](../.github/workflows/desktop.yml). Na Windows wybierz stabilny
 toolchain MSVC i Visual Studio Build Tools z C++ i Windows SDK, w tym
 `fxc.exe`. Workflow zawiera też kroki złożenia i sprawdzenia instalatora.
+
+Na macOS potrzebujesz Xcode z toolchainem Metal i Pythona 3.11 lub nowszego.
+Z katalogu `desktop/` możesz zbudować DMG dla architektury swojego Maca.
+
+```sh
+export MACOSX_DEPLOYMENT_TARGET=15.0
+python3 -m venv target/packaging-env
+source target/packaging-env/bin/activate
+python3 -m pip install 'dmgbuild==1.6.7' 'Pillow==12.3.0'
+cargo build --locked --release
+packaging/macos-dmg.sh
+```
+
+Workflow Desktop uruchamia się po zmianach desktopu na `main`. Każde
+wydanie desktopowe zawiera oba obrazy DMG.
 
 W katalogu `desktop/`:
 
@@ -111,9 +133,6 @@ cargo run --locked --release -j 2
   trafienia i podpowiedzi, `Tab` przyjmuje pierwszą podpowiedź, a `Enter`
   przechodzi do następnego trafienia. Narzędzia **Rysuj** i **Zakreśl**
   zapisują adnotacje razem z notatką. Zapis kopii PDF dołącza je do dokumentu.
-- **Magiczny ołówek (GLM-OCR)** na Kartce również automatycznie korzysta z
-  `mlx-omarchy` na GPU (`mlx-community/GLM-OCR-4bit`, ~1,2 GB) z pełnym
-  fallbackiem na wbudowany `llama-server` (`NOTATNIK_OCR_BACKEND=mlx|llama`).
 - Edytor automatycznie poprawia wybrane polskie literówki po wpisaniu spacji
   lub interpunkcji. Oczywiste znaki przestankowe koryguje też po krótkiej pauzie.
   Następny Backspace przywraca poprzedni zapis. Kliknięcie
@@ -153,29 +172,6 @@ elektryczne (`12V / 4kOhm`, `47Ω + j*(2π*1kHz*10mH - 1/(2π*1kHz*1uF))`,
 wykresy (`plot sin(x), cos(x) from -pi to pi`). Dwuklik w obliczenie edytuje je
 na miejscu. Przy zmianie wzoru oraz kończeniu edycji SymPy przelicza pola od
 góry (limit 15 s).
-
-### Magiczny ołówek (lasso OCR: zakreśl pismo → tekst lub obliczenia)
-
-Pisanie odręczne odbywa się zawsze zwykłym piórem. Ikona **Magicznego ołówka**
-obok pióra w doku (skrót `K` lub `Ctrl+Shift+O`) uruchamia tryb lassa OCR:
-zakreśl pętlą dowolne napisane wcześniej fragmenty (tekst albo wzór), aby
-przekazać je do wbudowanego modelu [GLM-OCR](https://huggingface.co/zai-org/GLM-OCR).
-Silnik startuje sam w tle (~1,4 GB wagi do `~/.cache/notatnik/models/glm-ocr`),
-a po 8 minutach bezczynności automatycznie zwalnia pamięć RAM.
-Sputnik ładuje dołączony polski adapter GLM-OCR przy każdym uruchomieniu
-silnika. Adapter obsługuje tekst techniczny, macierze i wzory z analizy.
-
-- Rozpoznany tekst zastępuje zakreślone kreski odręcznym krojem pisma
-  (`Kalam`), a rozpoznane wzory trafiają do silnika SymPy razem ze zmiennymi
-  zdefiniowanymi wyżej na kartce (`R = 4 kΩ`, potem odręczne `U = I·R`).
-  Gdy rozpoznany wzór da się złożyć, a SymPy go nie obsługuje, Sputnik
-  umieszcza na kartce sam zapis matematyczny.
-- Polski tekst przechodzi lokalną korektę typowych pomyłek liter i znaków
-  diakrytycznych na podstawie [listy słów KWJP100](sheet/ocr_data/README.md).
-  Lista odmian SJP.PL chroni poprawnie odczytane słowa.
-  Gdy aplikacja nie może odczytać wzoru, zachowuje odręczne kreski.
-- `Esc` przerywa aktywne rozpoznawanie bez zmian w piśmie. Jedno `Ctrl+Z`
-  (albo **Cofnij** w powiadomieniu) przywraca wszystkie zakreślone kreski.
 
 W polskim edytorze ContextGRU-LM podkreśla literówki na podstawie
 sąsiednich słów. Kliknięcie podkreślenia pokazuje propozycję poprawki.

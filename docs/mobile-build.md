@@ -126,11 +126,8 @@ simulator when switching back.
 ### Canvas on iPad
 
 The canvas editor uses native Apple Pencil input on iPad. iPhone and Android
-show synced page previews. A physical iPad runs GLM-OCR through Metal and
-MLX Swift. Using OCR for the first time downloads approximately 1.25 GB of
-verified model files into the app's local model directory. Subsequent
-recognition and SymPy calculations work offline. The iOS simulator can edit
-a canvas with finger or pointer input and run the math engine.
+show synced page previews. SymPy calculations work offline. The iOS simulator
+can edit a canvas with finger or pointer input and run the math engine.
 
 ## Bridge and storage
 

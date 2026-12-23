@@ -7,7 +7,7 @@ export const sceneMime = 'application/vnd.notatnik.sheet+json';
 export type Paper = 'blank' | 'dots' | 'grid' | 'ruled';
 export type Nib = 'pen' | 'fountain' | 'brush' | 'highlighter';
 export type Shape = 'rectangle' | 'ellipse' | 'diamond' | 'line' | 'arrow';
-export type Tool = 'hand' | 'select' | 'pen' | 'eraser' | 'lasso' | 'text' | 'formula' | 'pin' | Shape;
+export type Tool = 'hand' | 'select' | 'pen' | 'eraser' | 'text' | 'formula' | 'pin' | Shape;
 export type Point = [number, number];
 export type Sample = [x: number, y: number, pressure: number];
 export type Bounds = { x: number; y: number; width: number; height: number };
@@ -149,21 +149,6 @@ export function hit(item: Element, point: Point, tolerance: number) {
   const points = scenePoints(item);
   return !points.length || points.some((p, index) =>
     distanceToSegment(point, points[index - 1] ?? p, p) <= tolerance + (item.strokeWidth ?? 2) / 2);
-}
-
-function inside([x, y]: Point, polygon: Point[]) {
-  let result = false;
-  for (let i = 0, previous = polygon.length - 1; i < polygon.length; previous = i++) {
-    const [ax, ay] = polygon[i], [bx, by] = polygon[previous];
-    if ((ay > y) !== (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax) result = !result;
-  }
-  return result;
-}
-
-export function enclosed(item: Element, polygon: Point[]) {
-  const b = bounds(item);
-  const points = scenePoints(item);
-  return points.length ? points.some(point => inside(point, polygon)) : inside([b.x + b.width / 2, b.y + b.height / 2], polygon);
 }
 
 export function erase(items: Element[], path: Point[], radius: number, split: boolean, id: () => string) {

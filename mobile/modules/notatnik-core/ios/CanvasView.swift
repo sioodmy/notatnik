@@ -284,7 +284,7 @@ final class CanvasView: ExpoView, UIScrollViewDelegate, UIPencilInteractionDeleg
           }
           ctx.fillPath()
           ctx.restoreGState()
-        case "lasso", "select":
+        case "select":
           ctx.addLines(between: samples.map(\.point))
           ctx.strokePath()
         case "eraser":
@@ -300,7 +300,7 @@ final class CanvasView: ExpoView, UIScrollViewDelegate, UIPencilInteractionDeleg
             json["x"] = frame.minX; json["y"] = frame.minY
             json["width"] = frame.width; json["height"] = frame.height
           }
-          CanvasElement(json).draw(ctx, image: nil, monochrome: false)
+          CanvasElement(json).draw(ctx, image: nil)
         default: break
         }
       } else if let hoverPoint, visible.contains(hoverPoint) {

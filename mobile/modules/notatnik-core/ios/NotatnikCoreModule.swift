@@ -7,13 +7,8 @@ import UIKit
 public final class NotatnikCoreModule: Module {
   private static let worker = DispatchQueue(label: "pl.notatnik.core", qos: .userInitiated)
   private static let mediaWorker = DispatchQueue(label: "pl.notatnik.media", qos: .userInitiated)
-  // Accessed only from mediaWorker, including cleanup after the async job.
-  private static var canvasOCRTask: Task<Void, Never>?
-
   public func definition() -> ModuleDefinition {
     Name("NotatnikCore")
-
-    Events("onCanvasOCRProgress")
 
     View(CanvasView.self) {
       Events("onCanvasGesture", "onCanvasAction")
@@ -58,10 +53,6 @@ public final class NotatnikCoreModule: Module {
       return nil
     }.runOnQueue(.main)
 
-    AsyncFunction("cancelCanvasOCR") {
-      Self.canvasOCRTask?.cancel()
-    }.runOnQueue(Self.mediaWorker)
-
     AsyncFunction("canvasMath") { (source: String, promise: Promise) in
       Task { @MainActor in
         do {
@@ -71,42 +62,6 @@ public final class NotatnikCoreModule: Module {
         }
       }
     }.runOnQueue(.main)
-
-    AsyncFunction("recognizeCanvas") { (scene: String, ids: [String], mode: String, promise: Promise) in
-      guard let recognize = CanvasOCRRuntime.recognize else {
-        promise.reject("ERR_CANVAS_OCR", CanvasError.unavailable.localizedDescription)
-        return
-      }
-      guard Self.canvasOCRTask == nil else {
-        promise.reject("ERR_CANVAS_OCR", "An OCR request is already in progress.")
-        return
-      }
-      do {
-        let image = try CanvasNative.handwriting(scene, ids: ids)
-        let root = try URL(fileURLWithPath: Self.modelsDirectory(), isDirectory: true)
-        Self.canvasOCRTask = Task {
-          do {
-            let text = try await recognize(image, mode, root) { [weak self] phase, fraction in
-              DispatchQueue.main.async {
-                self?.sendEvent("onCanvasOCRProgress", ["phase": phase, "fraction": fraction])
-              }
-            }
-            try Task.checkCancellation()
-            Self.mediaWorker.async {
-              Self.canvasOCRTask = nil
-              promise.resolve(text)
-            }
-          } catch {
-            Self.mediaWorker.async {
-              Self.canvasOCRTask = nil
-              promise.reject("ERR_CANVAS_OCR", error.localizedDescription)
-            }
-          }
-        }
-      } catch {
-        promise.reject("ERR_CANVAS_OCR", error.localizedDescription)
-      }
-    }.runOnQueue(Self.mediaWorker)
 
     AsyncFunction("execute") { (command: String, promise: Promise) in
       let directory: String

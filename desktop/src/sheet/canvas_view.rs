@@ -1,7 +1,7 @@
 //! Native GPUI canvas entity: GPU path/text/image painting, input handling,
-//! Magic Pencil lasso OCR, inline math/text editing, and background auto-checkpointing.
+//! inline math/text editing, and background auto-checkpointing.
 
-use super::export::{pack_sheet, rasterize_strokes_for_ocr};
+use super::export::pack_sheet;
 use super::ink::{
     InkSample, build_ink_outline, compute_sample_pressure, finalize_stroke_pressures,
     is_nearly_straight, snap_endpoint_angle, stabilize_point, straight_samples,
@@ -13,18 +13,14 @@ use super::markers::{
 };
 use super::math_render::{
     MATH_RENDER_VERSION, MathEvalResult, build_formula_card_svg, decode_data_url_to_render_image,
-    formula_card_data_url, rasterize_svg_to_render_image, run_math_engine_scoped, supports_ocr_tex,
+    formula_card_data_url, rasterize_svg_to_render_image, run_math_engine_scoped,
     svg_data_url_size,
 };
 use super::model::{
     EraserMode, FontKind, NibKind, PAGE_HEIGHT, PaperStyle, PointF, RectF, SHEET_WIDTH, SceneFile,
     ShapeKind, SheetElement, SheetScene, StabilizerLevel, StrokeStyle, ToolKind, UndoHistory,
-    element_bounds, element_scene_points, hit_test_element, lasso_capture_strokes, parse_hex_color,
+    element_bounds, element_scene_points, hit_test_element, parse_hex_color,
     resize_element, segment_touches_element, split_freedraw_element,
-};
-use super::ocr::{
-    OcrBackendState, OcrClient, OcrWorkerEvent, dominant_stroke_color,
-    estimate_handwritten_font_size,
 };
 use super::pdf_drawer::{
     NotePdfRef, PdfDrawerState, PdfWorkReq, PdfWorkRes, decode_note_pdf, parse_pdf_bytes,
@@ -155,10 +151,6 @@ pub enum DragInteraction {
         last_move: Instant,
         last_hold_arm: Instant,
     },
-    Lasso {
-        points: Vec<PointF>,
-        captured: Vec<String>,
-    },
     Erase {
         scene_pts: Vec<PointF>,
         hit_ids: HashSet<String>,
@@ -224,31 +216,6 @@ pub struct QuickJumpState {
     pub cursor: usize,
 }
 
-pub struct OcrToast {
-    pub label: String,
-    pub summary: String,
-    pub is_error: bool,
-    pub created: Instant,
-}
-
-pub struct ActiveOcrScan {
-    pub job_id: String,
-    pub stroke_ids: Vec<String>,
-    pub bounds: RectF,
-    pub started: Instant,
-    pub color: String,
-    pub pending: Option<(String, Vec<String>)>,
-}
-
-const OCR_REVEAL_DURATION: Duration = Duration::from_millis(340);
-
-struct OcrReveal {
-    started: Option<Instant>,
-    bounds: RectF,
-    strokes: Vec<SheetElement>,
-    result_ids: HashSet<String>,
-}
-
 pub struct CanvasEditor {
     colors: Colors,
     pub focus_handle: FocusHandle,
@@ -312,14 +279,6 @@ pub struct CanvasEditor {
     pub pdf: PdfDrawerState,
     pub pdf_tx: mpsc::Sender<PdfWorkReq>,
     pub pdf_page_input: Entity<InputState>,
-
-    // OCR
-    pub ocr: OcrClient,
-    pub ocr_state: OcrBackendState,
-    pub ocr_seq: u64,
-    pub active_scan: Option<ActiveOcrScan>,
-    ocr_reveal: Option<OcrReveal>,
-    pub ocr_toast: Option<OcrToast>,
 
     // Caches & Async
     image_cache: SheetImages,
@@ -666,12 +625,6 @@ impl CanvasEditor {
             pdf: PdfDrawerState::new(note_pdfs, PagePalette::new(colors)),
             pdf_tx,
             pdf_page_input,
-            ocr: OcrClient::new(),
-            ocr_state: OcrBackendState::default(),
-            ocr_seq: 0,
-            active_scan: None,
-            ocr_reveal: None,
-            ocr_toast: None,
             image_cache,
             page_jpeg_cache: HashMap::new(),
             math_debounce_seq: 0,
@@ -774,7 +727,6 @@ impl CanvasEditor {
             self.history
                 .undo(&self.scene.elements, &self.scene.markers, self.scene.paper)
         {
-            self.ocr_reveal = None;
             self.scene.elements = snap.elements;
             self.scene.markers = snap.markers;
             self.scene.paper = snap.paper;
@@ -907,9 +859,6 @@ impl CanvasEditor {
         self.dock_menu = None;
         if let ToolKind::Shape(sk) = tool {
             self.last_shape = sk;
-        }
-        if tool == ToolKind::MagicLasso && !self.read_only {
-            self.ensure_ocr_ready(w, cx);
         }
         self.tool = tool;
         self.focus_handle.focus(w, cx);
@@ -1599,364 +1548,6 @@ impl CanvasEditor {
     }
 
     // -----------------------------------------------------------------------
-    // Magic Pencil Lasso OCR
-    // -----------------------------------------------------------------------
-
-    pub fn ensure_ocr_ready(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.ocr.rx.is_some() {
-            if !self.ocr_state.enabled {
-                let _ = self.ocr.enable();
-            }
-            return;
-        }
-        if let Err(err) = self.ocr.enable() {
-            self.ocr_state.status = "error".into();
-            self.ocr_state.error = err;
-            cx.notify();
-            return;
-        }
-        if let Some(rx) = self.ocr.rx.take() {
-            cx.spawn_in(w, async move |this, cx| {
-                while let Ok(ev) = rx.recv().await {
-                    if this
-                        .update_in(cx, |s, _, cx| s.handle_ocr_event(ev, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-    }
-
-    fn trigger_lasso_ocr(
-        &mut self,
-        stroke_ids: Vec<String>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if stroke_ids.is_empty() || self.read_only {
-            return;
-        }
-        self.ensure_ocr_ready(w, cx);
-
-        let ids: HashSet<&str> = stroke_ids.iter().map(String::as_str).collect();
-        let strokes: Vec<SheetElement> = self
-            .scene
-            .elements
-            .iter()
-            .filter(|e| !e.is_deleted && ids.contains(e.id.as_str()))
-            .cloned()
-            .collect();
-        if strokes.is_empty() {
-            return;
-        }
-        let mut bounds: Option<RectF> = None;
-        for s in &strokes {
-            let b = element_bounds(s);
-            bounds = Some(match bounds {
-                Some(acc) => acc.union(b),
-                None => b,
-            });
-        }
-        let Some(cluster_bounds) = bounds else { return };
-        let existing_formulas = existing_formulas_above_in_scope(
-            &self.scene.elements,
-            &self.scene.markers,
-            cluster_bounds.top,
-        );
-
-        if let Some(prev) = self.active_scan.take() {
-            self.ocr.cancel(&prev.job_id);
-        }
-
-        self.ocr_seq = self.ocr_seq.wrapping_add(1);
-        let job_id = format!("ocr-{}", self.ocr_seq);
-        self.ocr_toast = None;
-        self.active_scan = Some(ActiveOcrScan {
-            job_id: job_id.clone(),
-            stroke_ids,
-            bounds: cluster_bounds,
-            started: Instant::now(),
-            color: String::new(),
-            pending: None,
-        });
-        cx.spawn(async move |this, cx| {
-            let (png, color) = cx
-                .background_executor()
-                .spawn(async move {
-                    let strokes: Vec<&SheetElement> = strokes.iter().collect();
-                    (
-                        rasterize_strokes_for_ocr(&strokes),
-                        dominant_stroke_color(&strokes),
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |s, cx| {
-                let Some(scan) = s.active_scan.as_mut().filter(|scan| scan.job_id == job_id) else {
-                    return;
-                };
-                if let Some(png) = png {
-                    scan.color = color;
-                    scan.pending = Some((png, existing_formulas));
-                    s.submit_ocr_crop(cx);
-                } else {
-                    s.active_scan = None;
-                    s.show_ocr_toast("Błąd OCR", "Nie udało się przygotować pisma", true, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn submit_ocr_crop(&mut self, cx: &mut Context<Self>) {
-        let Some(scan) = self.active_scan.as_mut() else {
-            return;
-        };
-        let error = match self.ocr_state.status.as_str() {
-            "ready" | "standby" => {
-                let Some((png, formulas)) = scan.pending.take() else {
-                    return;
-                };
-                self.ocr.recognize(&scan.job_id, &png, &formulas).err()
-            }
-            "error" => Some(self.ocr_state.error.clone()),
-            _ => None,
-        };
-        if let Some(error) = error {
-            self.active_scan = None;
-            self.show_ocr_toast("Błąd OCR", error, true, cx);
-        }
-    }
-
-    fn show_ocr_toast(
-        &mut self,
-        label: impl Into<String>,
-        summary: impl Into<String>,
-        is_error: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let now = Instant::now();
-        self.ocr_toast = Some(OcrToast {
-            label: label.into(),
-            summary: summary.into(),
-            is_error,
-            created: now,
-        });
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
-            let _ = this.update(cx, |s, cx| {
-                if s.ocr_toast.as_ref().is_some_and(|t| t.created == now) {
-                    s.ocr_toast = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn handle_ocr_event(&mut self, ev: OcrWorkerEvent, cx: &mut Context<Self>) {
-        match ev {
-            OcrWorkerEvent::State(st) => {
-                self.ocr_state = st;
-                self.submit_ocr_crop(cx);
-                cx.notify();
-            }
-            OcrWorkerEvent::Result(res) => {
-                if self
-                    .active_scan
-                    .as_ref()
-                    .is_none_or(|scan| scan.job_id != res.job_id)
-                {
-                    return;
-                }
-                let scan = self.active_scan.take().unwrap();
-                if res.cancelled {
-                    cx.notify();
-                    return;
-                }
-                if !res.ok {
-                    let msg = if res.error.is_empty() {
-                        "Nie udało się rozpoznać pisma".into()
-                    } else {
-                        res.error
-                    };
-                    self.show_ocr_toast("Nie rozpoznano", msg, true, cx);
-                    cx.notify();
-                    return;
-                }
-                if res.items.is_empty()
-                    || res
-                        .items
-                        .iter()
-                        .any(|item| item.kind == "latex" && !supports_ocr_tex(&item.source_latex))
-                {
-                    let label = if matches!(res.decision.as_str(), "math" | "unrecognized_math") {
-                        "Nie udało się odczytać wzoru"
-                    } else {
-                        "Nie rozpoznano tekstu"
-                    };
-                    self.show_ocr_toast(label, "", true, cx);
-                    cx.notify();
-                    return;
-                }
-
-                // Collect surviving source strokes to measure exact handwritten height
-                let source_strokes: Vec<&SheetElement> = self
-                    .scene
-                    .elements
-                    .iter()
-                    .filter(|e| !e.is_deleted && scan.stroke_ids.contains(&e.id))
-                    .collect();
-                if source_strokes.is_empty() {
-                    cx.notify();
-                    return;
-                }
-
-                let text_lines_total: usize = res
-                    .items
-                    .iter()
-                    .filter(|it| it.kind == "text")
-                    .map(|it| it.text.lines().count().max(1))
-                    .sum();
-                let est_font_size = estimate_handwritten_font_size(
-                    &source_strokes,
-                    scan.bounds,
-                    text_lines_total.max(res.items.len()),
-                );
-
-                let previous_strokes = if cx.reduce_motion() {
-                    Vec::new()
-                } else {
-                    source_strokes.into_iter().cloned().collect()
-                };
-                // Commit atomically so one Ctrl+Z restores every circled stroke.
-                self.push_history();
-                let id_set: HashSet<&str> = scan.stroke_ids.iter().map(String::as_str).collect();
-                self.scene
-                    .elements
-                    .retain(|e| !id_set.contains(e.id.as_str()));
-
-                let mut cursor_y = scan.bounds.top;
-                let mut created_ids = Vec::new();
-                let mut math_count = 0usize;
-                let mut transcribed = false;
-                let mut first_summary = String::new();
-
-                for item in res.items {
-                    if (item.kind == "math" && !item.formula.is_empty()) || item.kind == "latex" {
-                        let latex_only = item.kind == "latex";
-                        let mut val = item.computed.unwrap_or_default();
-                        let source_latex =
-                            supports_ocr_tex(&item.source_latex).then_some(item.source_latex);
-                        if let Some(latex) = &source_latex {
-                            val.input_latex = Some(latex.clone());
-                        }
-                        if latex_only {
-                            // Typeset the recognized expression even if it cannot be evaluated.
-                            val.is_definition = Some(true);
-                        }
-                        let (data_url, raw_w, raw_h) = formula_card_data_url(&item.formula, &val);
-                        let card_scale = (est_font_size / 24.0).clamp(0.88, 1.75);
-                        let w = (raw_w * card_scale).round();
-                        let h = (raw_h * card_scale).round();
-                        let file_id = Uuid::new_v4().simple().to_string();
-                        self.scene.files.insert(
-                            file_id.clone(),
-                            SceneFile {
-                                id: file_id.clone(),
-                                data_url,
-                                mime_type: "image/svg+xml".into(),
-                                created: now_millis(),
-                            },
-                        );
-                        let sig = serde_json::to_string(&val).unwrap_or_default();
-                        let mut el = SheetElement::base("image", scan.bounds.left, cursor_y);
-                        el.width = w;
-                        el.height = h;
-                        el.file_id = Some(file_id);
-                        let mut meta = json!({"kind": item.kind, "rawText": res.raw_text});
-                        if let Some(latex) = source_latex {
-                            meta["sourceLatex"] = json!(latex);
-                            meta["sourceFormula"] = json!(item.formula);
-                        }
-                        if latex_only {
-                            el.custom_data = Some(json!({
-                                "ocr": meta,
-                                "renderedSource": item.formula,
-                                "renderVersion": MATH_RENDER_VERSION,
-                                "signature": sig,
-                                "cardScale": card_scale,
-                            }));
-                            transcribed = true;
-                        } else {
-                            el.custom_data = Some(json!({
-                                "formula": item.formula,
-                                "renderedSource": item.formula,
-                                "renderVersion": MATH_RENDER_VERSION,
-                                "signature": sig,
-                                "cardScale": card_scale,
-                                "ocr": meta,
-                            }));
-                            math_count += 1;
-                        }
-                        created_ids.push(el.id.clone());
-                        self.scene.elements.push(el);
-                        cursor_y += h + 10.0;
-                    } else if item.kind == "text" && !item.text.trim().is_empty() {
-                        let text = item.text.trim().to_owned();
-                        if first_summary.is_empty() {
-                            first_summary =
-                                text.lines().next().unwrap_or("").chars().take(36).collect();
-                        }
-                        let font_family = FontKind::Handwritten.code();
-                        let (w, h) = measure_text_block(&text, est_font_size, font_family);
-                        let mut el = SheetElement::base("text", scan.bounds.left, cursor_y);
-                        el.text = text;
-                        el.font_size = est_font_size;
-                        el.font_family = font_family;
-                        el.stroke_color = scan.color.clone();
-                        el.width = w;
-                        el.height = h;
-                        el.custom_data =
-                            Some(json!({"ocr": {"kind": "text", "rawText": res.raw_text}}));
-                        created_ids.push(el.id.clone());
-                        self.scene.elements.push(el);
-                        cursor_y += h + 8.0;
-                    }
-                }
-
-                self.selected_ids = created_ids.into_iter().collect();
-                self.ocr_reveal = (!previous_strokes.is_empty() && !self.selected_ids.is_empty())
-                    .then(|| OcrReveal {
-                        started: None,
-                        bounds: scan.bounds,
-                        strokes: previous_strokes,
-                        result_ids: self.selected_ids.clone(),
-                    });
-                if math_count > 0 {
-                    self.schedule_math_recalc(cx);
-                    let lbl = if math_count > 1 {
-                        format!("Obliczono {math_count} wzory")
-                    } else {
-                        "Obliczono wzór".into()
-                    };
-                    self.show_ocr_toast(lbl, first_summary, false, cx);
-                } else if transcribed {
-                    self.show_ocr_toast("Przepisano wzór", first_summary, false, cx);
-                } else {
-                    self.show_ocr_toast("Zamieniono na tekst", first_summary, false, cx);
-                }
-                self.dirty = true;
-                cx.notify();
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // PDF Exercise Drawer Actions
     // -----------------------------------------------------------------------
 
@@ -2413,7 +2004,6 @@ impl CanvasEditor {
         self.push_history();
         self.scene.elements.clear();
         self.selected_ids.clear();
-        self.ocr_reveal = None;
         cx.notify();
     }
 
@@ -2456,10 +2046,6 @@ impl CanvasEditor {
         if self.saving {
             return;
         }
-        if let Some(scan) = self.active_scan.take() {
-            self.ocr.cancel(&scan.job_id);
-        }
-        self.ocr.shutdown();
         self.commit_inline_text(w, cx);
         if let Some(d) = self.inline_math.as_ref()
             && !d.input.read(cx).value().trim().is_empty()
@@ -2738,14 +2324,6 @@ impl CanvasEditor {
                 });
                 cx.notify();
             }
-            ToolKind::MagicLasso => {
-                self.ensure_ocr_ready(w, cx);
-                self.interaction = Some(DragInteraction::Lasso {
-                    points: vec![scene_pt],
-                    captured: Vec::new(),
-                });
-                cx.notify();
-            }
             ToolKind::Eraser => {
                 self.start_erase(scene_pt, w, cx);
             }
@@ -2875,7 +2453,7 @@ impl CanvasEditor {
             if previous_tool != tool
                 || matches!(
                     tool.unwrap_or(self.tool),
-                    ToolKind::Eraser | ToolKind::MagicLasso | ToolKind::Pen
+                    ToolKind::Eraser | ToolKind::Pen
                 )
             {
                 cx.notify();
@@ -2892,7 +2470,6 @@ impl CanvasEditor {
                     inter,
                     DragInteraction::DrawStroke { .. }
                         | DragInteraction::Erase { .. }
-                        | DragInteraction::Lasso { .. }
                         | DragInteraction::DrawShape { .. }
                         | DragInteraction::Pan { .. }
                 ))
@@ -3005,15 +2582,6 @@ impl CanvasEditor {
                         })
                         .detach();
                     }
-                }
-            }
-            DragInteraction::Lasso { points, captured } => {
-                if points
-                    .last()
-                    .is_none_or(|p| (p.x - scene_pt.x).hypot(p.y - scene_pt.y) >= 4.0)
-                {
-                    points.push(scene_pt);
-                    *captured = lasso_capture_strokes(&self.scene.elements, points);
                 }
             }
             DragInteraction::Erase {
@@ -3233,20 +2801,6 @@ impl CanvasEditor {
                     self.scene.elements.push(el);
                 }
             }
-            DragInteraction::Lasso {
-                points, captured, ..
-            } => {
-                let ids = if captured.is_empty() {
-                    lasso_capture_strokes(&self.scene.elements, &points)
-                } else {
-                    captured
-                };
-                if !ids.is_empty() {
-                    self.trigger_lasso_ocr(ids, w, cx);
-                } else {
-                    self.show_ocr_toast("Zakreśl pismo odręczne", "Pętla była pusta", false, cx);
-                }
-            }
             DragInteraction::Erase {
                 scene_pts,
                 hit_ids,
@@ -3402,7 +2956,6 @@ impl CanvasEditor {
             Some(
                 DragInteraction::DrawStroke { .. }
                     | DragInteraction::Erase { .. }
-                    | DragInteraction::Lasso { .. }
             )
         ) || TabletMonitor::global().sample().tip_down
         {
@@ -3442,7 +2995,6 @@ impl CanvasEditor {
             Some(
                 DragInteraction::DrawStroke { .. }
                     | DragInteraction::Erase { .. }
-                    | DragInteraction::Lasso { .. }
             )
         ) || TabletMonitor::global().sample().tip_down
         {
@@ -3651,11 +3203,6 @@ impl CanvasEditor {
                 cx.notify();
                 return true;
             }
-            if let Some(scan) = self.active_scan.take() {
-                self.ocr.cancel(&scan.job_id);
-                cx.notify();
-                return true;
-            }
             if self.tool == ToolKind::Pin || self.tool == ToolKind::Math {
                 self.tool = ToolKind::Pen;
                 cx.notify();
@@ -3721,15 +3268,6 @@ impl CanvasEditor {
                     self.open_inline_math(None, None, w, cx);
                     return true;
                 }
-                "o" if shift => {
-                    let next = if self.tool == ToolKind::MagicLasso {
-                        ToolKind::Pen
-                    } else {
-                        ToolKind::MagicLasso
-                    };
-                    self.select_tool(next, w, cx);
-                    return true;
-                }
                 "=" | "+" => {
                     self.zoom_around(self.zoom + 0.15, None, cx);
                     return true;
@@ -3759,10 +3297,6 @@ impl CanvasEditor {
                 }
                 "p" => {
                     self.select_tool(ToolKind::Pen, w, cx);
-                    return true;
-                }
-                "k" => {
-                    self.select_tool(ToolKind::MagicLasso, w, cx);
                     return true;
                 }
                 "e" => {
@@ -3989,22 +3523,6 @@ impl CanvasEditor {
         }
         self.image_cache.prepare(&self.scene, self.colors);
 
-        if self.ocr_reveal.as_ref().is_some_and(|reveal| {
-            cx.reduce_motion()
-                || reveal
-                    .started
-                    .is_some_and(|start| start.elapsed() >= OCR_REVEAL_DURATION)
-        }) {
-            self.ocr_reveal = None;
-        }
-        let fade = self.ocr_reveal.as_mut().map(|reveal| {
-            w.request_animation_frame();
-            let started = reveal.started.get_or_insert_with(Instant::now);
-            let t = (started.elapsed().as_secs_f32() / OCR_REVEAL_DURATION.as_secs_f32())
-                .clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        });
-
         let view_state = entity.clone();
         let canvas_el = canvas(
             move |bounds, _w, cx| {
@@ -4033,7 +3551,7 @@ impl CanvasEditor {
                 ToolKind::Text | ToolKind::Math => CursorStyle::IBeam,
                 ToolKind::Pin | ToolKind::Shape(_) => CursorStyle::Crosshair,
                 ToolKind::Select => CursorStyle::Arrow,
-                ToolKind::Pen | ToolKind::MagicLasso | ToolKind::Eraser => CursorStyle::Crosshair,
+                ToolKind::Pen | ToolKind::Eraser => CursorStyle::Crosshair,
             }
         };
 
@@ -4068,50 +3586,7 @@ impl CanvasEditor {
             .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| s.handle_stage_scroll(e, cx)))
             .on_pinch(cx.listener(|s, e: &PinchEvent, _, cx| s.handle_stage_pinch(e, cx)))
             .child(canvas_el)
-            .when_some(fade, |stage, opacity| {
-                stage
-                    .child(Self::render_ocr_layer(cx, true, 1.0 - opacity))
-                    .child(Self::render_ocr_layer(cx, false, opacity))
-            })
             .children(self.render_canvas_overlays(cx))
-    }
-
-    fn render_ocr_layer(cx: &Context<Self>, outgoing: bool, opacity: f32) -> Div {
-        let view = cx.entity().clone();
-        div().absolute().inset_0().opacity(opacity).child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, cx| {
-                    view.update(cx, |s, cx| {
-                        let Some(reveal) = &s.ocr_reveal else { return };
-                        let vp = ViewportTransform {
-                            stage_bounds: bounds,
-                            ..s.viewport()
-                        };
-                        window.with_content_mask(
-                            Some(ContentMask {
-                                bounds: vp.paper_clip(),
-                            }),
-                            |window| {
-                                let elements = if outgoing {
-                                    &reveal.strokes
-                                } else {
-                                    &s.scene.elements
-                                };
-                                for el in elements {
-                                    if outgoing
-                                        || (!el.is_deleted && reveal.result_ids.contains(&el.id))
-                                    {
-                                        s.paint_element(el, &vp, false, false, window, cx);
-                                    }
-                                }
-                            },
-                        );
-                    });
-                },
-            )
-            .size_full(),
-        )
     }
 
     fn paint_canvas(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -4150,25 +3625,6 @@ impl CanvasEditor {
             let clip_paper = vp.paper_clip();
             window.with_content_mask(Some(ContentMask { bounds: clip_paper }), |window| {
                 self.paint_paper_pattern(&vp, bounds, window, cx);
-
-                if let Some(scan) = &self.active_scan {
-                    let t = (scan.started.elapsed().as_secs_f32() / 0.46).min(1.0);
-                    let intensity = if cx.reduce_motion() {
-                        0.70
-                    } else {
-                        if t < 1.0 {
-                            window.request_animation_frame();
-                        }
-                        0.70 * (1.0 - (1.0 - t).powi(3)) + 0.30 * (std::f32::consts::PI * t).sin()
-                    };
-                    Self::paint_ocr_glow(scan.bounds, &vp, intensity, window);
-                } else if let Some(reveal) = &self.ocr_reveal
-                    && let Some(started) = reveal.started
-                {
-                    let t = (started.elapsed().as_secs_f32() / OCR_REVEAL_DURATION.as_secs_f32())
-                        .min(1.0);
-                    Self::paint_ocr_glow(reveal.bounds, &vp, (1.0 - t).powi(2), window);
-                }
 
                 let view_top = vp.window_to_scene(bounds.origin).y - 80.0;
                 let view_bot = vp.window_to_scene(bounds.bottom_left()).y + 80.0;
@@ -4213,20 +3669,9 @@ impl CanvasEditor {
                     }) => Some(hit_ids),
                     _ => None,
                 };
-                let lasso_hits: Option<HashSet<&str>> = match &self.interaction {
-                    Some(DragInteraction::Lasso { captured, .. }) => {
-                        Some(captured.iter().map(String::as_str).collect())
-                    }
-                    _ => None,
-                };
 
                 for el in &self.scene.elements {
-                    if el.is_deleted
-                        || self
-                            .ocr_reveal
-                            .as_ref()
-                            .is_some_and(|reveal| reveal.result_ids.contains(&el.id))
-                    {
+                    if el.is_deleted {
                         continue;
                     }
                     let b = element_bounds(el);
@@ -4234,10 +3679,7 @@ impl CanvasEditor {
                         continue;
                     }
                     let dimmed = erase_hits.is_some_and(|set| set.contains(&el.id));
-                    let lassoed = lasso_hits
-                        .as_ref()
-                        .is_some_and(|ids| ids.contains(el.id.as_str()));
-                    self.paint_element(el, &vp, dimmed, lassoed, window, cx);
+                    self.paint_element(el, &vp, dimmed, window, cx);
                 }
 
                 // Live interaction previews
@@ -4245,14 +3687,13 @@ impl CanvasEditor {
 
                 // Selection box + 8 resize handles
                 if !self.selected_ids.is_empty()
-                    && self.ocr_reveal.is_none()
                     && !matches!(self.interaction, Some(DragInteraction::Marquee { .. }))
                 {
                     self.paint_selection_overlay(&vp, window);
                 }
             });
 
-            // Custom Eraser / Pen Nib / Lasso hover cursor (with Wacom eraser-end auto feedback)
+            // Custom Eraser / Pen Nib hover cursor (with Wacom eraser-end auto feedback)
             if let Some(hp) = self.hover_scene {
                 let win_p = vp.scene_to_window(hp);
                 let tablet = self.hover_tablet;
@@ -4290,51 +3731,9 @@ impl CanvasEditor {
                             border_style: BorderStyle::Solid,
                         });
                     }
-                } else if hover_tool == ToolKind::MagicLasso && self.interaction.is_none() {
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::centered_at(win_p, size(px(7.0), px(7.0))),
-                        corner_radii: Corners::all(px(3.5)),
-                        background: self.colors.red.opacity(0.816).into(),
-                        border_widths: Edges::all(px(1.2)),
-                        border_color: self.colors.paper.into(),
-                        border_style: BorderStyle::Solid,
-                    });
                 }
             }
         });
-    }
-
-    fn paint_ocr_glow(bounds: RectF, vp: &ViewportTransform, intensity: f32, w: &mut Window) {
-        let region = bounds.expand(9.0 / vp.zoom);
-        let glow = Bounds::from_corners(
-            vp.scene_to_window(PointF::new(region.left, region.top)),
-            vp.scene_to_window(PointF::new(region.right, region.bottom)),
-        );
-        if !glow.dilate(px(16.0)).intersects(&vp.stage_bounds) {
-            return;
-        }
-        let corners = Corners::all(px(11.0));
-        w.paint_drop_shadows(
-            glow,
-            corners,
-            &[BoxShadow::new(
-                px(0.0),
-                px(0.0),
-                rgb(0x8e9ae9).opacity(0.28 * intensity).into(),
-            )
-            .blur_radius(px(15.0))],
-        );
-        w.paint_quad(
-            fill(
-                glow,
-                linear_gradient(
-                    125.0,
-                    linear_color_stop(rgb(0x96a6f1).opacity(0.26 * intensity), 0.0),
-                    linear_color_stop(rgb(0xc0adf0).opacity(0.13 * intensity), 1.0),
-                ),
-            )
-            .corner_radii(corners),
-        );
     }
 
     fn paint_paper_pattern(
@@ -4494,7 +3893,6 @@ impl CanvasEditor {
         el: &SheetElement,
         vp: &ViewportTransform,
         dimmed: bool,
-        lassoed: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -4535,14 +3933,6 @@ impl CanvasEditor {
                     .into_iter()
                     .map(|p| vp.scene_to_window(PointF::new(p[0], p[1])))
                     .collect();
-
-                if lassoed {
-                    let mut glow = PathBuilder::stroke(px(5.0 * vp.zoom));
-                    glow.add_polygon(&win_pts, true);
-                    if let Ok(path) = glow.build() {
-                        window.paint_path(path, self.colors.red.opacity(0.227));
-                    }
-                }
 
                 let mut pb = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
                     fill_rule: FillRule::NonZero,
@@ -4777,43 +4167,6 @@ impl CanvasEditor {
                 pb.add_polygon(&win_pts, true);
                 if let Ok(path) = pb.build() {
                     window.paint_path(path, col);
-                }
-            }
-            DragInteraction::Lasso { points, .. } => {
-                if points.len() >= 2 {
-                    let win_pts: Vec<Point<Pixels>> =
-                        points.iter().map(|&p| vp.scene_to_window(p)).collect();
-                    if win_pts.len() >= 3 {
-                        let mut fill_pb =
-                            PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
-                                fill_rule: FillRule::NonZero,
-                            }));
-                        fill_pb.add_polygon(&win_pts, true);
-                        if let Ok(path) = fill_pb.build() {
-                            window.paint_path(path, self.colors.red.opacity(0.078));
-                        }
-                    }
-                    let mut pb = PathBuilder::stroke(px(1.5));
-                    pb.move_to(win_pts[0]);
-                    for &p in &win_pts[1..] {
-                        pb.line_to(p);
-                    }
-                    if win_pts.len() >= 3 {
-                        pb.line_to(win_pts[0]);
-                    }
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, self.colors.red.opacity(0.847));
-                    }
-                    if let Some(&tip) = win_pts.last() {
-                        window.paint_quad(PaintQuad {
-                            bounds: Bounds::centered_at(tip, size(px(8.0), px(8.0))),
-                            corner_radii: Corners::all(px(4.0)),
-                            background: self.colors.red.into(),
-                            border_widths: Edges::all(px(1.5)),
-                            border_color: self.colors.paper.into(),
-                            border_style: BorderStyle::Solid,
-                        });
-                    }
                 }
             }
             DragInteraction::Erase {

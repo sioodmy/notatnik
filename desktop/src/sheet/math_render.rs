@@ -247,7 +247,7 @@ pub fn decode_data_url_to_render_image(
     let (header, bytes) = decode_data_url(data_url)?;
     if header.starts_with("data:image/svg+xml") {
         // Rasterize SVG cards at 3.5x so formulas remain razor-sharp on HiDPI displays
-        // and when scaled up via OCR or canvas zoom.
+        // and when scaled up with canvas zoom.
         return rasterize_svg_to_render_image(&bytes, 3.5);
     }
     let decoded = image::load_from_memory(&bytes).ok()?;
@@ -265,6 +265,10 @@ pub fn decode_data_url_to_render_image(
 
 pub fn python_executable() -> std::ffi::OsString {
     std::env::var_os("NOTATNIK_SHEET_PYTHON").unwrap_or_else(|| {
+        #[cfg(target_os = "macos")]
+        if let Some(python) = macos_resource("python/bin/python3") {
+            return python.into_os_string();
+        }
         if cfg!(windows) {
             "python".into()
         } else {
@@ -273,7 +277,19 @@ pub fn python_executable() -> std::ffi::OsString {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn macos_resource(relative_path: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let contents = exe.parent()?.parent()?;
+    let resource = contents.join("Resources").join(relative_path);
+    resource.is_file().then_some(resource)
+}
+
 pub fn sheet_script_path(name: &str) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Some(script) = macos_resource(&format!("sheet/{name}")) {
+        return Ok(script);
+    }
     if let Ok(exe) = std::env::current_exe() {
         let packaged = exe.with_file_name("sheet").join(name);
         if packaged.is_file() {
@@ -966,22 +982,9 @@ pub fn formula_card_data_url(source: &str, value: &MathEvalResult) -> (String, f
     (data_url, w, h)
 }
 
-pub fn supports_ocr_tex(tex: &str) -> bool {
-    !tex.trim().is_empty() && tex.len() <= 4096 && ratex_parse(&preprocess_tex(tex)).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn typesets_ocr_matrices_and_calculus() {
-        assert!(supports_ocr_tex(
-            r"\left[\begin{array}{cc|c}1 & -2 & 3{,}5 \\ 4 & 0 & 7\end{array}\right]"
-        ));
-        assert!(supports_ocr_tex(r"\frac{\partial f}{\partial x}(10,3)=8"));
-        assert!(!supports_ocr_tex(""));
-    }
 
     #[test]
     fn renders_ratex_math_cards_and_plot_to_render_image() {

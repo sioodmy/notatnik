@@ -28,28 +28,16 @@ async function startMath() {
   await runtime.loadPackage(['sympy'], { checkIntegrity: true });
 
   runtime.FS.mkdir('/canvas');
-  runtime.FS.mkdir('/canvas/ocr_data');
-  for (const [file, text] of Object.entries(canvasMathSource)) {
-    if (file.endsWith('.py')) runtime.FS.writeFile('/canvas/' + file, text, { encoding: 'utf8' });
-    else runtime.FS.writeFile('/canvas/' + file, Uint8Array.from(atob(text), value => value.charCodeAt(0)));
-  }
+  runtime.FS.writeFile('/canvas/math_engine.py', canvasMathSource, { encoding: 'utf8' });
   runtime.runPython(`
 import sys
 import json
 sys.path.insert(0, "/canvas")
 from math_engine import calculate_scoped
-from latex_to_math import classify_and_parse
-from polish_ocr import correct_polish
 
 def run_canvas(source):
     request = json.loads(source)
-    mode = request.get("mode")
-    if mode == "polish":
-        result = correct_polish(request["text"])
-    elif mode == "ocr":
-        result = classify_and_parse(request["text"], request["formula"], existing_formulas=request.get("definitions", []))
-    else:
-        result = calculate_scoped(request["groups"])
+    result = calculate_scoped(request["groups"])
     return json.dumps(result, ensure_ascii=False)
 `);
   for (const key of Object.keys(canvasMathAssets)) delete canvasMathAssets[key];

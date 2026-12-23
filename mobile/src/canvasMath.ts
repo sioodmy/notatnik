@@ -14,11 +14,6 @@ type MathValue = {
   polarLatex?: string; isDefinition?: boolean; plot?: Plot; error?: string;
 };
 type FormulaGroup = { id: string; formula: string }[];
-export type OCRItem = {
-  kind: 'text' | 'math' | 'latex' | 'unit_suffix';
-  text?: string; formula?: string; sourceLatex?: string; suffix?: string;
-};
-
 async function mathCall<T>(request: Record<string, unknown>): Promise<T> {
   return JSON.parse(await canvasNative().canvasMath(JSON.stringify(request))) as T;
 }
@@ -48,23 +43,6 @@ export function formulaGroups(scene: Scene): FormulaGroup[] {
     groups.set(scope, group);
   }
   return [...groups.values()];
-}
-
-export function formulaContext(scene: Scene, y: number) {
-  const boundaries = scopeBoundaries(scene);
-  const scope = markerScope(boundaries, y);
-  return visible(scene).filter(item => item.y <= y + 8 && markerScope(boundaries, item.y) === scope)
-    .sort((a, b) => a.y - b.y || a.x - b.x)
-    .filter(item => !!item.customData?.formula?.trim());
-}
-
-export async function classifyOCR(text: string, formula: string, definitions: string[]) {
-  const result = await mathCall<{ items: OCRItem[] }>({ mode: 'ocr', text, formula, definitions });
-  return result.items;
-}
-
-export function correctOCRText(text: string) {
-  return mathCall<string>({ mode: 'polish', text });
 }
 
 export async function resolveFormulas(groups: FormulaGroup[]) {

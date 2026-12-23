@@ -39,8 +39,8 @@ pub enum StylusAction {
     Erase,
     Pan,
     Pen,
+    #[serde(alias = "lasso")]
     Select,
-    Lasso,
 }
 
 impl StylusAction {
@@ -52,7 +52,6 @@ impl StylusAction {
             Self::Pan => Some(ToolKind::Hand),
             Self::Pen => Some(ToolKind::Pen),
             Self::Select => Some(ToolKind::Select),
-            Self::Lasso => Some(ToolKind::MagicLasso),
         }
     }
 }

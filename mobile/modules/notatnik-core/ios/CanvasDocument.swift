@@ -100,7 +100,7 @@ struct CanvasElement {
     return source.applying(tr)
   }
 
-  func draw(_ ctx: CGContext, image: UIImage?, monochrome: Bool) {
+  func draw(_ ctx: CGContext, image: UIImage?) {
     ctx.saveGState()
     defer { ctx.restoreGState() }
     if abs(angle) > 0.0001 {
@@ -108,9 +108,9 @@ struct CanvasElement {
       ctx.rotate(by: angle)
       ctx.translateBy(x: -pivot.x, y: -pivot.y)
     }
-    ctx.setAlpha(monochrome ? 1 : opacity)
-    ctx.setStrokeColor((monochrome ? UIColor.black : color).cgColor)
-    ctx.setFillColor((monochrome ? UIColor.black : color).cgColor)
+    ctx.setAlpha(opacity)
+    ctx.setStrokeColor(color.cgColor)
+    ctx.setFillColor(color.cgColor)
     ctx.setLineWidth(width)
     ctx.setLineCap(.round)
     ctx.setLineJoin(.round)
@@ -321,24 +321,20 @@ final class CanvasDocument {
     }
   }
 
-  func draw(_ ctx: CGContext, region: CGRect, only: Set<String>? = nil, decorations: Bool = false) {
+  func draw(_ ctx: CGContext, region: CGRect, decorations: Bool = false) {
     ctx.saveGState()
     defer { ctx.restoreGState() }
     ctx.clip(to: region)
-    if only == nil {
-      let paperRegion = region.intersection(CGRect(x: 0, y: 0, width: Self.width, height: max(1, region.maxY)))
-      guard !paperRegion.isEmpty else { return }
-      ctx.clip(to: paperRegion)
-      ctx.setFillColor(Self.paper.cgColor)
-      ctx.fill(paperRegion)
-      paperPattern(ctx, in: paperRegion)
-    } else {
-      ctx.setFillColor(UIColor.white.cgColor)
-      ctx.fill(region)
-    }
 
-    for element in elements where element.bounds.intersects(region) && (only?.contains(element.id) ?? true) {
-      element.draw(ctx, image: assets.image(element.json["fileId"] as? String), monochrome: only != nil)
+    let paperRegion = region.intersection(CGRect(x: 0, y: 0, width: Self.width, height: max(1, region.maxY)))
+    guard !paperRegion.isEmpty else { return }
+    ctx.clip(to: paperRegion)
+    ctx.setFillColor(Self.paper.cgColor)
+    ctx.fill(paperRegion)
+    paperPattern(ctx, in: paperRegion)
+
+    for element in elements where element.bounds.intersects(region) {
+      element.draw(ctx, image: assets.image(element.json["fileId"] as? String))
     }
 
     if decorations {
@@ -363,13 +359,13 @@ final class CanvasDocument {
     }
   }
 
-  func raster(_ rect: CGRect, scale: CGFloat, only: Set<String>? = nil) -> UIImage {
+  func raster(_ rect: CGRect, scale: CGFloat) -> UIImage {
     let format = UIGraphicsImageRendererFormat()
     format.opaque = true
     format.scale = scale
     return UIGraphicsImageRenderer(size: rect.size, format: format).image {
       $0.cgContext.translateBy(x: -rect.minX, y: -rect.minY)
-      draw($0.cgContext, region: rect, only: only)
+      draw($0.cgContext, region: rect)
     }
   }
 
@@ -388,14 +384,12 @@ final class CanvasDocument {
 }
 
 enum CanvasError: LocalizedError {
-  case invalidScene, storage, noInk, unavailable, invalidFile
+  case invalidScene, storage, invalidFile
 
   var errorDescription: String? {
     switch self {
     case .invalidScene: return "Invalid canvas scene."
     case .storage: return "Canvas storage limit reached."
-    case .noInk: return "No handwriting selected."
-    case .unavailable: return "GLM-OCR needs a physical iPad with Metal support."
     case .invalidFile: return "The image or PDF could not be opened."
     }
   }

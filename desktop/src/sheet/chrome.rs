@@ -1302,101 +1302,7 @@ impl CanvasEditor {
             out.push(card.into_any_element());
         }
 
-        // 5. Active OCR scan pill / Transient OCR toast
-        if let Some(scan) = &self.active_scan {
-            let job_id = scan.job_id.clone();
-            let detail = if !self.ocr_state.detail.is_empty() && self.ocr_state.status != "ready" {
-                if self.ocr_state.status == "loading" && self.ocr_state.progress > 0 {
-                    format!("{} ({}%)", self.ocr_state.detail, self.ocr_state.progress)
-                } else {
-                    self.ocr_state.detail.clone()
-                }
-            } else {
-                "Rozpoznawanie pisma…".into()
-            };
-            let pill = div()
-                .absolute()
-                .bottom(if self.read_only { px(18.) } else { px(70.) })
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    h_row()
-                        .id("ocr-scan-pill")
-                        .occlude()
-                        .px(px(12.))
-                        .py(px(6.))
-                        .gap(px(8.))
-                        .rounded(px(999.))
-                        .bg(c.paper)
-                        .border_1()
-                        .border_color(c.line)
-                        .text_color(c.ink)
-                        .shadow_md()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(ic(I::WandSparkles, 14.).text_color(c.red))
-                        .child(div().text_size(px(12.)).child(detail))
-                        .child(
-                            div()
-                                .id("ocr-cancel-btn")
-                                .cursor_pointer()
-                                .text_color(c.dim)
-                                .hover(|b| b.text_color(c.ink))
-                                .child(ic(I::X, 13.))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    cx.stop_propagation();
-                                    s.ocr.cancel(&job_id);
-                                    s.active_scan = None;
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            out.push(pill.into_any_element());
-        } else if let Some(toast) = &self.ocr_toast {
-            let toast_el = div()
-                .absolute()
-                .bottom(if self.read_only { px(18.) } else { px(70.) })
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    h_row()
-                        .id("ocr-toast-pill")
-                        .occlude()
-                        .max_w(px(360.))
-                        .px(px(12.))
-                        .py(px(6.))
-                        .gap(px(8.))
-                        .rounded(px(999.))
-                        .bg(if toast.is_error { c.wash } else { c.paper })
-                        .border_1()
-                        .border_color(if toast.is_error { c.line } else { c.line })
-                        .text_color(if toast.is_error { c.red } else { c.ink })
-                        .shadow_md()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .flex_none()
-                                .child(toast.label.clone()),
-                        )
-                        .when(!toast.summary.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(c.dim)
-                                    .truncate()
-                                    .child(toast.summary.clone()),
-                            )
-                        }),
-                );
-            out.push(toast_el.into_any_element());
-        }
-
-        // 6. Floating Bottom Dock Popover (when open) + Icon-only Dock
+        // 5. Floating Bottom Dock Popover (when open) + Icon-only Dock
         if !self.read_only {
             if let Some(menu) = self.dock_menu {
                 out.push(self.render_dock_popover(menu, cx).into_any_element());
@@ -1420,16 +1326,6 @@ impl CanvasEditor {
             ShapeKind::Arrow => I::ArrowUpRight,
             ShapeKind::Line => I::Minus,
         };
-        let ocr_dot_col = if self.active_scan.is_some() || self.ocr_state.status == "loading" {
-            Some(rgb(0xb4bff5))
-        } else if self.ocr_state.status == "ready" {
-            Some(rgb(0x356e4d))
-        } else if self.ocr_state.status == "error" {
-            Some(c.red)
-        } else {
-            None
-        };
-
         let dock = h_row()
             .id("sheet-floating-dock")
             .occlude()
@@ -1514,35 +1410,6 @@ impl CanvasEditor {
                     "Pióro",
                     Some("P"),
                     Some("Kliknij ponownie, aby zmienić stalówkę, kolor i grubość".into()),
-                )),
-            )
-            .child(
-                icon_btn(
-                    cx,
-                    "dock-magic-lasso",
-                    ic(I::WandSparkles, 16.),
-                    self.tool == ToolKind::MagicLasso,
-                    false,
-                    36.,
-                    34.,
-                    |s, w, cx| s.select_tool(ToolKind::MagicLasso, w, cx),
-                )
-                .when_some(ocr_dot_col, |el, col| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top(px(5.))
-                            .right(px(5.))
-                            .w(px(5.))
-                            .h(px(5.))
-                            .rounded_full()
-                            .bg(col),
-                    )
-                })
-                .tooltip(sheet_tooltip(
-                    "Magiczne lasso OCR",
-                    Some("K"),
-                    Some("Zakreśl odręczny tekst lub obliczenie, aby zamienić je na wynik".into()),
                 )),
             )
             .child(
@@ -1719,7 +1586,6 @@ impl CanvasEditor {
                     (StylusAction::Pan, "Przesuwanie kartki"),
                     (StylusAction::Pen, "Pióro"),
                     (StylusAction::Select, "Zaznaczanie i ruch"),
-                    (StylusAction::Lasso, "Magiczne lasso"),
                     (StylusAction::None, "Bez skrótu"),
                 ];
                 let mut columns = h_row().items_start().gap(px(8.));

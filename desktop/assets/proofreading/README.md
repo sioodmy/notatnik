@@ -7,10 +7,10 @@
   [licencja](plWordNet-LICENSE.txt)).
 - Ranking i autokorekta używają liczby wystąpień form z KWJP100
   (Instytut Podstaw Informatyki PAN, CC BY 4.0).
-  [Źródło i atrybucja](../../sheet/ocr_data/README.md).
+  [Źródłowa lista KWJP100](https://github.com/ipipan/kwjp100-varia/blob/a235dcf9fae6c87f854faafe76d32f2e66f3f690/freqlists/kwjp100-slowa-orth_lc-all.csv.gz) · [Korpus](https://kwjp.pl/overview).
 
 Tabele zawierają wybrane jednowyrazowe hasła oraz ich formy. Generuje je
-`python3 desktop/scripts/proofreading-data.py SGJP.tsv.gz Słowosieć.xml.gz desktop/sheet/ocr_data/kwjp-words.tsv.gz`.
+`python3 desktop/scripts/proofreading-data.py SGJP.tsv.gz Słowosieć.xml.gz desktop/assets/proofreading/kwjp-words.tsv.gz`.
 
 Katalog `context-gru` zawiera wytrenowane wagi ContextGRU-LM,
 słownik kandydatów i filtr poprawnych form. Model pochodzi z treningu

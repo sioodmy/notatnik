@@ -4,7 +4,7 @@
 use super::markers::Marker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
 pub const SHEET_WIDTH: f32 = 794.0;
@@ -124,7 +124,6 @@ pub enum ToolKind {
     Select,
     Hand,
     Pen,
-    MagicLasso,
     Eraser,
     Shape(ShapeKind),
     Text,
@@ -844,97 +843,6 @@ pub fn point_in_polygon(pt: PointF, poly: &[PointF]) -> bool {
     inside
 }
 
-/// Capture non-deleted, non-highlighter handwriting strokes enclosed by the Magic Pencil lasso.
-/// Also includes tiny nearby accents/dots (Polish diacritics, `i` dots, decimal points) attached
-/// to captured strokes.
-pub fn lasso_capture_strokes(elements: &[SheetElement], lasso_pts: &[PointF]) -> Vec<String> {
-    if lasso_pts.len() < 3 {
-        return Vec::new();
-    }
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for p in lasso_pts {
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
-    let lasso_box = RectF {
-        left: min_x,
-        top: min_y,
-        right: max_x,
-        bottom: max_y,
-    };
-    if lasso_box.width().hypot(lasso_box.height()) < 12.0 {
-        return Vec::new();
-    }
-
-    let mut captured: Vec<String> = Vec::new();
-    let mut captured_set: HashSet<String> = HashSet::new();
-    let mut captured_bounds: Option<RectF> = None;
-
-    for el in elements {
-        if el.is_deleted || el.locked || el.kind != "freedraw" || el.is_highlighter() {
-            continue;
-        }
-        let b = element_bounds(el);
-        if !b.intersects(lasso_box) {
-            continue;
-        }
-        let count = el.points.len();
-        if count == 0 {
-            continue;
-        }
-        let centroid_inside = point_in_polygon(PointF::new(b.cx(), b.cy()), lasso_pts);
-        let mut inside = 0;
-        let mut enough_points = || {
-            scene_points(el).any(|point| {
-                if point_in_polygon(point, lasso_pts) {
-                    inside += 1;
-                }
-                inside as f32 / count as f32 >= 0.35
-            })
-        };
-        if centroid_inside || enough_points() {
-            captured.push(el.id.clone());
-            captured_set.insert(el.id.clone());
-            captured_bounds = Some(match captured_bounds {
-                Some(acc) => acc.union(b),
-                None => b,
-            });
-        }
-    }
-
-    // Second pass: capture tiny diacritic dots / punctuation within 16px of captured text bounds.
-    if let Some(group_box) = captured_bounds {
-        let search_box = group_box.expand(16.0);
-        for el in elements {
-            if el.is_deleted
-                || el.locked
-                || el.kind != "freedraw"
-                || el.is_highlighter()
-                || captured_set.contains(&el.id)
-            {
-                continue;
-            }
-            let b = element_bounds(el);
-            if b.width() <= 14.0 && b.height() <= 14.0 && b.intersects(search_box) {
-                captured.push(el.id.clone());
-                captured_set.insert(el.id.clone());
-            }
-        }
-    }
-
-    // Preserve z-order
-    elements
-        .iter()
-        .filter(|el| captured_set.contains(&el.id))
-        .map(|el| el.id.clone())
-        .collect()
-}
-
 pub fn resize_element(el: &mut SheetElement, old_group: RectF, new_group: RectF) {
     let old_w = old_group.width().max(1.0);
     let old_h = old_group.height().max(1.0);
@@ -1013,27 +921,6 @@ mod tests {
         assert_eq!(out["version"], 1);
         assert!(out["elements"].is_array());
         assert!(out["files"].is_object());
-    }
-
-    #[test]
-    fn lasso_captures_enclosed_strokes_and_ignores_highlighters() {
-        let mut s1 = SheetElement::base("freedraw", 100.0, 100.0);
-        s1.points = vec![[0.0, 0.0], [20.0, 12.0], [35.0, 5.0]];
-        let mut s2 = SheetElement::base("freedraw", 400.0, 400.0);
-        s2.points = vec![[0.0, 0.0], [18.0, 12.0]];
-        let mut hl = SheetElement::base("freedraw", 105.0, 105.0);
-        hl.points = vec![[0.0, 0.0], [30.0, 0.0]];
-        hl.stroke_width = 9.0;
-        hl.opacity = 36.0;
-
-        let lasso = vec![
-            PointF::new(80.0, 80.0),
-            PointF::new(160.0, 80.0),
-            PointF::new(160.0, 140.0),
-            PointF::new(80.0, 140.0),
-        ];
-        let captured = lasso_capture_strokes(&[s1.clone(), s2, hl], &lasso);
-        assert_eq!(captured, vec![s1.id]);
     }
 
     #[test]

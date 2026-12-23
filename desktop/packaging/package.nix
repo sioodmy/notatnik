@@ -16,7 +16,6 @@
   vulkan-loader,
   libGL,
   python3,
-  llama-cpp,
   sherpa-onnx,
   ffmpeg-headless,
   glslang,
@@ -71,18 +70,16 @@ rustPlatform.buildRustPackage {
   ];
 
   postInstall = ''
-    install -d "$out/libexec/sputnik/sheet/ocr_data"
+    install -d "$out/libexec/sputnik/sheet"
     mv "$out/bin/sputnik-desktop" "$out/bin/sputnik-sync" "$out/libexec/sputnik/"
-    install -m644 desktop/sheet/{math_engine,latex_to_math,ocr_engine,ocr_mlx_server,ocr_runtime,ocr_worker,polish_ocr}.py \
+    install -m644 desktop/sheet/math_engine.py \
       desktop/sheet/requirements.txt "$out/libexec/sputnik/sheet/"
-    cp -r desktop/sheet/ocr_data/. "$out/libexec/sputnik/sheet/ocr_data/"
-    install -m644 desktop/assets/proofreading/context-gru/valid-forms.gz "$out/libexec/sputnik/sheet/ocr_data/"
 
     install -Dm644 assets/icon.svg "$out/share/icons/hicolor/scalable/apps/sputnik-desktop.svg"
     install -d "$out/share/licenses/sputnik/proofreading"
     install -m644 desktop/assets/fonts/*-LICENSE.txt "$out/share/licenses/sputnik/"
     install -m644 desktop/assets/proofreading/*-LICENSE.txt "$out/share/licenses/sputnik/proofreading/"
-    install -m644 desktop/sheet/ocr_data/README.md "$out/share/licenses/sputnik/proofreading/KWJP-README.md"
+    install -m644 desktop/assets/proofreading/README.md "$out/share/licenses/sputnik/proofreading/"
 
     makeWrapper "$out/libexec/sputnik/sputnik-desktop" "$out/bin/sputnik-desktop" \
       --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibraries}" \
@@ -90,7 +87,6 @@ rustPlatform.buildRustPackage {
         lib.makeBinPath (
           [
             python
-            llama-cpp
             sherpa-onnx
           ]
           ++ lib.optionals stdenv.hostPlatform.isAarch64 [

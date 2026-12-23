@@ -32,7 +32,7 @@
       ["expo-camera", { "cameraPermission": "Zeskanuj kod QR zaproszenia do notatnika.", "recordAudioAndroid": false }],
       ["expo-audio", { "microphonePermission": "Nagraj wiadomość głosową w notatce.", "enableBackgroundRecording": false, "enableBackgroundPlayback": false }],
       "./plugins/withWhisper",
-      "./plugins/withCanvasMLX"
+      "./plugins/withCanvasMath"
     ]
   }
 }

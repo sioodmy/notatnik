@@ -1,4 +1,4 @@
-//! Native Rust page JPEG rasterizer (`pack_sheet`) and high-contrast OCR crop rasterizer.
+//! Native Rust page JPEG rasterizer (`pack_sheet`).
 
 use super::ink::build_ink_outline;
 use super::math_render::{escape_xml, shared_fontdb};
@@ -10,12 +10,11 @@ use crate::store;
 use anyhow::{Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{Image, ImageFormat};
-use image::{ImageEncoder as _, RgbImage, codecs::jpeg::JpegEncoder, codecs::png::PngEncoder};
+use image::{RgbImage, codecs::jpeg::JpegEncoder};
 use resvg::tiny_skia;
 use resvg::usvg;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
 use std::sync::Arc;
 
 fn make_paint(hex: &str, opacity_pct: f32) -> Option<tiny_skia::Paint<'static>> {
@@ -551,53 +550,6 @@ pub fn pack_sheet(
     Ok((attachments, preview))
 }
 
-/// Rasterize only the lasso-captured handwriting strokes into a crisp high-contrast white-bg PNG
-/// (base64) suitable for GLM-OCR.
-pub fn rasterize_strokes_for_ocr(strokes: &[&SheetElement]) -> Option<String> {
-    if strokes.is_empty() {
-        return None;
-    }
-    let mut bounds: Option<RectF> = None;
-    for el in strokes {
-        let b = element_bounds(el);
-        bounds = Some(match bounds {
-            Some(acc) => acc.union(b),
-            None => b,
-        });
-    }
-    let b = bounds?;
-    let w = b.width().max(8.0);
-    let h = b.height().max(8.0);
-    // Upscale tiny lines so GLM-OCR sees sharp strokes (at least ~56px height)
-    let scale = (64.0 / h).clamp(1.6, 3.0).min(1400.0 / w);
-    let pad = 16.0f32;
-    let out_w = ((w + pad * 2.0) * scale).ceil().clamp(32.0, 1600.0) as u32;
-    let out_h = ((h + pad * 2.0) * scale).ceil().clamp(32.0, 1600.0) as u32;
-
-    let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h)?;
-    pixmap.fill(tiny_skia::Color::WHITE);
-    let empty_files = HashMap::new();
-    for el in strokes {
-        draw_element_to_pixmap(
-            &mut pixmap,
-            el,
-            &empty_files,
-            b.left - pad,
-            b.top - pad,
-            scale,
-            Some("#161413"),
-        );
-    }
-    let mut rgba = pixmap.take();
-    // tiny_skia already filled opaque white with dark opaque ink, so alpha == 255 everywhere
-    let img = image::RgbaImage::from_raw(out_w, out_h, std::mem::take(&mut rgba))?;
-    let mut png = Vec::new();
-    PngEncoder::new(Cursor::new(&mut png))
-        .write_image(img.as_raw(), out_w, out_h, image::ExtendedColorType::Rgba8)
-        .ok()?;
-    Some(STANDARD.encode(png))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,13 +608,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ocr_crop_produces_valid_png_base64() {
-        let mut s = SheetElement::base("freedraw", 20.0, 20.0);
-        s.points = vec![[0.0, 0.0], [25.0, 18.0]];
-        s.pressures = vec![0.5, 0.6];
-        let b64 = rasterize_strokes_for_ocr(&[&s]).unwrap();
-        let raw = STANDARD.decode(b64).unwrap();
-        assert!(raw.starts_with(b"\x89PNG"));
-    }
 }

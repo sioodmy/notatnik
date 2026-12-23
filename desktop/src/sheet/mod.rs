@@ -1,5 +1,5 @@
 //! Native Rust/GPUI sheet ("Kartka") editor module, integration bridge,
-//! backward-compatible v1 scene + JPEG packaging, marker TOC, PDF drawer, and Magic Lasso OCR.
+//! backward-compatible v1 scene + JPEG packaging, marker TOC and PDF drawer.
 
 pub mod canvas_view;
 pub mod chrome;
@@ -8,7 +8,6 @@ pub mod ink;
 pub mod markers;
 pub mod math_render;
 pub mod model;
-pub mod ocr;
 pub mod pdf_drawer;
 pub mod tablet;
 mod wolfram;

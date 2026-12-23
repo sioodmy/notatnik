@@ -2,7 +2,7 @@
 
 # Sputnik
 
-Lokalna aplikacja do notatek na Linux i Windows (Rust/GPUI) oraz iOS i Android
+Lokalna aplikacja do notatek na Linux, Windows i macOS (Rust/GPUI) oraz iOS i Android
 (React Native). Notatniki można udostępniać bezpośrednio w domowej sieci lub
 przez Tailscale. Każde urządzenie ma własną kopię i działa również offline.
 
@@ -19,6 +19,10 @@ nix develop               # Środowisko do pracy nad desktopem
 Na Windows uruchom `sputnik-desktop-setup.exe` z wydania desktopowego.
 Instalator dodaje skrót w menu Start i uruchamia synchronizację w tle
 od razu oraz przy każdym logowaniu.
+
+Na macOS 15 lub nowszym otwórz `Sputnik-macos-arm64.dmg` (Apple Silicon)
+albo `Sputnik-macos-x86_64.dmg` (Intel) z wydania desktopowego i przeciągnij
+Sputnika do folderu Aplikacje.
 
 Wymagania dla pozostałych dystrybucji i Windows oraz skróty klawiaturowe
 opisuje [instrukcja desktopowa](desktop/README.md). Telefon wymaga kompilacji

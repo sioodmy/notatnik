@@ -49,25 +49,20 @@ module.exports = async function buildCanvasMathAssets(destination) {
   await Promise.all([fs.mkdir(destination, { recursive: true }), fs.mkdir(cache, { recursive: true })]);
   const lock = JSON.parse(await fs.readFile(path.join(pyodide, 'pyodide-lock.json'), 'utf8'));
   const wasmFiles = ['pyodide.asm.wasm', 'python_stdlib.zip'];
-  const sources = ['math_engine.py', 'latex_to_math.py', 'polish_ocr.py', 'ocr_data/kwjp-words.tsv.gz'];
-
   const binaries = Object.fromEntries(await Promise.all(wasmFiles.map(async file =>
     [file, (await fs.readFile(path.join(pyodide, file))).toString('base64')])));
-  const python = Object.fromEntries(await Promise.all(sources.map(async file =>
-    [file, (await fs.readFile(path.join(desktop, file))).toString(file.endsWith('.py') ? 'utf8' : 'base64')])));
   const packages = Object.fromEntries(await Promise.all(Object.entries(wheels).map(async ([name, wheel]) => {
     binaries[wheel.name] = (await cachedWheel(cache, wheel)).toString('base64');
     return [name, { ...lock.packages[name], file_name: wheel.name, version: wheel.version, sha256: wheel.sha256 }];
   })));
 
   const payload = `const canvasMathAssets = ${JSON.stringify(binaries)};\n`
-    + `const canvasMathSource = ${JSON.stringify(python)};\n`
+    + `const canvasMathSource = ${JSON.stringify(await fs.readFile(path.join(desktop, 'math_engine.py'), 'utf8'))};\n`
     + `const canvasMathLock = ${JSON.stringify({ ...lock, packages })};\n`;
   await Promise.all([
     fs.writeFile(path.join(destination, 'payload.js'), payload),
     ...['pyodide.js', 'pyodide.asm.js'].map(file => fs.copyFile(path.join(pyodide, file), path.join(destination, file))),
     ...['CanvasMath.html', 'CanvasMath.js'].map(file =>
       fs.copyFile(path.join(__dirname, 'ios', file), path.join(destination, file))),
-    fs.copyFile(path.join(desktop, 'ocr_data', 'README.md'), path.join(destination, 'Dictionary-attribution.md')),
   ]);
 };

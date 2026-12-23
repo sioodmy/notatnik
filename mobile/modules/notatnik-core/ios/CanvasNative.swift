@@ -1,14 +1,6 @@
 import Foundation
 import UIKit
 
-public enum CanvasOCRRuntime {
-  public typealias Progress = @Sendable (String, Double) -> Void
-  public typealias Recognize = @Sendable (Data, String, URL, @escaping Progress) async throws -> String
-  // The host application supplies the MLX implementation. This pod also builds for
-  // Expo's simulator and does not import the Metal package into CocoaPods.
-  public static var recognize: Recognize?
-}
-
 enum CanvasNative {
   static func previews(_ scene: String, budget: Int) throws -> [[String: Any]] {
     let document = try CanvasDocument(scene)
@@ -51,25 +43,6 @@ enum CanvasNative {
       }
     }
     return data.base64EncodedString()
-  }
-
-  static func handwriting(_ scene: String, ids: [String]) throws -> Data {
-    let document = try CanvasDocument(scene)
-    let selected = Set(ids)
-    let strokes = document.elements.filter { selected.contains($0.id) && $0.type == "freedraw" }
-    guard !strokes.isEmpty else { throw CanvasError.noInk }
-    var rect = strokes.reduce(CGRect.null) { $0.union($1.bounds) }
-    rect = rect.insetBy(dx: -8, dy: -8).integral
-    guard rect.width > 0, rect.height > 0,
-          rect.width.isFinite, rect.height.isFinite else { throw CanvasError.noInk }
-    // Preserve enough pixels for small handwriting while bounding the number of
-    // image tokens and the aspect ratio accepted by the GLM vision processor.
-    if rect.width > 16 * rect.height { rect = rect.insetBy(dx: 0, dy: (rect.height - rect.width / 16) / 2) }
-    if rect.height > 16 * rect.width { rect = rect.insetBy(dx: (rect.width - rect.height / 16) / 2, dy: 0) }
-    let scale = min(3, 1344 / max(rect.width, rect.height))
-    guard let png = document.raster(rect, scale: scale, only: Set(strokes.map(\.id))).pngData()
-    else { throw CanvasError.noInk }
-    return png
   }
 
   static func cropImage(_ data: String, _ region: [Double]) throws -> [String: Any] {

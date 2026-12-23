@@ -6,10 +6,10 @@ import { launchImageLibraryAsync } from 'expo-image-picker';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { CanvasPdf, type CanvasImage } from './CanvasPdf';
-import { classifyOCR, correctOCRText, formulaCard, formulaContext, formulaGroups, updateFormulaCards, type OCRItem } from './canvasMath';
+import { formulaCard, formulaGroups, updateFormulaCards } from './canvasMath';
 import { canvasNative, getCanvasView } from './canvasNative';
 import {
-  bounds, contains, enclosed, erase, hit, pageHeight, pointBounds, resizeByHandle, resizeElement, sceneMime,
+  bounds, contains, erase, hit, pageHeight, pointBounds, resizeByHandle, resizeElement, sceneMime,
   sceneForSave, sheetWidth, strokeGeometry, union, visible,
   type Element, type Marker, type Nib, type Paper, type Point, type Sample, type Scene, type Shape, type Tool,
 } from './canvasScene';
@@ -20,8 +20,8 @@ import { Action, Button, Field, Layer, Row, Sheet, Txt, styles, useBack, useUI }
 export { editableScene } from './canvasScene';
 
 type Icon = Parameters<typeof Action>[0]['icon'];
-type Panel = 'brush' | 'paper' | 'markers' | 'insert' | 'ocr' | 'selection';
-type Entry = { type: 'text' | 'formula' | 'pin'; point: Point; id?: string; ids?: string[]; latex?: boolean };
+type Panel = 'brush' | 'paper' | 'markers' | 'insert' | 'selection';
+type Entry = { type: 'text' | 'formula' | 'pin'; point: Point; id?: string; latex?: boolean };
 type StrokeStyle = NonNullable<Element['strokeStyle']>;
 const colors = ['#262423', '#4b5e82', '#246bba', '#16764f', '#b03a4a', '#b96529', '#8a52a3', '#e7bf43'];
 const shapes: Shape[] = ['rectangle', 'ellipse', 'diamond', 'line', 'arrow'];
@@ -85,7 +85,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
   const [palette, setPalette] = useState<Point>();
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [panel, setPanel] = useState<Panel>();
-  const [review, setReview] = useState<{ items: OCRItem[]; ids: string[]; point: Point }>();
   const [entry, setEntry] = useState<Entry>();
   const [draft, setDraft] = useState('');
   const [font, setFont] = useState(2);
@@ -93,8 +92,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
   const [markerQuery, setMarkerQuery] = useState('');
   const [pdf, setPdf] = useState<string>();
   const [working, setWorking] = useState<string>();
-  const [ocrRunning, setOCRRunning] = useState(false);
-  const cancelOCR = useRef(false);
   const busy = useRef(false);
   const lastPoint = useRef<Point>([48, 62]);
   const clipboard = useRef<{ scene: Scene; ids: string[] } | undefined>(undefined);
@@ -106,17 +103,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
   const mathKey = JSON.stringify(formulaGroups(value));
   const previousMathKey = useRef(mathKey);
   const changed = value !== scene || title !== (media?.title || 'Canvas');
-
-  useEffect(() => {
-    const subscription = canvasNative().addListener('onCanvasOCRProgress', ({ phase, fraction }) => {
-      if (!busy.current || cancelOCR.current) return;
-      if (phase === 'checking') setWorking(t('Sprawdzanie plików GLM-OCR…', 'Verifying GLM-OCR files…'));
-      else if (phase === 'loading') setWorking(t('Ładowanie GLM-OCR w MLX…', 'Loading GLM-OCR in MLX…'));
-      else if (phase === 'recognizing') setWorking(t('Rozpoznawanie pisma…', 'Recognizing handwriting…'));
-      else setWorking(t('Pobieranie GLM-OCR', 'Downloading GLM-OCR') + ` · ${Math.round(fraction * 100)}%`);
-    });
-    return () => subscription.remove();
-  }, [t]);
 
   useEffect(() => {
     if (previousMathKey.current === mathKey) return;
@@ -172,7 +158,7 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
   const selectTool = (next: Tool) => {
     if (tool !== next) previousTool.current = tool;
     setTool(next);
-    if (next !== 'select' && next !== 'lasso') setSelection([]);
+    if (next !== 'select') setSelection([]);
   };
   const select = (items: string[]) => { selectTool('select'); setSelection(items); };
   const jump = (y?: number) => setNavigation(n => ({ key: n.key + 1, ...(y === undefined ? {} : { y }) }));
@@ -193,11 +179,9 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
     try {
       await fn();
     } catch (error) {
-      if (!cancelOCR.current) Alert.alert(label, error instanceof Error ? error.message : String(error));
+      Alert.alert(label, error instanceof Error ? error.message : String(error));
     } finally {
       busy.current = false;
-      cancelOCR.current = false;
-      setOCRRunning(false);
       setWorking(undefined);
     }
   };
@@ -264,11 +248,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
     } else if (gesture === 'eraser') {
       const elements = erase(s.elements, path, eraserRadius, precision, id);
       if (elements.length !== s.elements.length || elements.some((item, index) => item !== s.elements[index])) change({ ...s, elements });
-    } else if (gesture === 'lasso') {
-      const found = path.length > 2 ? visible(s).filter(item => item.type === 'freedraw' &&
-        !item.locked && enclosed(item, path)).map(item => item.id) : [];
-      setSelection(found);
-      if (found.length) setPanel('ocr');
     } else if (gesture === 'select') {
       const items = visible(s);
       const selected = items.filter(item => selection.includes(item.id) && !item.locked);
@@ -338,8 +317,7 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
           const size = target?.fontSize ?? 21;
           item = { ...base, type: 'text', text: source, fontSize: size, fontFamily: font, ...textSize(source, size, base.x) };
         }
-        const removed = new Set(entry.ids ?? []);
-        const elements = withoutIds(s.elements, removed);
+        const elements = s.elements;
         const next = { ...s, files, elements: target ? elements.map(el => el.id === item.id ? item : el) : [...elements, item] };
         change(entry.type === 'formula' && !entry.latex ? await updateFormulaCards(next) : next);
         select([item.id]);
@@ -393,100 +371,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
     void run(t('Tworzenie PDF…', 'Creating PDF…'), async () =>
       sharePdf(title, { mime: 'application/pdf', data: await canvasNative().canvasPDF(JSON.stringify(latest.current)) }));
   };
-  const recognize = (mode: 'formula' | 'text' | 'auto') => {
-    const s = latest.current;
-    const strokes = visible(s).filter(item => selection.includes(item.id) && item.type === 'freedraw');
-    if (!strokes.length || busy.current) return;
-    setPanel(undefined);
-    cancelOCR.current = false;
-    setOCRRunning(true);
-    const region = union(strokes);
-    void run('GLM-OCR', async () => {
-      const ids = strokes.map(item => item.id);
-      const point: Point = [Math.max(0, region.x), Math.max(0, region.y)];
-      const raw = JSON.stringify({ ...s, elements: strokes, files: {} });
-      if (mode === 'text') {
-        const result = await canvasNative().recognizeCanvas(raw, ids, 'text');
-        if (cancelOCR.current) return;
-        const cleaned = await correctOCRText(result).catch(() => result);
-        if (!cancelOCR.current) openEntry({ type: 'text', point, ids }, cleaned);
-        return;
-      }
-      const text = mode === 'auto' ? await canvasNative().recognizeCanvas(raw, ids, 'text') : '';
-      if (cancelOCR.current) return;
-      const formula = await canvasNative().recognizeCanvas(raw, ids, 'formula');
-      if (cancelOCR.current) return;
-      const context = formulaContext(s, point[1]);
-      const items = await classifyOCR(text, formula, context.map(item => item.customData!.formula!));
-      if (cancelOCR.current) return;
-      if (!items.length) throw new Error(t('Nie rozpoznano pisma w zaznaczeniu.', 'No handwriting was recognized in the selection.'));
-      if (items.length === 1) {
-        const item = items[0];
-        if (item.kind === 'unit_suffix') {
-          const prior = context.at(-1);
-          if (prior) {
-            openEntry({ type: 'formula', point: [prior.x, prior.y], id: prior.id, ids },
-              `${prior.customData?.formula} ${item.suffix}`);
-            return;
-          }
-        }
-        const text = item.kind === 'text' || item.kind === 'unit_suffix';
-        const content = item.formula || item.sourceLatex || item.text || '';
-        const normalized = text ? await correctOCRText(content).catch(() => content) : content;
-        if (!cancelOCR.current) openEntry({ type: text ? 'text' : 'formula', point, ids, latex: item.kind === 'latex' }, normalized);
-      } else {
-        const corrected = await Promise.all(items.map(async item => item.kind === 'text' && item.text
-          ? { ...item, text: await correctOCRText(item.text).catch(() => item.text) } : item));
-        if (!cancelOCR.current) setReview({ items: corrected, ids, point });
-      }
-    });
-  };
-
-  const applyReview = () => {
-    if (!review) return;
-    void run('GLM-OCR', async () => {
-      const scene = latest.current;
-      const [x, top] = review.point;
-      let y = top;
-      const objects: Element[] = [];
-      const files = { ...scene.files };
-      for (const recognized of review.items) {
-        const source = (recognized.formula || recognized.sourceLatex || recognized.text || '').trim();
-        if (!source) continue;
-        const base = { id: id(), x, y };
-        if (recognized.kind === 'text' || recognized.kind === 'unit_suffix') {
-          const size = textSize(source, 21, x);
-          objects.push({ ...base, type: 'text', text: source, fontSize: 21, strokeColor: color, ...size });
-          y += size.height + 8;
-        } else {
-          const card = await formulaCard(source, undefined, recognized.kind === 'latex');
-          const fileId = id();
-          files[fileId] = { id: fileId, dataURL: card.dataURL, mimeType: 'image/svg+xml', created: Date.now() };
-          const customData = recognized.kind === 'latex'
-            ? { ocr: { sourceLatex: source } } : { formula: source, renderedSource: source };
-          objects.push({ ...base, type: 'image', fileId, width: card.width, height: card.height, customData });
-          y += card.height + 16;
-        }
-      }
-      let next = await updateFormulaCards({ ...scene, files,
-        elements: [...withoutIds(scene.elements, new Set(review.ids)), ...objects] });
-      y = top;
-      const byId = new Map(objects.map((item, index) => [item.id, index]));
-      const corrected = [...next.elements];
-      const ordered = corrected.filter(item => byId.has(item.id)).sort((a, b) => byId.get(a.id)! - byId.get(b.id)!);
-      const positions = new Map(ordered.map(item => {
-        const previous = y;
-        y += (item.height ?? 38) + 10;
-        return [item.id, previous];
-      }));
-      next = { ...next, elements: corrected.map(item =>
-        positions.has(item.id) ? { ...item, y: positions.get(item.id)! } : item) };
-      change(next);
-      select(objects.map(item => item.id));
-      setReview(undefined);
-    });
-  };
-
   const modifySelected = (apply: (item: Element) => Element, includeLocked = false) => {
     const s = latest.current;
     const ids = new Set(selection);
@@ -585,7 +469,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
     ['select', 'scan-outline', t('Zaznaczanie', 'Selection')],
     ['pen', 'pencil-outline', t('Pióro', 'Pen')],
     ['eraser', 'backspace-outline', t('Gumka', 'Eraser')],
-    ['lasso', 'sparkles-outline', t('Magiczne lasso', 'Magic lasso')],
     ['text', 'text-outline', t('Tekst', 'Text')],
     ['formula', 'calculator-outline', t('Wzór', 'Formula')],
     ['pin', 'bookmark-outline', t('Znacznik', 'Marker')],
@@ -599,7 +482,7 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
   };
   const panelTitle: Record<Panel, string> = {
     brush: t('Narzędzia', 'Tools'), paper: t('Papier', 'Paper'), markers: t('Znaczniki i wyszukiwanie', 'Markers and search'),
-    insert: t('Wstaw i eksportuj', 'Insert and export'), ocr: 'GLM-OCR', selection: t('Zaznaczenie', 'Selection'),
+    insert: t('Wstaw i eksportuj', 'Insert and export'), selection: t('Zaznaczenie', 'Selection'),
   };
   const setInkColor = (next: string) => {
     setColor(next);
@@ -633,7 +516,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
     {!!active.length && <View style={[styles.row, { paddingHorizontal: 12, justifyContent: 'space-between' }]}>
       <Txt muted>{active.length} · {t('Zaznaczenie', 'Selection')}</Txt>
       <View style={styles.row}>
-        {active.some(item => item.type === 'freedraw') && <Action icon="sparkles-outline" label="GLM-OCR" onPress={() => setPanel('ocr')} />}
         <Action icon="ellipsis-horizontal" label={panelTitle.selection} onPress={() => setPanel('selection')} />
         <Action icon="trash-outline" label={t('Usuń zaznaczenie', 'Delete selection')}
           disabled={active.every(item => !!item.locked)} onPress={deleteSelected} />
@@ -641,10 +523,10 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
     </View>}
     <View style={[styles.grow, { backgroundColor: c.wash }]} onLayout={e => setStageSize(e.nativeEvent.layout)}>
       <Stage style={StyleSheet.absoluteFill} scene={serialized} files={files} options={options} selection={selection} navigation={navigation}
-        pointerEvents={working || panel || palette || entry || review || pdf || renaming ? 'none' : 'auto'}
+        pointerEvents={working || panel || palette || entry || pdf || renaming ? 'none' : 'auto'}
         onCanvasGesture={e => handleGesture(e.nativeEvent)}
         onCanvasAction={e => {
-          if (busy.current || panel || entry || review || pdf || renaming) return;
+          if (busy.current || panel || entry || pdf || renaming) return;
           switch (e.nativeEvent.action) {
             case 'eraser': selectTool(tool === 'eraser' ? previousTool.current : 'eraser'); break;
             case 'previous': selectTool(previousTool.current); break;
@@ -687,12 +569,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
         <View style={[styles.row, { backgroundColor: c.paper, padding: 14, gap: 10, borderRadius: 16 }]}>
           <ActivityIndicator color={c.accent} />
           <Txt>{working}</Txt>
-          {ocrRunning && <Button quiet label={t('Anuluj', 'Cancel')} onPress={() => {
-            cancelOCR.current = true;
-            setOCRRunning(false);
-            setWorking(t('Anulowanie…', 'Cancelling…'));
-            void canvasNative().cancelCanvasOCR().catch(() => undefined);
-          }} />}
         </View>
       </View>}
     </View>
@@ -797,11 +673,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
         {!!clipboard.current && <Row icon="clipboard-outline" label={t('Wklej zaznaczenie', 'Paste selection')} onPress={() => paste()} />}
         <Row icon="clipboard-outline" label={t('Wklej ze schowka', 'Paste from clipboard')} onPress={() => paste(true)} />
       </>}
-      {panel === 'ocr' && <>
-        <Row icon="sparkles-outline" label={t('Rozpoznaj automatycznie', 'Recognize automatically')} onPress={() => recognize('auto')} />
-        <Row icon="text-outline" label={t('Rozpoznaj tekst', 'Recognize text')} onPress={() => recognize('text')} />
-        <Row icon="calculator-outline" label={t('Rozpoznaj wzór', 'Recognize formula')} onPress={() => recognize('formula')} />
-      </>}
       {panel === 'selection' && <>
         {active.length === 1 && (active[0].type === 'text' || formulaSource(active[0])) && !active[0].locked &&
           <Row icon="pencil-outline" label={t('Edytuj', 'Edit')} onPress={() => openElement(active[0])} />}
@@ -818,13 +689,6 @@ export function Canvas({ media, scene, close, save, limit, pdfs, remove }: {
       </>}
     </Sheet>}
 
-    {review && <Sheet title="GLM-OCR" close={() => setReview(undefined)}
-      footer={<Button solid label={t('Zastosuj', 'Apply')} onPress={applyReview} disabled={!!working} />}>
-      {review.items.map((item, index) => <Field key={index} multiline value={item.formula || item.sourceLatex || item.text || ''}
-        accessibilityLabel={item.kind === 'text' ? t('Tekst', 'Text') : t('Wzór', 'Formula')}
-        onChangeText={content => setReview(current => current && ({ ...current, items: current.items.map((row, i) => i !== index ? row :
-          row.kind === 'math' ? { ...row, formula: content } : row.kind === 'latex' ? { ...row, sourceLatex: content } : { ...row, text: content }) }))} />)}
-    </Sheet>}
     {entry && <Sheet title={tools.find(([key]) => key === entry.type)?.[2]} close={() => setEntry(undefined)}
       footer={<Button solid label={t('Zastosuj', 'Apply')} disabled={!draft.trim() || !!working} onPress={applyEntry} />}>
       <Field autoFocus value={draft} onChangeText={setDraft} maxLength={8192} autoCorrect={entry.type === 'text'}

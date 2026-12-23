@@ -15,7 +15,7 @@ let
 in
 pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
-    rustc cargo rustfmt clippy pkg-config actionlint llama-cpp
+    rustc cargo rustfmt clippy pkg-config actionlint
     (python3.withPackages (p: [ p.sympy p.numpy p.onnxruntime p.pillow p.tokenizers ]))
   ];
   buildInputs = libs;

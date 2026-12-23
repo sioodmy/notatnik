@@ -1,7 +1,25 @@
 name: Desktop
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop.yml'
+      - 'assets/**'
+      - 'core/**'
+      - 'desktop/**'
+      - 'flake.*'
+      - 'mobile/assets/mark.png'
   workflow_dispatch:
+    inputs:
+      macos_only:
+        description: Build only the macOS installers as workflow artifacts
+        type: boolean
+        default: false
+      publish_release:
+        description: Publish a desktop release after building all platforms
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -20,6 +38,7 @@ env:
 
 jobs:
   nix:
+    if: ${{ !inputs.macos_only }}
     name: Nix package · Linux
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -32,6 +51,7 @@ jobs:
         working-directory: .
 
   build:
+    if: ${{ !inputs.macos_only }}
     name: Native · ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -59,11 +79,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Test math & OCR helpers
+      - name: Test canvas math
         working-directory: desktop/sheet
         run: |
           python -m pip install -r requirements.txt
-          python -m unittest test_math_engine test_latex_to_math test_ocr_runtime
+          python -m unittest test_math_engine
       - run: rustup toolchain install stable --profile minimal --component rustfmt
       - if: runner.os == 'Linux'
         run: cargo +stable fmt --check
@@ -84,13 +104,12 @@ jobs:
       - name: Save and reopen a note in GPUI
         if: runner.os == 'Linux'
         run: xvfb-run -a bash tests/smoke-linux.sh target/release/sputnik-desktop
-      - name: Include math & OCR helper scripts in desktop package
+      - name: Include the canvas math engine
         run: |
-          python -c "import pathlib, shutil; dst = pathlib.Path('target/release/sheet'); dst.mkdir(parents=True, exist_ok=True); [shutil.copy2(f'sheet/{n}', dst / n) for n in ('math_engine.py', 'latex_to_math.py', 'ocr_engine.py', 'ocr_mlx_server.py', 'ocr_runtime.py', 'ocr_worker.py', 'polish_ocr.py', 'requirements.txt')]; shutil.copytree('sheet/ocr_data', dst / 'ocr_data', dirs_exist_ok=True)"
-          python -c "import shutil; shutil.copy2('assets/proofreading/context-gru/valid-forms.gz', 'target/release/sheet/ocr_data/valid-forms.gz')"
+          python -c "import pathlib, shutil; dst = pathlib.Path('target/release/sheet'); dst.mkdir(parents=True, exist_ok=True); [shutil.copy2(f'sheet/{name}', dst / name) for name in ('math_engine.py', 'requirements.txt')]"
       - name: Include Polish dictionary notices
         run: |
-          python -c "import pathlib, shutil; dst = pathlib.Path('target/release/licenses/proofreading'); dst.mkdir(parents=True, exist_ok=True); [shutil.copy2(p, dst) for p in pathlib.Path('assets/proofreading').glob('*-LICENSE.txt')]; shutil.copy2('sheet/ocr_data/README.md', dst / 'KWJP-README.md')"
+          python -c "import pathlib, shutil; src = pathlib.Path('assets/proofreading'); dst = pathlib.Path('target/release/licenses/proofreading'); dst.mkdir(parents=True, exist_ok=True); [shutil.copy2(p, dst) for p in src.glob('*-LICENSE.txt')]; shutil.copy2(src / 'README.md', dst)"
       - name: Include font licenses
         run: |
           python -c "import pathlib, shutil; [shutil.copy2(p, 'target/release/licenses') for p in pathlib.Path('assets/fonts').glob('*-LICENSE.txt')]"
@@ -114,9 +133,47 @@ jobs:
           path: desktop/${{ matrix.file }}
           if-no-files-found: error
 
+  macos:
+    name: Native · macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            arch: arm64
+          - os: macos-26-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install packaging tools
+        run: python3 -m pip install 'dmgbuild==1.6.7' 'Pillow==12.3.0'
+      - name: Verify the Metal toolchain
+        run: |
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun --kill-cache
+          fi
+          xcrun --sdk macosx metal --version
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release --locked
+      - run: packaging/macos-dmg.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sputnik-macos-${{ matrix.arch }}
+          path: desktop/Sputnik-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          compression-level: 0
+
   release:
-    needs: build
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    needs: [build, macos]
+    if: github.event_name == 'push' || (!inputs.macos_only && inputs.publish_release)
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -133,6 +190,11 @@ jobs:
         with:
           name: sputnik-windows-x86_64
           path: release
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: sputnik-macos-*
+          merge-multiple: true
+          path: release
       - name: Publish desktop release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -142,19 +204,20 @@ jobs:
           RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          sha256sum release/*.tar.gz release/*.exe > release/SHA256SUMS.txt
+          (cd release && sha256sum *.tar.gz *.exe *.dmg > SHA256SUMS.txt)
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          Linux and Windows desktop builds with the Sputnik background sync service and bundled sheet/OCR helpers.
+          Linux, Windows and macOS desktop builds with the Sputnik background sync service and canvas math engine.
 
           Commit $RELEASE_SHA
 
           Windows: run sputnik-desktop-setup.exe. It installs Sputnik and starts per-user background sync at sign-in.
           Linux: download sputnik-desktop.tar.gz, extract it and run sputnik-desktop.
+          macOS 15+: open Sputnik-macos-arm64.dmg (Apple Silicon) or Sputnik-macos-x86_64.dmg (Intel), then drag Sputnik into Applications. These builds are signed ad hoc and have no Apple notarization.
           EOF
           if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" release/*.tar.gz release/*.exe release/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" release/*.tar.gz release/*.exe release/*.dmg release/SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" release/*.tar.gz release/*.exe release/SHA256SUMS.txt \
+            gh release create "$TAG" release/*.tar.gz release/*.exe release/*.dmg release/SHA256SUMS.txt \
               --target "$RELEASE_SHA" --title "Sputnik desktop build $BUILD_NUMBER" \
               --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease
           fi

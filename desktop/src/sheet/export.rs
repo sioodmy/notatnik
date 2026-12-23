@@ -3,7 +3,7 @@
 use super::ink::build_ink_outline;
 use super::math_render::{escape_xml, shared_fontdb};
 use super::model::{
-    FontKind, PAGE_HEIGHT, PaperStyle, RectF, SHEET_WIDTH, SheetElement, SheetScene, StrokeStyle,
+    FontKind, PAGE_HEIGHT, PaperStyle, SHEET_WIDTH, SheetElement, SheetScene, StrokeStyle,
     element_bounds, element_scene_points, parse_hex_color,
 };
 use crate::store;
@@ -607,5 +607,4 @@ mod tests {
             2
         );
     }
-
 }

@@ -318,6 +318,8 @@ impl Worker {
             .arg(mode)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        #[cfg(target_os = "macos")]
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
         #[cfg(target_os = "linux")]
         {
             // nix-ld applies these paths to foreign executables, not to wheel extensions

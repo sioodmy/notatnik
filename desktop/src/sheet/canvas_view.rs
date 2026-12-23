@@ -19,8 +19,8 @@ use super::math_render::{
 use super::model::{
     EraserMode, FontKind, NibKind, PAGE_HEIGHT, PaperStyle, PointF, RectF, SHEET_WIDTH, SceneFile,
     ShapeKind, SheetElement, SheetScene, StabilizerLevel, StrokeStyle, ToolKind, UndoHistory,
-    element_bounds, element_scene_points, hit_test_element, parse_hex_color,
-    resize_element, segment_touches_element, split_freedraw_element,
+    element_bounds, element_scene_points, hit_test_element, parse_hex_color, resize_element,
+    segment_touches_element, split_freedraw_element,
 };
 use super::pdf_drawer::{
     NotePdfRef, PdfDrawerState, PdfWorkReq, PdfWorkRes, decode_note_pdf, parse_pdf_bytes,
@@ -2170,7 +2170,7 @@ impl CanvasEditor {
             return;
         }
         if stylus_tool.is_some() && self.interaction.is_some() {
-            self.handle_stage_mouse_up(w, cx);
+            self.handle_stage_mouse_up(cx);
         }
         self.hover_tablet = tablet;
         let tool = if self.space_held && e.button == MouseButton::Left {
@@ -2451,10 +2451,7 @@ impl CanvasEditor {
         let Some(mut inter) = self.interaction.take() else {
             let tool = self.stylus_tool(tablet);
             if previous_tool != tool
-                || matches!(
-                    tool.unwrap_or(self.tool),
-                    ToolKind::Eraser | ToolKind::Pen
-                )
+                || matches!(tool.unwrap_or(self.tool), ToolKind::Eraser | ToolKind::Pen)
             {
                 cx.notify();
             }
@@ -2475,7 +2472,7 @@ impl CanvasEditor {
                 ))
         {
             self.interaction = Some(inter);
-            self.handle_stage_mouse_up(w, cx);
+            self.handle_stage_mouse_up(cx);
             return;
         }
 
@@ -2729,7 +2726,7 @@ impl CanvasEditor {
     fn handle_stage_button_up(
         &mut self,
         event: &MouseUpEvent,
-        w: &mut Window,
+        _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.hover_tablet = TabletMonitor::global().sample();
@@ -2737,12 +2734,12 @@ impl CanvasEditor {
             !matches!(event.button, MouseButton::Navigate(_)),
             |button| button == event.button,
         ) {
-            self.handle_stage_mouse_up(w, cx);
+            self.handle_stage_mouse_up(cx);
         }
         cx.notify();
     }
 
-    pub fn handle_stage_mouse_up(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn handle_stage_mouse_up(&mut self, cx: &mut Context<Self>) {
         self.stylus_drag_button = None;
         let Some(inter) = self.interaction.take() else {
             return;
@@ -2953,10 +2950,7 @@ impl CanvasEditor {
         // Palm / accidental trackpad scroll rejection while writing or erasing with stylus
         if matches!(
             self.interaction,
-            Some(
-                DragInteraction::DrawStroke { .. }
-                    | DragInteraction::Erase { .. }
-            )
+            Some(DragInteraction::DrawStroke { .. } | DragInteraction::Erase { .. })
         ) || TabletMonitor::global().sample().tip_down
         {
             return;
@@ -2992,10 +2986,7 @@ impl CanvasEditor {
     pub fn handle_stage_pinch(&mut self, e: &PinchEvent, cx: &mut Context<Self>) {
         if matches!(
             self.interaction,
-            Some(
-                DragInteraction::DrawStroke { .. }
-                    | DragInteraction::Erase { .. }
-            )
+            Some(DragInteraction::DrawStroke { .. } | DragInteraction::Erase { .. })
         ) || TabletMonitor::global().sample().tip_down
         {
             return;
@@ -3541,19 +3532,18 @@ impl CanvasEditor {
         )
         .size_full();
 
-        let cursor = if self.space_held
-            || matches!(self.interaction, Some(DragInteraction::Pan { .. }))
-        {
-            CursorStyle::ClosedHand
-        } else {
-            match self.stylus_tool(self.hover_tablet).unwrap_or(self.tool) {
-                ToolKind::Hand => CursorStyle::OpenHand,
-                ToolKind::Text | ToolKind::Math => CursorStyle::IBeam,
-                ToolKind::Pin | ToolKind::Shape(_) => CursorStyle::Crosshair,
-                ToolKind::Select => CursorStyle::Arrow,
-                ToolKind::Pen | ToolKind::Eraser => CursorStyle::Crosshair,
-            }
-        };
+        let cursor =
+            if self.space_held || matches!(self.interaction, Some(DragInteraction::Pan { .. })) {
+                CursorStyle::ClosedHand
+            } else {
+                match self.stylus_tool(self.hover_tablet).unwrap_or(self.tool) {
+                    ToolKind::Hand => CursorStyle::OpenHand,
+                    ToolKind::Text | ToolKind::Math => CursorStyle::IBeam,
+                    ToolKind::Pin | ToolKind::Shape(_) => CursorStyle::Crosshair,
+                    ToolKind::Select => CursorStyle::Arrow,
+                    ToolKind::Pen | ToolKind::Eraser => CursorStyle::Crosshair,
+                }
+            };
 
         let mut stage = div()
             .id("sheet-stage-canvas")
@@ -4447,27 +4437,6 @@ pub fn scope_filtered_formulas_at(
     (formulas, target_idx)
 }
 
-pub fn existing_formulas_above_in_scope(
-    elements: &[SheetElement],
-    markers: &[Marker],
-    y_limit: f32,
-) -> Vec<String> {
-    let boundaries = sorted_marker_boundaries(markers);
-    let target_scope = marker_scope_index(&boundaries, y_limit);
-    let mut above: Vec<(f32, f32, String)> = elements
-        .iter()
-        .filter(|e| {
-            !e.is_deleted
-                && e.formula().is_some()
-                && marker_scope_index(&boundaries, e.y) == target_scope
-                && e.y <= y_limit + 8.0
-        })
-        .map(|e| (e.y, e.x, e.formula().unwrap_or("").to_owned()))
-        .collect();
-    above.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    above.into_iter().map(|(_, _, f)| f).collect()
-}
-
 pub fn scoped_formula_batches(
     elements: &[SheetElement],
     markers: &[Marker],
@@ -4731,10 +4700,6 @@ mod tests {
         assert_eq!(
             extract_definitions_in_scope(&elements, &markers, None, 450.0),
             vec!["x"]
-        );
-        assert_eq!(
-            existing_formulas_above_in_scope(&elements, &markers, 460.0),
-            vec!["x = 99", "x + 1"]
         );
         let (target_formulas, idx) =
             scope_filtered_formulas_at(&elements, &markers, Some("z2_q"), 40.0, 460.0, "x + 2");

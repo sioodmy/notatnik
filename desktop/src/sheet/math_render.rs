@@ -310,7 +310,8 @@ pub fn sheet_script_path(name: &str) -> Result<PathBuf> {
 fn run_math_engine_raw(payload_bytes: &[u8]) -> Result<Vec<u8>> {
     let script = sheet_script_path("math_engine.py")?;
     let mut cmd = Command::new(python_executable());
-    cmd.arg(&script)
+    cmd.arg("-B")
+        .arg(&script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

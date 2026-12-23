@@ -204,7 +204,7 @@ jobs:
           RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          (cd release && sha256sum *.tar.gz *.exe *.dmg > SHA256SUMS.txt)
+          (cd release && sha256sum -- *.tar.gz *.exe *.dmg > SHA256SUMS.txt)
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
           Linux, Windows and macOS desktop builds with the Sputnik background sync service and canvas math engine.
 

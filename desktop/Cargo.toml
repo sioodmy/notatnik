@@ -17,7 +17,7 @@ chrono = "0.4"
 directories = "6"
 flate2 = "1"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["x11", "wayland"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["x11", "wayland", "font-kit"] }
 gpui-component = "=0.11.0"
 gpui-kit-assets = "=0.11.0"
 hayro = "0.10"

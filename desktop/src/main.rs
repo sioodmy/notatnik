@@ -1526,6 +1526,19 @@ impl Notebook {
                 let d = self.draft.as_ref().unwrap();
                 d.body.update(cx, |s, cx| s.focus(w, cx));
             }
+            (Panel::None, "tab")
+                if !e.keystroke.modifiers.shift
+                    && !ctrl
+                    && !e.keystroke.modifiers.alt
+                    && !e.keystroke.modifiers.platform
+                    && self
+                        .draft
+                        .as_ref()
+                        .is_some_and(|d| d.title.read(cx).focus_handle(cx).is_focused(w)) =>
+            {
+                let d = self.draft.as_ref().unwrap();
+                d.body.update(cx, |s, cx| s.focus(w, cx));
+            }
             (Panel::None, "s") if ctrl && self.draft.is_some() => self.finish(w, cx),
             (Panel::None, "b" | "i") if ctrl && self.draft.is_some() => {
                 let mark = if key == "b" {

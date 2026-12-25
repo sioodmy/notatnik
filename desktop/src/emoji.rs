@@ -323,11 +323,20 @@ pub enum PickerRow {
     Emojis(Vec<GridCell>),
 }
 
+pub fn emoji_font_family(cx: &App) -> Option<SharedString> {
+    let installed = cx.text_system().all_font_names();
+    ["Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji"]
+        .into_iter()
+        .find(|name| installed.iter().any(|f| f == *name))
+        .map(SharedString::from)
+}
+
 pub struct EmojiPicker {
     pub open: bool,
     pub search: Field,
     pub scroll_handle: UniformListScrollHandle,
     pub trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub font_family: Option<SharedString>,
     pub recents: Vec<String>,
     pub skin_tone: u8,
     pub tone_bar: ToneBar,
@@ -347,6 +356,7 @@ impl EmojiPicker {
             search: input("", "Szukaj emoji…", false, w, cx),
             scroll_handle: UniformListScrollHandle::new(),
             trigger_bounds: Rc::new(Cell::new(None)),
+            font_family: emoji_font_family(cx),
             recents: prefs.recent,
             skin_tone: prefs.skin_tone,
             tone_bar: ToneBar::Closed,
@@ -685,6 +695,9 @@ impl Notebook {
                                 .cursor_pointer()
                                 .text_size(px(22.))
                                 .line_height(px(26.))
+                                .when_some(self.emoji_picker.font_family.clone(), |d, f| {
+                                    d.font_family(f)
+                                })
                                 .when(is_current || is_kbd, |d| d.bg(c.peach))
                                 .when(!is_current && !is_kbd, |d| d.hover(|s| s.bg(c.wash)))
                                 .on_hover(cx.listener(move |s, hovered, _, cx| {
@@ -848,14 +861,24 @@ impl Notebook {
                         .flex_1()
                         .min_w_0()
                         .gap_2()
-                        .child(div().text_size(px(16.)).child(emo.to_owned()))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .when_some(self.emoji_picker.font_family.clone(), |d, f| {
+                                    d.font_family(f)
+                                })
+                                .child(emo.to_owned()),
+                        )
                         .child(self.caption(name).text_size(px(12.)).truncate())
                 } else if !current.is_empty() {
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_2()
-                        .child(div().text_size(px(16.)).child(current.to_owned()))
+                    row().flex_1().min_w_0().gap_2().child(
+                        div()
+                            .text_size(px(16.))
+                            .when_some(self.emoji_picker.font_family.clone(), |d, f| {
+                                d.font_family(f)
+                            })
+                            .child(current.to_owned()),
+                    )
                 } else {
                     row().flex_1().min_w_0().child(
                         self.caption(self.t("Wybierz ikonę", "Choose an icon"))
@@ -919,7 +942,12 @@ impl Notebook {
                         btn_plain(
                             cx,
                             ("emo-def-tone", usize::from(tone)),
-                            div().text_size(px(16.)).child(*hand),
+                            div()
+                                .text_size(px(16.))
+                                .when_some(self.emoji_picker.font_family.clone(), |d, f| {
+                                    d.font_family(f)
+                                })
+                                .child(*hand),
                             move |s, _, cx| {
                                 let lang = s.db.settings.language.clone();
                                 s.emoji_picker.set_skin_tone(tone, &lang, cx);
@@ -969,7 +997,12 @@ impl Notebook {
                         btn_plain(
                             cx,
                             ("emo-var-tone", usize::from(tone)),
-                            div().text_size(px(18.)).child(glyph),
+                            div()
+                                .text_size(px(18.))
+                                .when_some(self.emoji_picker.font_family.clone(), |d, f| {
+                                    d.font_family(f)
+                                })
+                                .child(glyph),
                             move |s, w, cx| {
                                 s.select_emoji(glyph, w, cx);
                             },

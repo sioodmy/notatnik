@@ -22,6 +22,26 @@ enum Edit {
     Date(String),
 }
 
+const BOARD_FRAME_OVERHEAD: f32 = 22.; // border_1 (2) + columns p_2 (16) + selected border (4)
+
+fn board_inner_width(viewport_w: f32, container_max_w: f32, inset_x: f32, has_grip: bool) -> f32 {
+    let page_inner =
+        (viewport_w - crate::editor::NOTE_PAGE_PAD_X * 2. - crate::editor::NOTE_SCROLL_GUTTER)
+            .max(0.);
+    let container_w = page_inner.min(container_max_w);
+    let grip = if has_grip {
+        crate::editor::WIDGET_GRIP_W
+    } else {
+        0.
+    };
+    (container_w - inset_x - grip - BOARD_FRAME_OVERHEAD).max(120.)
+}
+
+fn board_visible_columns(width: f32, column_count: usize, min_lane_w: f32, gap: f32) -> usize {
+    let fit = ((width + gap) / (min_lane_w + gap)).floor().max(1.) as usize;
+    fit.min(column_count.max(1))
+}
+
 #[derive(Clone)]
 struct DragCard {
     board: String,
@@ -453,6 +473,9 @@ impl Notebook {
         draft: &Draft,
         media: &Media,
         scroll: &ScrollHandle,
+        container_max_w: f32,
+        inset_x: f32,
+        has_grip: bool,
         w: &mut Window,
         cx: &Cx,
     ) -> Stateful<Div> {
@@ -464,11 +487,16 @@ impl Notebook {
             .filter(|session| session.media_id == media.id);
         let edit = session.and_then(|session| session.edit.as_ref());
         let moving = session.and_then(|session| session.moving.as_ref());
-        let width = (w.viewport_size().width.min(px(740.)) - px(98.)).max(px(120.));
-        let visible = ((f32::from(width) / 176.) as usize)
-            .max(1)
-            .min(board.columns.len().max(1));
-        let lane_width = ((width - px(8.) * (visible - 1) as f32) / visible as f32).min(px(300.));
+        const LANE_GAP: f32 = 8.;
+        const MIN_LANE_W: f32 = 190.;
+        let width = board_inner_width(
+            f32::from(w.viewport_size().width),
+            container_max_w,
+            inset_x,
+            has_grip,
+        );
+        let visible = board_visible_columns(width, board.columns.len(), MIN_LANE_W, LANE_GAP);
+        let lane_width = px((width - LANE_GAP * (visible - 1) as f32) / visible as f32);
         let date_picker = self.card_date_target().is_some();
         let read_only = draft.read_only || self.busy.is_some() || date_picker;
         let mut header = ui::row()
@@ -509,7 +537,7 @@ impl Notebook {
                         ui::icon(icon).size(px(15.)),
                         label,
                         move |_, _, _| {
-                            let x = scroll.offset().x + (lane_width + px(8.)) * direction;
+                            let x = scroll.offset().x + (lane_width + px(LANE_GAP)) * direction;
                             scroll
                                 .set_offset(point(x.clamp(-scroll.max_offset().x, px(0.)), px(0.)));
                         },
@@ -1550,5 +1578,29 @@ impl Notebook {
             }
         }
         content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{board_inner_width, board_visible_columns};
+    use crate::editor::{NOTE_TEXT_MAX_W, NOTE_WIDE_MAX_W};
+
+    #[test]
+    fn board_width_expands_on_wide_screens() {
+        let narrow = board_inner_width(780., NOTE_WIDE_MAX_W, 0., true);
+        let default_win = board_inner_width(1100., NOTE_WIDE_MAX_W, 0., true);
+        let wide = board_inner_width(1600., NOTE_WIDE_MAX_W, 0., true);
+        let nested = board_inner_width(1600., NOTE_TEXT_MAX_W, 26., true);
+
+        assert_eq!(narrow, 660.);
+        assert_eq!(default_win, 980.);
+        assert_eq!(wide, 1312.);
+        assert_eq!(nested, 746.);
+
+        assert_eq!(board_visible_columns(narrow, 4, 190., 8.), 3);
+        assert_eq!(board_visible_columns(default_win, 4, 190., 8.), 4);
+        assert_eq!(board_visible_columns(wide, 6, 190., 8.), 6);
+        assert_eq!(board_visible_columns(wide, 3, 190., 8.), 3);
     }
 }

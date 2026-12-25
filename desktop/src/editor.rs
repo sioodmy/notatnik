@@ -4,6 +4,12 @@ use crate::rich_doc::{
     parse_inline_runs, project_runs, toggle_parents,
 };
 
+pub(crate) const NOTE_PAGE_PAD_X: f32 = 32.;
+pub(crate) const NOTE_SCROLL_GUTTER: f32 = 8.;
+pub(crate) const NOTE_TEXT_MAX_W: f32 = 820.;
+pub(crate) const NOTE_WIDE_MAX_W: f32 = 1360.;
+pub(crate) const WIDGET_GRIP_W: f32 = 26.;
+
 pub(super) fn widget_title(notebook: &Notebook, media: &Media) -> String {
     let title = media.title.trim();
     if !title.is_empty() {
@@ -1032,6 +1038,9 @@ impl Notebook {
                                 .justify_center()
                                 .w(px(25.))
                                 .text_size(px(24.))
+                                .when_some(self.emoji_picker.font_family.clone(), |d, f| {
+                                    d.font_family(f)
+                                })
                                 .child(note.emoji.clone()),
                         )
                     })
@@ -1110,7 +1119,7 @@ impl Notebook {
             .id(format!("note-{id}"))
             .w_full()
             .flex_none()
-            .max_w(px(690.))
+            .max_w(px(NOTE_TEXT_MAX_W))
             .pt(px(if index == 0 { 25. } else { 32. }))
             .pb(px(32.))
             .when(index > 0 && !note.hidden, |card| card.border_t_1().border_color(c.line))
@@ -1829,13 +1838,7 @@ impl Notebook {
                 .hover(|b| b.opacity(0.75)),
             );
 
-        let mut content = col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .max_w(px(740.))
-            .px_8()
-            .gap_3();
+        let mut content = col().flex_1().min_h_0().w_full().gap_3();
 
         let conflict = draft
             .conflict_since
@@ -1880,7 +1883,13 @@ impl Notebook {
                     })
             });
 
-        let mut title_row = row().gap_2().mb_3().items_center();
+        let mut title_row = row()
+            .w_full()
+            .max_w(px(NOTE_TEXT_MAX_W))
+            .mx_auto()
+            .gap_2()
+            .mb_3()
+            .items_center();
         if !frozen || !draft.emoji.is_empty() {
             let picker_open = self.emoji_picker.open;
             let bounds_cell = self.emoji_picker.trigger_bounds.clone();
@@ -1893,6 +1902,9 @@ impl Notebook {
                 div()
                     .text_size(px(28.))
                     .line_height(px(32.))
+                    .when_some(self.emoji_picker.font_family.clone(), |d, f| {
+                        d.font_family(f)
+                    })
                     .child(draft.emoji.clone())
                     .into_any_element()
             };
@@ -2141,127 +2153,151 @@ impl Notebook {
                         let swap_id = media_id.clone();
                         let drag_title = widget_title(self, media);
                         let move_tip = self.t("Przenieś widget", "Move widget");
-                        doc_rows = doc_rows.child(
-                            div()
-                                .ml(px(lead + if in_section { 14. } else { 0. }))
-                                .when(parent_depth.is_some(), |item| {
-                                    item.border_l_1().border_color(c.line)
-                                })
-                                .pl(px(pad))
-                                .when(
-                                    selected
-                                        && matches!(
-                                            media.kind.as_str(),
-                                            "kanban" | "table" | "flashcards" | "form" | "stash"
-                                        ),
-                                    |d| {
-                                        let body = body_entity.clone();
-                                        d.on_children_prepainted(move |bounds, w, cx| {
-                                            if let Some(bounds) = bounds.first().copied() {
-                                                body.update(cx, |ed, _| {
-                                                    ed.ensure_media_in_view(idx, bounds, w);
-                                                });
-                                            }
-                                        })
+                        let is_wide = parent_depth.is_none()
+                            && matches!(media.kind.as_str(), "kanban" | "table" | "form" | "stash");
+                        let container_max_w = if is_wide {
+                            NOTE_WIDE_MAX_W
+                        } else {
+                            NOTE_TEXT_MAX_W
+                        };
+                        let media_lead = if is_wide {
+                            0.
+                        } else {
+                            lead + if in_section { 14. } else { 0. }
+                        };
+                        let media_pad = if is_wide { 0. } else { pad };
+                        let has_grip = !frozen && !inline_image;
+                        let media_item = div()
+                            .ml(px(media_lead))
+                            .when(parent_depth.is_some(), |item| {
+                                item.border_l_1().border_color(c.line)
+                            })
+                            .pl(px(media_pad))
+                            .when(
+                                selected
+                                    && matches!(
+                                        media.kind.as_str(),
+                                        "kanban" | "table" | "flashcards" | "form" | "stash"
+                                    ),
+                                |d| {
+                                    let body = body_entity.clone();
+                                    d.on_children_prepainted(move |bounds, w, cx| {
+                                        if let Some(bounds) = bounds.first().copied() {
+                                            body.update(cx, |ed, _| {
+                                                ed.ensure_media_in_view(idx, bounds, w);
+                                            });
+                                        }
+                                    })
+                                },
+                            )
+                            .id(("editor-media", idx))
+                            .when(!frozen && inline_image, |item| {
+                                item.on_drag(
+                                    DraggedWidget {
+                                        id: id.clone(),
+                                        title: drag_title.clone(),
+                                        colors: c,
                                     },
+                                    |drag, _, _, cx| cx.new(|_| drag.clone()),
                                 )
-                                .id(("editor-media", idx))
-                                .when(!frozen && inline_image, |item| {
-                                    item.on_drag(
-                                        DraggedWidget {
+                            })
+                            .when(!frozen, |item| {
+                                item.drag_over::<DraggedWidget>(move |style, drag, _, _| {
+                                    if drag.id == swap_id {
+                                        style
+                                    } else {
+                                        style.bg(c.red.opacity(0.08))
+                                    }
+                                })
+                                .on_drop(cx.listener(
+                                    move |s, drag: &DraggedWidget, window, cx| {
+                                        cx.stop_propagation();
+                                        if drag.id != media_id {
+                                            s.swap_widgets(&drag.id, &media_id, window, cx);
+                                        }
+                                    },
+                                ))
+                            })
+                            .my_2()
+                            .rounded_lg()
+                            .cursor_default()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .when(selected && !inline_image, |d| {
+                                d.border_2().border_color(c.red)
+                            })
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_start()
+                                    .gap_1()
+                                    .when(!frozen && !inline_image, |row| {
+                                        let dragged = DraggedWidget {
                                             id: id.clone(),
                                             title: drag_title.clone(),
                                             colors: c,
-                                        },
-                                        |drag, _, _, cx| cx.new(|_| drag.clone()),
-                                    )
-                                })
-                                .when(!frozen, |item| {
-                                    item.drag_over::<DraggedWidget>(move |style, drag, _, _| {
-                                        if drag.id == swap_id {
-                                            style
-                                        } else {
-                                            style.bg(c.red.opacity(0.08))
-                                        }
-                                    })
-                                    .on_drop(cx.listener(
-                                        move |s, drag: &DraggedWidget, window, cx| {
-                                            cx.stop_propagation();
-                                            if drag.id != media_id {
-                                                s.swap_widgets(&drag.id, &media_id, window, cx);
-                                            }
-                                        },
-                                    ))
-                                })
-                                .my_2()
-                                .rounded_lg()
-                                .cursor_default()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .when(selected && !inline_image, |d| {
-                                    d.border_2().border_color(c.red)
-                                })
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .items_start()
-                                        .gap_1()
-                                        .when(!frozen && !inline_image, |row| {
-                                            let dragged = DraggedWidget {
-                                                id: id.clone(),
-                                                title: drag_title.clone(),
-                                                colors: c,
-                                            };
-                                            row.child(
-                                                div()
-                                                    .id(("widget-grip", idx))
-                                                    .flex_none()
-                                                    .mt(px(8.))
-                                                    .w(px(22.))
-                                                    .h(px(28.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded_md()
-                                                    .cursor(CursorStyle::OpenHand)
-                                                    .text_color(c.dim)
-                                                    .hover(|grip| grip.bg(c.wash).text_color(c.ink))
-                                                    .tooltip(move |w, cx| {
-                                                        gpui_component::tooltip::Tooltip::new(
-                                                            move_tip,
-                                                        )
+                                        };
+                                        row.child(
+                                            div()
+                                                .id(("widget-grip", idx))
+                                                .flex_none()
+                                                .mt(px(8.))
+                                                .w(px(22.))
+                                                .h(px(28.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_md()
+                                                .cursor(CursorStyle::OpenHand)
+                                                .text_color(c.dim)
+                                                .hover(|grip| grip.bg(c.wash).text_color(c.ink))
+                                                .tooltip(move |w, cx| {
+                                                    gpui_component::tooltip::Tooltip::new(move_tip)
                                                         .build(w, cx)
-                                                    })
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                    })
-                                                    .on_drag(dragged, |drag, _, _, cx| {
-                                                        cx.new(|_| drag.clone())
-                                                    })
-                                                    .child(icon(I::GripVertical).size(px(14.))),
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_drag(dragged, |drag, _, _, cx| {
+                                                    cx.new(|_| drag.clone())
+                                                })
+                                                .child(icon(I::GripVertical).size(px(14.))),
+                                        )
+                                    })
+                                    .child(div().flex_1().min_w_0().child(
+                                        if let Some(scroll) = board_scrolls.get(media.id.as_str()) {
+                                            self.board_widget(
+                                                draft,
+                                                media,
+                                                scroll,
+                                                container_max_w,
+                                                media_lead + media_pad,
+                                                has_grip,
+                                                w,
+                                                cx,
                                             )
-                                        })
-                                        .child(div().flex_1().min_w_0().child(
-                                            if let Some(scroll) =
-                                                board_scrolls.get(media.id.as_str())
-                                            {
-                                                self.board_widget(draft, media, scroll, w, cx)
-                                            } else if let Some(widget) =
-                                                data_widgets.remove(media.id.as_str())
-                                            {
-                                                widget
-                                            } else if let Some(view) =
-                                                flashcard_views.get(media.id.as_str())
-                                            {
-                                                self.flashcard_widget(media, frozen, view, cx)
-                                            } else if media.kind == "routine" {
-                                                self.note_routine_widget(media, note, true, cx)
-                                            } else {
-                                                self.media_card(media, note, true, cx)
-                                            },
-                                        )),
-                                ),
+                                        } else if let Some(widget) =
+                                            data_widgets.remove(media.id.as_str())
+                                        {
+                                            widget
+                                        } else if let Some(view) =
+                                            flashcard_views.get(media.id.as_str())
+                                        {
+                                            self.flashcard_widget(media, frozen, view, cx)
+                                        } else if media.kind == "routine" {
+                                            self.note_routine_widget(media, note, true, cx)
+                                        } else {
+                                            self.media_card(media, note, true, cx)
+                                        },
+                                    )),
+                            );
+                        doc_rows = doc_rows.child(
+                            div()
+                                .w_full()
+                                .max_w(px(container_max_w))
+                                .mx_auto()
+                                .child(media_item),
                         );
                     }
                 }
@@ -2269,7 +2305,6 @@ impl Notebook {
                     let is_heading = kind.heading_level().is_some();
                     let mut block_row = row()
                         .id(("editor-block", idx))
-                        .w_full()
                         .items_start()
                         .gap_2()
                         .when(!frozen, |row| {
@@ -2392,8 +2427,10 @@ impl Notebook {
                         date,
                     ));
                     doc_rows =
-                        doc_rows.child(block_row.child(
-                            content.children(preview_cards.remove(&idx).unwrap_or_default()),
+                        doc_rows.child(div().w_full().max_w(px(NOTE_TEXT_MAX_W)).mx_auto().child(
+                            block_row.child(
+                                content.children(preview_cards.remove(&idx).unwrap_or_default()),
+                            ),
                         ));
                 }
             }
@@ -2404,6 +2441,8 @@ impl Notebook {
                 div()
                     .id("widget-drop-end")
                     .w_full()
+                    .max_w(px(NOTE_TEXT_MAX_W))
+                    .mx_auto()
                     .h(px(22.))
                     .drag_over::<DraggedWidget>(move |style, _, _, _| {
                         style.border_t_2().border_color(c.red)
@@ -2519,6 +2558,8 @@ impl Notebook {
         }
         let contents = col()
             .w_full()
+            .max_w(px(NOTE_TEXT_MAX_W))
+            .mx_auto()
             .items_start()
             .pb(px(10.))
             .child(
@@ -2614,7 +2655,8 @@ impl Notebook {
                 }
             })
             .track_scroll(&scroll_handle)
-            .pr_2()
+            .pl(px(NOTE_PAGE_PAD_X))
+            .pr(px(NOTE_PAGE_PAD_X + NOTE_SCROLL_GUTTER))
             .child(
                 col()
                     .w_full()
